@@ -93,6 +93,10 @@ uav_parse_args() {
                 FCU_URL="${2:?--fcu 需要飞控串口}"
                 shift 2
                 ;;
+            --tfmini-config)
+                TFMINI_CONFIG="${2:?--tfmini-config 需要配置文件路径}"
+                shift 2
+                ;;
             -y|--yes|--default)
                 UAV_NONINTERACTIVE=1
                 shift

@@ -8,6 +8,34 @@ OWL2 / VB09 自主视觉识别与飞行控制代码（PX4 v1.12.3 + ROS Noetic +
 
 ---
 
+## TFmini Plus 下视测距台架测试（Windows）
+
+使用 USB 转 TTL 串口适配器。断电时按适配器型号、引脚标识或说明书确认接线，转接线颜色以实物定义为准。TFmini Plus 需要 **5 V 供电**（峰值 140 mA），UART 信号为 **3.3 V LVTTL**。[北醒 TFmini Plus 用户手册](https://www.benewake.com/uploadfiles/2024/04/20240426101221381.pdf)
+
+| TFmini Plus 原厂线 | USB 转 TTL 适配器 |
+| --- | --- |
+| 红色 `+5V` | `5V` 电源输出，确认可提供至少 140 mA |
+| 黑色 `GND` | `GND` |
+| 绿色 `TXD` | `RXD`，3.3 V TTL |
+| 白色 `RXD` | 本次只读可悬空，双向通信时接 3.3 V TTL `TXD` |
+
+将 USB 插入电脑后，在 `UAV_vision` 根目录的 PowerShell 中运行。把 `COM5` 换成实际端口。
+
+```powershell
+python -m pip install pyserial
+python tools/tfmini_plus_check.py --list-ports
+python tools/tfmini_plus_check.py --port COM5 --seconds 15 --csv tfmini_test.csv
+```
+
+默认按 `115200 8N1` 和标准 9 字节 **cm** 帧解码。终端约每秒显示最新读数、信号强度、芯片温度和收帧率，出厂帧率约为 100 Hz。CSV 记录所有通过校验的帧，含相对于采集开始的电脑收包时间。`weak_signal`、`saturated`、`out_of_range` 的 `distance_m` 为空，原始数据保留供排查。已有 CSV 不会被覆盖。若模块曾改为 mm 输出，标准帧本身无法区分距离单位，测试前请核对设置。[北醒 TFmini Plus 用户手册](https://www.benewake.com/uploadfiles/2024/04/20240426101221381.pdf)
+
+- 让模块正对哑光白板，依次用卷尺核对 0.3、0.5、1.0、2.0 m，确认读数随距离变化并记录有效帧数。测得的是沿光束到目标的距离。
+- 插拔后没有新增 COM 时，先检查适配器是否是 USB 转 TTL 及其驱动。有 COM 但一直收不到帧时，核对红黑线供电、共地及绿线到 `RXD`。有字节但持续校验失败时，核对波特率和模块输出格式。
+- 台架工具通过 UART 只读采集，直接在 Windows 上运行即可。
+- 台架可以通过 `--read-timeout-s`、`--min-distance-cm`、`--max-distance-cm`、`--min-strength` 调整读超时和有效范围。运行 `python tools/tfmini_plus_test.py` 可做离线回归。机载部署和接口见 [TFmini Plus 机载接入](./docs/TFMINI_PLUS.md)。
+
+---
+
 ## 一、快速启动
 
 ### 0. 机载后台服务一键启动（推荐，`scripts/`）

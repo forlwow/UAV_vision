@@ -15,6 +15,7 @@ usage() {
   --mode <模式>       视觉模式 gate_gcs / gate / aruco（默认: ${DEFAULT_VISION_MODE}）
   --target <目标>     目标类型 reddot / ring（默认: ${DEFAULT_TARGET_KIND}）
   --fcu <串口>        飞控串口（默认: ${DEFAULT_FCU_URL}）
+  --tfmini-config <路径>  用指定 JSON 启动 TFmini Plus 节点
   -y, --yes           跳过交互询问，未指定项全部使用默认值
   -h, --help          显示此帮助
 EOF
@@ -62,6 +63,11 @@ uav_wait_ros_master 15 || true
 # 5. 启动图传桥与网页监控
 "$SCRIPT_DIR/start_bridge.sh"
 "$SCRIPT_DIR/start_web.sh"
+
+# 6. 按配置启动独立测距节点
+if [ -n "${TFMINI_CONFIG:-}" ]; then
+    bash "$SCRIPT_DIR/start_tfmini_plus.sh" --dir "$PROJ_DIR" --tfmini-config "$TFMINI_CONFIG" || exit $?
+fi
 
 # 默认聚焦到 main 窗口
 if uav_window_exists "main"; then
