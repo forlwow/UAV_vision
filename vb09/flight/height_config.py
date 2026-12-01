@@ -46,6 +46,21 @@ class HeightConfig:
     def active(self):
         return self.agl_mode == "启用" or self.laser_takeoff or self.laser_landing
 
+    def recovery(self):
+        """返回恢复边界和修正目标，每对数值按下限、上限排列。"""
+        low, high = self.lower, self.upper
+        inner = self.agl_margin_m + self.agl_hysteresis_m
+        low_edge = low + inner if low is not None else None
+        high_edge = high - inner if high is not None else None
+        inset = self.agl_hysteresis_m * 0.25
+        low_target = low_edge + inset if low_edge is not None else None
+        high_target = high_edge - inset if high_edge is not None else None
+        if low_target is not None and high_target is not None:
+            mid = 0.5 * (low + high)
+            low_target = min(low_target, mid)
+            high_target = max(high_target, mid)
+        return (low_edge, high_edge), (low_target, high_target)
+
     def errors(self):
         errors = []
         if self.agl_mode == "启用" and self.lower is None and self.upper is None:

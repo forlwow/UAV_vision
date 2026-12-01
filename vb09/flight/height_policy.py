@@ -231,17 +231,10 @@ class HeightPolicy:
                 return self.fault("hold_timeout")
             self._holding = self._violation = self._stable = self._correction = None
             return Decision("observe", "would_timeout")
-        inner = c.agl_margin_m + c.agl_hysteresis_m
-        inset = c.agl_hysteresis_m * 0.25
-        low_target = low + inner + inset if low is not None else None
-        high_target = high - inner - inset if high is not None else None
-        if low_target is not None and high_target is not None:
-            mid = 0.5 * (low + high)
-            low_target = min(low_target, mid)
-            high_target = max(high_target, mid)
-        if low is not None and height <= low + inner:
+        (low_edge, high_edge), (low_target, high_target) = c.recovery()
+        if low_edge is not None and height <= low_edge:
             speed = min(c.agl_vz_max, max(0.05, 1.5 * (low_target - height)))
-        elif high is not None and height >= high - inner:
+        elif high_edge is not None and height >= high_edge:
             speed = -min(c.agl_vz_max, max(0.05, 1.5 * (height - high_target)))
         else:
             speed = 0.0

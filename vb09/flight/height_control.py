@@ -96,9 +96,15 @@ class HeightControl:
             raise HeightFault("主动离地控制要求启用离地观测并提供装机实测 control_limits_m")
         lo, hi = self.limits
         if c.agl_mode == "启用":
-            for bound in (c.lower, c.upper):
-                if bound is not None and not lo + c.agl_margin_m < bound < hi - c.agl_margin_m:
+            _, targets = c.recovery()
+            for side, bound, target in zip(("下限", "上限"), (c.lower, c.upper), targets):
+                if bound is None:
+                    continue
+                if not lo + c.agl_margin_m < bound < hi - c.agl_margin_m:
                     raise HeightFault("飞行净空限值与制动余量超出装机可靠测距范围")
+                if not lo < target < hi:
+                    raise HeightFault(f"飞行净空{side}恢复目标 {target:.3f} m 须位于装机可靠测距范围"
+                                      f" ({lo:.3f}, {hi:.3f}) m 内")
         if c.laser_landing and not lo + 0.15 <= c.agl_land_handoff_m < hi - 0.10:
             raise HeightFault("降落交接净空须高于近距盲区至少 0.15 m，并留有远端测距余量")
         if c.laser_takeoff and C.TAKEOFF_HEIGHT / c.agl_vz_max + C.TAKEOFF_REACH_S + 2.0 >= C.TAKEOFF_TIMEOUT:

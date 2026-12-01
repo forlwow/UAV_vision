@@ -258,6 +258,32 @@ class FlightIntegrationTest(unittest.TestCase):
         with self.assertRaisesRegex(HeightFault, "测距范围"):
             self.control.preflight(settings)
 
+    def test_preflight_checks_recovery_targets_against_calibrated_range(self):
+        settings = dict(EKF2_HGT_MODE=3, EKF2_RNG_AID=0, MPC_ALT_MODE=0, COM_OBL_ACT=0, COM_OBL_RC_ACT=4)
+        cases = (
+            (dict(agl_min_enable="启用", agl_min_m=1.84), "下限恢复目标 2.115 m"),
+            (dict(agl_min_enable="启用", agl_min_m=1.725), "下限恢复目标 2.000 m"),
+            (dict(agl_max_enable="启用", agl_max_m=.46), "上限恢复目标 0.185 m"),
+            (dict(agl_min_enable="启用", agl_min_m=1.70), None),
+            (dict(agl_max_enable="启用", agl_max_m=.50), None),
+            (dict(agl_min_enable="启用", agl_max_enable="启用", agl_min_m=.60, agl_max_m=1.11), None),
+        )
+        for knobs, expected_error in cases:
+            with self.subTest(knobs=knobs), patch("vb09.flight.height_control.time.sleep"):
+                samples = iter(observation(t, .25) for t in (0.0, .25, .50))
+                reader = Mock(side_effect=lambda: next(samples))
+                control = HeightControl(HeightConfig(agl_mode="启用", **knobs),
+                                        GroundClearanceInput(reader, (.20, 2.0)),
+                                        lambda _: self.estimate)
+                if expected_error is None:
+                    control.preflight(settings)
+                    self.assertEqual(control.policy.baseline, .25)
+                else:
+                    with self.assertRaises(HeightFault) as ctx:
+                        control.preflight(settings)
+                    self.assertIn(expected_error, str(ctx.exception))
+                    reader.assert_not_called()
+
     def test_pose_discontinuity_and_stale_estimator_are_observable(self):
         tele = Telemetry()
         vs, pose, status = TwistStamped(), PoseStamped(), EstimatorStatus()
