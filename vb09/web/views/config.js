@@ -217,9 +217,9 @@ function buildForm() {
 function field(k) {
   let input;
   if (k.type === "choice")
-    input = `<select data-k="${k.key}"><option value="">（默认）</option>${k.choices.map(c => `<option>${esc(c)}</option>`).join("")}</select>`;
+    input = `<select data-k="${k.key}"><option value="">（默认${k.default == null ? "" : " " + esc(k.default)}）</option>${k.choices.map(c => `<option>${esc(c)}</option>`).join("")}</select>`;
   else if (k.type === "float")
-    input = `<input type="number" step="any" data-k="${k.key}" ${nz(k.min) ? `min="${k.min}"` : ""} ${nz(k.max) ? `max="${k.max}"` : ""}>`;
+    input = `<input type="number" step="any" data-k="${k.key}" ${nz(k.min) ? `min="${k.min}"` : ""} ${nz(k.max) ? `max="${k.max}"` : ""} ${nz(k.default) ? `placeholder="默认 ${esc(k.default)}"` : ""}>`;
   else input = `<input type="text" data-k="${k.key}" maxlength="40">`;
   const range = [nz(k.min) ? "≥" + k.min : "", nz(k.max) ? "≤" + k.max : ""].filter(Boolean).join(" ");
   return `<label class="f" data-f="${k.key}"><span class="fl">${esc(k.label)}${k.unit ? `<em>${esc(k.unit)}</em>` : ""}</span>${input}
@@ -356,7 +356,16 @@ function renderPreview(r) {
     const pe = d.phase_envelope || {};
     const t = d.timeouts || {}, s = d.speeds || {}, sf = d.safety || {};
     const row = (k, val) => `<dt>${k}</dt><dd class="num">${val}</dd>`;
-    $("#pv-env").innerHTML = pvw.rows(d, row);
+    const hc = d.height_protection;
+    const heightRows = hc ? [
+      row("飞行净空保护", esc(hc.agl_mode)),
+      row("飞行净空下限 / 上限", ["min", "max"].map(side =>
+        hc[`agl_${side}_enable`] === "启用" ? `${fx(hc[`agl_${side}_m`], 2)} m` : "关").join(" / ")),
+      row("起飞 / 降落高度参照", `${esc(hc.agl_takeoff)} / ${esc(hc.agl_landing)}`),
+      hc.agl_takeoff === "激光辅助" ? row("起飞净空上限", `${fx(hc.agl_takeoff_max_m, 2)} m`) : "",
+      hc.agl_landing === "激光辅助" ? row("降落交接净空", `${fx(hc.agl_land_handoff_m, 2)} m`) : "",
+    ].join("") : "";
+    $("#pv-env").innerHTML = pvw.rows(d, row) + heightRows;
   } else { $("#pv-env").innerHTML = ""; prep($("#pv-top")); prep($("#pv-h")); }
   $("#pv-applied").innerHTML = (r.applied || []).map(([k, v]) => `<div>${esc(k)} = ${esc(v)}</div>`).join("") || '<span class="muted">（无，全是代码默认值）</span>';
   $("#pv-lines").innerHTML = (r.lines || []).map(l => `<li>${esc(l)}</li>`).join("");

@@ -23,8 +23,12 @@ function renderMonitor() {
     drone = {x, y, z, yaw: S.pose.yaw};
   }
   let sp = null, spz = null;
-  if (t && t.setpoint && (t.setpoint.mode === "ZHOLD" || t.setpoint.mode === "TRAJ") && nz(t.setpoint.px)) {
-    const r = rel(t.setpoint.px, t.setpoint.py, t.setpoint.pz); sp = r; spz = r[2];
+  if (t && t.setpoint && nz(t.setpoint.px) && nz(t.setpoint.py)) {
+    if ((t.setpoint.mode === "ZHOLD" || t.setpoint.mode === "TRAJ") && nz(t.setpoint.pz)) {
+      const r = rel(t.setpoint.px, t.setpoint.py, t.setpoint.pz); sp = r; spz = r[2];
+    } else if (t.setpoint.mode === "XY_HOLD_VZ") {
+      const r = rel(t.setpoint.px, t.setpoint.py, 0); sp = [r[0], r[1], null];
+    }
   }
   const lim = (t && t.envelope) ? t.envelope[0] : null;
   // ★穿环: 环 / 计划路径 / 制动段画进俯视图和高度条
@@ -36,9 +40,56 @@ function renderMonitor() {
                         aimz: relv(G.geo.aim)[2], vertical: !!G.geo.n};
   drawHeight($("#cv-h"), {d, z: drone ? drone.z : null, spz, gate: gh});
   renderSafety(t);
+  renderHeightControl(t);
   renderGate(t, G);
   renderDot(t);                    // 红点 (kinds/reddot.js): 不是红点时隐藏
   drawCamOverlay();
+}
+
+function _fmtHeightCfg(c) {
+  const lower = c.agl_min_enable === "启用" ? `${fx(c.agl_min_m, 2)} m` : "关";
+  const upper = c.agl_max_enable === "启用" ? `${fx(c.agl_max_m, 2)} m` : "关";
+  return `${c.agl_mode || "关闭"} · 下限 ${lower} · 上限 ${upper} · 起飞 ${c.agl_takeoff || "局部 Z"} · 降落 ${c.agl_landing || "局部 Z"}`;
+}
+
+function renderHeightControl(t) {
+  const el = $("#height-control");
+  const height = t && t.height_protection;
+  const saved = REF && REF.derived && REF.derived.height_protection;
+  el.hidden = !height && !saved;
+  if (el.hidden) return;
+  const lines = [];
+  let fault = false, warn = false;
+  if (height) {
+    const c = height.config || {}, px = height.px4_preflight || {};
+    const live = height.latest || {}, d = live.decision || {};
+    const a = live.ground_clearance || t.ground_clearance || {};
+    const source = ({0: "气压计", 1: "GPS", 2: "测距", 3: "视觉"})[px.EKF2_HGT_MODE] || "未知";
+    const rng = px.EKF2_RNG_AID === 0 ? "关" : px.EKF2_RNG_AID === 1 ? "开" : "未知";
+    const handoff = height.handoff ? ` · PX4 交接 ${height.handoff.state}` : "";
+    const agl = a.valid && nz(a.clearance_m)
+      ? `${a.clearance_m.toFixed(2)} m (有效)`
+      : `无效 (${a.reason || "等待观测"})`;
+    const ph = PHASE[t.phase] || t.phase || "—";
+    lines.push(`当前生效 ${_fmtHeightCfg(c)} · 阶段 ${ph} · 控制 ${(live.effective || {}).mode || "等待发布"}` +
+      ` · 净空 ${agl} · 保护 ${d.state || "预检"}${d.reason ? " / " + d.reason : ""}` +
+      ` · PX4 预检高度源 ${source} · Range Aid ${rng} · 实时融合未知` + handoff);
+    if (saved && _fmtHeightCfg(saved) !== _fmtHeightCfg(c)) {
+      lines.push(`已保存/配置档案(${REF.label || "配置页"}，下次预检生效): ${_fmtHeightCfg(saved)}`);
+    }
+    fault = d.state === "fault";
+    warn = !fault && (d.state === "holding" || d.state === "pending" || d.state === "rearming");
+  } else if (saved) {
+    const px = (S && S.px4 && S.px4.params) || {};
+    const source = ({0: "气压计", 1: "GPS", 2: "测距", 3: "视觉"})[px.EKF2_HGT_MODE] || "未知";
+    const rng = px.EKF2_RNG_AID === 0 ? "关" : px.EKF2_RNG_AID === 1 ? "开" : "未知";
+    lines.push(`已保存/配置档案(${REF.label || "配置页"}，未运行，下次预检生效): ${_fmtHeightCfg(saved)}` +
+      ` · PX4 高度源 ${source} · Range Aid ${rng} · 实时融合未知`);
+  }
+  el.textContent = lines.join("\n");
+  el.style.whiteSpace = "pre-line";
+  el.classList.toggle("bad", fault);
+  el.classList.toggle("warn", warn);
 }
 
 // 俯视图要画的穿环元素 (全部换成相对原点)

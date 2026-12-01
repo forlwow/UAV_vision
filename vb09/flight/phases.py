@@ -18,6 +18,7 @@ from vb09.flight import config as C
 from vb09.flight.ctx import F
 from vb09.flight.ctx import _MAV_RESULT, check_abort, fcu_texts_since, request_abort, request_land, set_phase
 from vb09.flight.devices import KeyReader, _flush_stdin
+from vb09.flight.height_control import HeightFault
 from vb09.flight.log import timing_queue, timing_queue_lock
 
 
@@ -108,11 +109,15 @@ def force_disarm_with_timeout(cmd_long, overall_timeout=2.0):
 # =============================================================================
 def phase_takeoff():
     """ZHOLD 位置模式爬升。xy 目标锁在 origin。"""
+    laser = F.height is not None and F.height.config.laser_takeoff
+    if laser:
+        F.height.prepare_stage((F.INITIAL_X, F.INITIAL_Y, F.INITIAL_YAW))
     set_phase("takeoff")
     target_z = F.INITIAL_Z + C.TAKEOFF_HEIGHT
-    rospy.loginfo(f"[takeoff] ZHOLD xy=origin z={target_z:.2f} "
+    rospy.loginfo(f"[takeoff] {'激光辅助' if laser else 'ZHOLD'} xy=origin z={target_z:.2f} "
                   f"(dz=+{C.TAKEOFF_HEIGHT}) timeout={C.TAKEOFF_TIMEOUT}s")
-    F.setpoint.set_zhold_mode(F.INITIAL_X, F.INITIAL_Y, target_z, F.INITIAL_YAW, 0.0, 0.0)
+    if not laser:
+        F.setpoint.set_zhold_mode(F.INITIAL_X, F.INITIAL_Y, target_z, F.INITIAL_YAW, 0.0, 0.0)
 
     reach_frames_target = max(1, int(round(C.TAKEOFF_REACH_S * C.PHASE_LOOP_HZ)))
     t_end = rospy.Time.now() + rospy.Duration(C.TAKEOFF_TIMEOUT)
@@ -127,6 +132,8 @@ def phase_takeoff():
             if F.land_flag.is_set():
                 rospy.logwarn("[takeoff] LAND 请求 — 停止爬升")
                 return target_z
+            if F.takeover[0] is not None:
+                return target_z
             zf = F.tele.z_filtered()
             if zf is not None:
                 dz = zf - F.INITIAL_Z
@@ -134,7 +141,7 @@ def phase_takeoff():
                     F.in_air[0] = True
                     rospy.logwarn(f"[takeoff] LIFTOFF DETECTED at dz={dz:.2f}")
 
-                if abs(zf - target_z) < C.TAKEOFF_REACH_TOL:
+                if not laser and abs(zf - target_z) < C.TAKEOFF_REACH_TOL:
                     reach_count += 1
                     if reach_count >= reach_frames_target:
                         rospy.loginfo(f"[takeoff] REACHED z={zf:.2f} "
@@ -147,7 +154,12 @@ def phase_takeoff():
                     px, py = F.tele.xy()
                     v = F.tele.velocity.twist.linear if F.tele.velocity else None
                     dx, dy = px - F.INITIAL_X, py - F.INITIAL_Y
-                    if v:
+                    if laser:
+                        obs = F.height.observe()
+                        agl = f"{obs.clearance_m:.2f}m" if obs.valid else obs.reason
+                        rospy.loginfo(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) agl={agl}"
+                                      + (f" v=({v.x:+.2f},{v.y:+.2f},{v.z:+.2f})" if v else ""))
+                    elif v:
                         rospy.loginfo(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) "
                                       f"v=({v.x:+.2f},{v.y:+.2f},{v.z:+.2f}) "
                                       f"err_z={target_z-zf:+.2f} "
@@ -156,8 +168,19 @@ def phase_takeoff():
                         rospy.loginfo(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) "
                                       f"reach_cnt={reach_count}")
                     t_log = rospy.Time.now()
+            if F.height is not None:
+                decision = F.height.decision()
+                if laser and decision.state == "takeoff_reached":
+                    z = F.height.takeoff_z()
+                    x, y = F.tele.xy()
+                    F.setpoint.set_zhold_mode(x, y, z, F.INITIAL_YAW)
+                    F.in_air[0] = True
+                    rospy.loginfo(f"[takeoff] 激光起飞到位 z={z:.2f}")
+                    return z
             rate.sleep()
 
+    if laser:
+        raise HeightFault("laser_takeoff_timeout")
     zf = F.tele.z_filtered()
     dz_final = (zf - F.INITIAL_Z) if zf is not None else 0.0
     if F.in_air[0]:
@@ -177,7 +200,12 @@ def phase_descend(z_from, yaw_hold, hold_x, hold_y):
     px, py = F.tele.xy()
     horiz_now = math.hypot(px - F.INITIAL_X, py - F.INITIAL_Y)
     horiz_lim = max(C.PHASE_ENVELOPE["descend"][0], horiz_now + C.ENVELOPE_MARGIN)
+    laser = F.height is not None and F.height.config.laser_landing
+    if laser:
+        F.height.prepare_stage((hold_x, hold_y, yaw_hold))
     set_phase("descend", horiz=horiz_lim)
+    if laser:
+        return laser_descend()
 
     z_target_final = F.INITIAL_Z + C.DESCEND_Z_TARGET_DZ
     rospy.loginfo(f"[descend] ZHOLD ramp z: {z_from:.2f} → {z_target_final:.2f} "
@@ -203,6 +231,8 @@ def phase_descend(z_from, yaw_hold, hold_x, hold_y):
         while rospy.Time.now() < t_end:
             keys, _ = _poll_safety_keys(keys, "descend", allow_land=False)
             check_abort()
+            if F.height is not None:
+                F.height.decision()
             if F.takeover[0] is not None:
                 rospy.logwarn("[descend] 控制权被接管 — 停止下降, 不再切 AUTO.LAND")
                 return
@@ -230,6 +260,62 @@ def phase_descend(z_from, yaw_hold, hold_x, hold_y):
     rospy.logwarn("[descend] TIMEOUT — 强行进入 auto_land")
 
 
+def laser_descend():
+    rospy.loginfo(f"[descend] 激光辅助下降 (交接净空 {F.height.config.agl_land_handoff_m:.2f}m, "
+                  f"限速 {F.height.config.agl_vz_max:.2f}m/s, timeout={C.DESCEND_TIMEOUT:.0f}s)")
+    end = time.monotonic() + C.DESCEND_TIMEOUT
+    t_log = time.monotonic()
+    rate = rospy.Rate(C.PHASE_LOOP_HZ)
+    with _safety_keys("laser_descend") as keys:
+        while time.monotonic() < end:
+            keys, _ = _poll_safety_keys(keys, "laser_descend", allow_land=True)
+            check_abort()
+            if F.takeover[0] is not None:
+                return
+            decision = F.height.decision()
+            if F.land_flag.is_set() or decision.state == "land_handoff":
+                F.height.hold_for_handoff(F.land_reason[0] or "near_ground")
+                rospy.loginfo(f"[descend] 激光降落交接 ({F.land_reason[0] or decision.reason})")
+                return
+            if time.monotonic() - t_log >= 0.3:
+                obs = F.height.observe()
+                agl = f"{obs.clearance_m:.2f}m" if obs.valid else obs.reason
+                zf = F.tele.z_filtered()
+                dz = (zf - F.INITIAL_Z) if zf is not None else float("nan")
+                rospy.loginfo(f"    [laser_descend] agl={agl} real_dz={dz:+.2f} state={decision.state}")
+                t_log = time.monotonic()
+            rate.sleep()
+    raise HeightFault("laser_landing_timeout")
+
+
+def confirm_height_land(set_mode):
+    """记录 PX4 实际接管，等待期间由仲裁器保持安全的发布流。"""
+    F.height.hold_for_handoff("auto_land")
+    F.voluntary_land[0] = True
+
+    def send():
+        try:
+            if (F.takeover[0] is None and not F.abort_flag.is_set() and F.tele.state
+                    and F.tele.state.mode == "OFFBOARD"):
+                set_mode(custom_mode="AUTO.LAND")
+        except Exception as e:
+            rospy.logerr(f"[auto_land] SetMode: {e}")
+
+    threading.Thread(target=send, daemon=True).start()
+    end = time.monotonic() + 2.0
+    while time.monotonic() < end and not F.abort_flag.is_set():
+        state = F.tele.state
+        if F.takeover[0] is not None or (state and state.mode not in ("OFFBOARD", "AUTO.LAND")):
+            F.height.handoff_result("pilot_takeover")
+            return False
+        if state and state.mode == "AUTO.LAND":
+            F.height.handoff_result("confirmed")
+            return True
+        time.sleep(0.05)
+    F.height.handoff_result("unconfirmed")
+    return False
+
+
 def auto_land_timeout():
     """
     AUTO.LAND 等待时间, 按当前高度放大 (下限 AUTO_LAND_TIMEOUT)。
@@ -253,14 +339,18 @@ def phase_auto_land(set_mode):
 
     F.voluntary_land[0] = True  # 必须先设 flag 再切 mode
     rospy.loginfo("[auto_land] 切 AUTO.LAND")
-    try:
-        r = set_mode(custom_mode="AUTO.LAND")
-        if not r.mode_sent:
-            rospy.logwarn("[auto_land] SetMode not sent")
+    if F.height is not None and F.height.config.active:
+        if not confirm_height_land(set_mode):
             return False
-    except Exception as e:
-        rospy.logerr(f"[auto_land] exception: {e}")
-        return False
+    else:
+        try:
+            r = set_mode(custom_mode="AUTO.LAND")
+            if not r.mode_sent:
+                rospy.logwarn("[auto_land] SetMode not sent")
+                return False
+        except Exception as e:
+            rospy.logerr(f"[auto_land] exception: {e}")
+            return False
 
     tmo = auto_land_timeout()
     rospy.loginfo(f"[auto_land] 等待 PX4 落地上锁 (最长 {tmo:.0f}s)")

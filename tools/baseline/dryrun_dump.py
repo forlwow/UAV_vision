@@ -75,7 +75,16 @@ def run_one(entry, args, js, home):
     cmd = [sys.executable, entry] + args + ["--dry-run"] + (["--json"] if js else [])
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                        cwd=_compat.ROOT, stdin=subprocess.DEVNULL, timeout=120)
-    txt = p.stdout.decode("utf-8", "replace").replace(_compat.ROOT, "<ROOT>").replace(home, "<HOME>")
+    txt = p.stdout.decode("utf-8", "replace")
+    for directory, marker in ((_compat.ROOT, "<ROOT>"), (home, "<HOME>")):
+        if os.sep == "\\":
+            # JSON 路径使用双反斜杠，普通文本使用单反斜杠。
+            for prefix in (directory.replace("\\", "\\\\"), directory):
+                suffix = r"(?:[\\/]+[^\\/\s,\"':>]+)*"
+                txt = re.sub(re.escape(prefix) + suffix,
+                             lambda m: marker + re.sub(r"\\+", "/", m[0][len(prefix):]), txt)
+        else:
+            txt = txt.replace(directory, marker)
     txt = txt.replace(os.path.basename(entry), "<ENTRY>")
     return {"rc": p.returncode, "out": txt}
 

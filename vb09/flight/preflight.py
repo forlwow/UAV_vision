@@ -19,6 +19,7 @@ from vb09.flight import mode_spec as _ms
 from vb09.flight.ctx import F
 from vb09.flight.ctx import _f, cells_from_voltage, telem_put
 from vb09.flight.devices import _flush_stdin, tilt_deg_from_quat, yaw_from_quat
+from vb09.flight.height_control import HeightFault, PX4_HEIGHT_PARAMS
 
 
 # =============================================================================
@@ -97,6 +98,14 @@ def print_config_summary():
     L(f"  冲刺前 gate 段速度包络收紧到 {C.GATE_PRE_VEL_LIM:.2f} m/s")
     L(f"  高度硬顶 {C.MAX_HEIGHT:.2f}m  倾角停桨 {C.MAX_TILT_DEG:.0f}° (持续 {C.FATAL_CONFIRM_S:.2f}s)  "
       f"冲刺段 {C.GATE_DASH_TILT_DEG:.0f}° (持续 {C.GATE_DASH_TILT_CONFIRM_S:.2f}s)")
+    if F.height is not None:
+        hc = F.height.config
+        lo = f"{hc.agl_min_m:.2f}m" if hc.lower is not None else "关"
+        hi = f"{hc.agl_max_m:.2f}m" if hc.upper is not None else "关"
+        lim_s = (f"[{F.height.limits[0]:.2f}, {F.height.limits[1]:.2f}]m"
+                 if F.height.limits is not None else "未配置")
+        L(f"  离地保护: 模式={hc.agl_mode}  下限={lo}  上限={hi}  "
+          f"起飞={hc.agl_takeoff}  降落={hc.agl_landing}  标定测距={lim_s}")
     if F.site_report:
         L("-" * 64)
         L(f"  现场档案: {F.site_report['src']}")
@@ -414,15 +423,19 @@ def preflight(param_get, set_mode, param_pull=None):
     # param/get 一律失败 ("PR: Unknown parameter to get")。以前 COM_OBL_ACT 没看 success,
     # 读失败时 value 是 0 → 被当成"0 = Position"放行。现在先 pull (等缓存就绪) 再读。
     try:
-        vals = read_px4_params(param_get, param_pull, PX4_CHECK_PARAMS)
+        active_height = F.height is not None and F.height.config.active
+        names = PX4_CHECK_PARAMS + (PX4_HEIGHT_PARAMS if active_height else ())
+        optional = PX4_LOG_PARAMS + (PX4_HEIGHT_PARAMS if F.height is not None and not active_height else ())
+        vals = read_px4_params(param_get, param_pull, names, optional)
     except Exception as e:
         rospy.logerr(f"    ✗ PX4 参数读不到: {e} —— 拒绝起飞")
         rospy.logerr("      查: rosservice call /mavros/param/pull \"force_pull: true\"   (param_received 应为几百)")
         return False
     rospy.loginfo("    " + "  ".join(f"{k}={_fmt_px4(v)}" for k, v in vals.items()))
     val = int(vals["COM_OBL_ACT"])
-    if val not in (0, 2):
-        rospy.logerr(f"    COM_OBL_ACT={val}, want 0 (Position) or 2 (Land)")
+    allowed_obl = (0, 1) if active_height else (0, 1, 2)
+    if val not in allowed_obl:
+        rospy.logerr(f"    COM_OBL_ACT={val}, 允许值为 {allowed_obl}")
         return False
     tmax = float(vals["MPC_TILTMAX_AIR"])
     lim = C.MAX_TILT_DEG - C.PX4_TILT_MARGIN_DEG
@@ -444,6 +457,13 @@ def preflight(param_get, set_mode, param_pull=None):
                         "".join(f"{k} = {_fmt_px4(v)}\n" for k, v in vals.items()))
     except Exception:
         pass
+
+    if F.height is not None:
+        try:
+            F.height.preflight(vals)
+        except HeightFault as e:
+            rospy.logerr(f"    离地保护预检失败: {e}")
+            return False
 
     # origin 重取一次 (静态检查期间可能微动)
     p0 = F.tele.pose.pose.position

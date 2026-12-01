@@ -91,11 +91,11 @@ def dry_run(args, knobs, sets):
         task, script = script_for(args, knobs)
         if not script or not os.path.exists(script):
             return {"ok": False, "errors": [_no_script_msg(args, task)]}
-        cmd = [sys.executable, script, "--sites-dir", tmp,
+        cmd = [sys.executable, "-X", "utf8", script, "--sites-dir", tmp,
                "--site", "__preview__", "--dry-run", "--json"]
         with _preview_lock:
             p = subprocess.run(cmd, cwd=os.path.dirname(script),
-                               capture_output=True, text=True, timeout=30)
+                               capture_output=True, encoding="utf-8", timeout=30)
         try:
             res = json.loads(p.stdout)
         except ValueError:
@@ -128,11 +128,11 @@ def default_config(args):
     """代码默认值的 dry-run 结果, 脚本启动前给页面作参考。"""
     if fp is None or not args.script or not os.path.exists(args.script):
         return None
-    cmd = [sys.executable, args.script, "--dry-run", "--json",
+    cmd = [sys.executable, "-X", "utf8", args.script, "--dry-run", "--json",
            "--sites-dir", args.sites_dir]
     try:
         p = subprocess.run(cmd, cwd=os.path.dirname(args.script),
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, encoding="utf-8", timeout=30)
         res = json.loads(p.stdout)
     except Exception as e:
         print("[monitor] 取代码默认配置失败: %s" % e)

@@ -143,6 +143,20 @@
 - `/flight_ctrl/config`：包含 `task`、`params` 与 `derived`（`mode`、`target`、`support`、`gate`、`dock`、`phase_envelope`、`speed_chain`），结构与 `--dry-run --json` 一致。
 - `/flight_ctrl/status`：供 `vision_bridge` 转发给地面 HUD（包含 `task`、飞控模式、阶段等）。
 
+### 4.3 离地观测
+
+在任务节点的私有参数 `~ground_clearance` 中启用。默认关闭，在下次启动任务时读取。以下为示例安装值，偏移和安装旋转按实机填写。旋转将测距传感器坐标转换到机体 FLU 坐标，示例将传感器 `+X` 光束指向机体下方。
+
+```yaml
+enabled: true
+sensor_offset_flu_m: [0.0, 0.0, -0.10]
+sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
+```
+
+将配置保存为 `ground_clearance.yaml`，在默认节点名下用 `rosparam load ground_clearance.yaml /flight_ctrl/ground_clearance` 加载。`range_topic`、`attitude_topic`、`range_frame_id` 默认为 `/vb09/tfmini_plus/range`、`/mavros/imu/data`、`tfmini_plus_down`。匹配容差 `max_attitude_skew_s` 默认 `0.05` 秒，样本有效期 `max_sample_age_s` 默认 `0.2` 秒，光束距竖直向下的倾角上限 `max_beam_tilt_deg` 默认 `35` 度。
+
+启用后 `/flight_ctrl/telemetry` 带有 `ground_clearance` 快照。`stamp_s` 是测距消息的 ROS 时间戳，`slant_m` 是斜距，`clearance_m` 是机体参考点到测距落点的垂直距离，`age_s` 是斜距样本的年龄，`attitude_skew_s` 是匹配到的姿态与测距的时间差绝对值。`valid` 为 `false` 时，`reason` 给出原因，未取得的数值为 `null`。快照读取异常时只报告 `valid` 和 `reason`，原有任务遥测照常发布。
+
 ---
 
 ## 5. 飞行日志目录（`~/uav_logs/flight_NNNN/`）

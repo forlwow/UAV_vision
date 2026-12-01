@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from collections import deque
+from dataclasses import asdict
 from datetime import datetime
 
 import rospy
@@ -49,6 +50,7 @@ gate_queue = deque(maxlen=4096)
 # 长度约束: maxlen >= LOG_HZ * ZDROP_SLOW_WINDOW
 z_history = deque(maxlen=max(64, int(C.LOG_HZ * C.ZDROP_SLOW_WINDOW * 3)))
 z_history_lock = threading.Lock()
+height_log_lock = threading.Lock()
 
 
 # =============================================================================
@@ -237,7 +239,8 @@ def fsync_all_logs():
     撞机后很快拔电池 (内核默认 ~30s 才回写, ext4 延迟分配) → gate.csv / events.log / vins_raw.csv
     全是 0 字节, 即使程序已经正常 close。fsync 不需要拿各文件的写锁 (各写线程每行自己 flush 过)。
     """
-    fds = [f for f in (F.csv_main, F.csv_vins, F.csv_ekf, F.csv_timing, F.csv_gate) if f is not None]
+    fds = [f for f in (F.csv_main, F.csv_vins, F.csv_ekf, F.csv_timing, F.csv_gate, F.height_log)
+           if f is not None]
     st = getattr(F.events_fh, "stream", None) if F.events_fh is not None else None
     if st is not None:
         fds.append(st)
@@ -489,7 +492,7 @@ def dump_zdrop_snapshot(reason, slow_drop, fast_drop):
             odom, odom_time = F.tele.snap_vins()
             est, ext = F.tele.snap_ekf()
             now = rospy.Time.now()
-            z_sp = F.setpoint.z_setpoint()
+            z_sp = effective_z_setpoint()
 
             with open(F.zdrop_log_path, "a") as f:
                 f.write(f"\n=== Z_DROP EVENT @ t={now.to_sec():.3f} "
@@ -606,12 +609,32 @@ def check_z_drop():
 # =============================================================================
 # ============================   后台线程   ===================================
 # =============================================================================
+def effective_z_setpoint():
+    if F.height is not None and F.height.effective is not None:
+        return F.height.effective.get("pz")
+    return F.setpoint.z_setpoint()
+
+
+def drain_height_log():
+    if F.height_log is None:
+        return
+    with height_log_lock:
+        try:
+            queue = F.height.records
+            for _ in range(len(queue)):
+                F.height_log.write(json.dumps(queue.popleft(), ensure_ascii=False) + "\n")
+            F.height_log.flush()
+        except (OSError, ValueError) as e:
+            rospy.logwarn_throttle(5.0, f"[height] 保护日志写入失败: {e}")
+
+
 def main_logger_loop():
     rate = rospy.Rate(C.LOG_HZ)
     while not rospy.is_shutdown() and not F.abort_flag.is_set():
         log_main_row()
+        drain_height_log()
         zf = F.tele.z_filtered()
-        z_sp = F.setpoint.z_setpoint()
+        z_sp = effective_z_setpoint()
         if zf is not None and z_sp is not None:
             with z_history_lock:
                 z_history.append((rospy.Time.now().to_sec(), zf - z_sp))
@@ -651,9 +674,15 @@ def publisher_loop(pub):
     rate = rospy.Rate(C.SP_PUB_HZ)
     while not rospy.is_shutdown() and not F.abort_flag.is_set():
         try:
-            pub.publish(F.setpoint.build_msg())
+            if F.height is None:
+                pub.publish(F.setpoint.build_msg())
+            else:
+                F.height.publish(pub, F.setpoint, F.phase_ref[0], F.sub_mode_ref[0],
+                                 F.takeover[0], F.land_flag.is_set(), F.INITIAL_Z + C.MAX_HEIGHT)
         except Exception as e:
             rospy.logerr(f"publisher exception: {e}")
+            if F.height is not None and F.height.config.active:
+                F.height.fault("publisher_error")
         rate.sleep()
 
 
@@ -677,8 +706,8 @@ def status_loop(spub):
         rate.sleep()
 
 
-def build_telemetry():
-    """网页用的完整快照。只读全局, 不改任何状态。"""
+def build_telemetry(read_ground_clearance=None):
+    """网页用的任务与观测快照。"""
     with F.telem_lock:
         sections = {k: dict(v) for k, v in F.telem_data.items()}
     mode, p, v, a, yaw = F.setpoint.snapshot()
@@ -688,7 +717,7 @@ def build_telemetry():
           "yaw": _f(yaw), "vx": _f(v[0]), "vy": _f(v[1]), "vz": _f(v[2]),
           "ax": _f(a[0]), "ay": _f(a[1]), "az": _f(a[2])}
     h, vl = get_envelope(F.phase_ref[0])
-    return {
+    payload = {
         "t": rospy.Time.now().to_sec(),
         "node": rospy.get_name(),             # 网页靠它过滤 /rosout 事件
         "task": C.TASK,
@@ -718,9 +747,21 @@ def build_telemetry():
         "safety": sections.get("safety", {}),
         "gate": sections.get("gate", {}),
     }
+    if read_ground_clearance is not None:
+        try:
+            payload["ground_clearance"] = asdict(read_ground_clearance())
+        except Exception as e:
+            rospy.logwarn_throttle(10.0, f"[telemetry] 离地观测读取失败: {e}")
+            payload["ground_clearance"] = {"valid": False, "reason": "read_error"}
+    if F.height is not None:
+        payload["height_protection"] = F.height.telemetry()
+        if F.height.effective is not None:
+            payload["requested_setpoint"] = sp
+            payload["setpoint"] = F.height.effective
+    return payload
 
 
-def telemetry_loop(tpub):
+def telemetry_loop(tpub, read_ground_clearance=None):
     """
     TELEMETRY_TOPIC。提交/冲刺/制动段 TELEMETRY_HZ_FAST (冲刺只有 1~2 秒, 5Hz 在网页上
     只有几个点), 其余 TELEMETRY_HZ。纯观测, 出错只跳过这一帧。
@@ -728,7 +769,7 @@ def telemetry_loop(tpub):
     while not rospy.is_shutdown():
         t0 = time.time()
         try:
-            tpub.publish(String(json.dumps(build_telemetry(), ensure_ascii=False)))
+            tpub.publish(String(json.dumps(build_telemetry(read_ground_clearance), ensure_ascii=False)))
         except Exception as e:
             rospy.logwarn_throttle(10.0, f"[telemetry] 跳过一帧: {e}")
         fast = F.phase_ref[0] == "gate" and F.sub_mode_ref[0] in ("commit", "dash", "brake", "hold")
@@ -747,7 +788,7 @@ def publish_config(cpub):
                   if k.isupper() and not k.startswith("_")
                   and isinstance(v, (bool, int, float))}
         if F.fp is not None:
-            derived = F.fp.derived_snapshot(vars(C))
+            derived = ((F.site_report or {}).get("derived") or F.fp.derived_snapshot(vars(C)))
         else:
             derived = {"phase_envelope": {k: list(v) for k, v in C.PHASE_ENVELOPE.items()}}
         rep = F.site_report or {}
@@ -760,6 +801,7 @@ def publish_config(cpub):
             "lines": rep.get("lines", []),
             "warnings": rep.get("warnings", []),
             "derived": derived,
+            **({"height_protection": F.height.telemetry()} if F.height is not None else {}),
             "params": params,
             "origin": [_f(F.INITIAL_X), _f(F.INITIAL_Y), _f(F.INITIAL_Z), _f(F.INITIAL_YAW)],
             "log_dir": F.log_dir,

@@ -1,0 +1,89 @@
+# -*- coding: utf-8 -*-
+"""现场档案和飞行任务共用的离地高度配置。"""
+
+from dataclasses import dataclass, fields
+
+
+@dataclass(frozen=True)
+class HeightConfig:
+    agl_mode: str = "关闭"
+    agl_min_enable: str = "关闭"
+    agl_max_enable: str = "关闭"
+    agl_min_m: float = 0.60
+    agl_max_m: float = 2.50
+    agl_takeoff: str = "局部 Z"
+    agl_landing: str = "局部 Z"
+    agl_takeoff_max_m: float = 2.50
+    agl_land_handoff_m: float = 0.40
+    agl_margin_m: float = 0.15
+    agl_trigger_s: float = 0.15
+    agl_hysteresis_m: float = 0.10
+    agl_stable_s: float = 0.50
+    agl_hold_s: float = 6.0
+    agl_vz_max: float = 0.45
+
+    @classmethod
+    def from_knobs(cls, knobs):
+        return cls(**{f.name: knobs[f.name] for f in fields(cls) if f.name in knobs})
+
+    @property
+    def lower(self):
+        return self.agl_min_m if self.agl_min_enable == "启用" else None
+
+    @property
+    def upper(self):
+        return self.agl_max_m if self.agl_max_enable == "启用" else None
+
+    @property
+    def laser_takeoff(self):
+        return self.agl_takeoff == "激光辅助"
+
+    @property
+    def laser_landing(self):
+        return self.agl_landing == "激光辅助"
+
+    @property
+    def active(self):
+        return self.agl_mode == "启用" or self.laser_takeoff or self.laser_landing
+
+    def errors(self):
+        errors = []
+        if self.agl_mode == "启用" and self.lower is None and self.upper is None:
+            errors.append("启用飞行净空保护时，请至少打开一侧净空限值")
+        if self.lower is not None and self.upper is not None:
+            gap = 2 * (self.agl_margin_m + self.agl_hysteresis_m)
+            if self.upper - self.lower <= gap:
+                errors.append(f"飞行净空上限须比下限高出超过 {gap:g} m，以容纳制动和恢复余量")
+        if self.agl_hold_s <= self.agl_stable_s + self.agl_trigger_s:
+            errors.append("保护保持超时须大于稳定窗口与触发时间之和")
+        return errors
+
+
+def _choice(key, label, choices):
+    return dict(key=key, label=label, type="choice", unit="", choices=choices)
+
+
+def _number(key, label, unit, lo, hi, adv=False):
+    return dict(key=key, label=label, type="float", unit=unit, min=lo, max=hi, adv=adv)
+
+
+HEIGHT_KNOBS = [
+    _choice("agl_mode", "飞行净空保护", ["关闭", "只记录", "启用"]),
+    _choice("agl_min_enable", "飞行净空下限", ["关闭", "启用"]),
+    _number("agl_min_m", "最低净空", "m", 0.15, 10.0),
+    _choice("agl_max_enable", "飞行净空上限", ["关闭", "启用"]),
+    _number("agl_max_m", "最高净空", "m", 0.30, 12.0),
+    _choice("agl_takeoff", "起飞高度参照", ["局部 Z", "激光辅助"]),
+    _choice("agl_landing", "降落高度参照", ["局部 Z", "激光辅助"]),
+    _number("agl_takeoff_max_m", "起飞净空上限", "m", 0.40, 12.0),
+    _number("agl_land_handoff_m", "降落交接净空", "m", 0.20, 1.50),
+    _number("agl_margin_m", "制动余量", "m", 0.05, 0.75, True),
+    _number("agl_trigger_s", "保护触发持续时间", "s", 0.0, 0.50, True),
+    _number("agl_hysteresis_m", "恢复回差", "m", 0.04, 0.50, True),
+    _number("agl_stable_s", "恢复稳定窗口", "s", 0.20, 2.0, True),
+    _number("agl_hold_s", "保护保持超时", "s", 2.0, 20.0, True),
+    _number("agl_vz_max", "激光控制垂直限速", "m/s", 0.15, 0.60, True),
+]
+for knob in HEIGHT_KNOBS:
+    default = getattr(HeightConfig(), knob["key"])
+    knob.update(group="离地高度保护", default=default, help=f"默认 {default}")

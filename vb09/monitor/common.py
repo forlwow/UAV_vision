@@ -38,11 +38,12 @@ STREAM_MAX_GATE = 600
 # ---- PX4 机动参数: 飞控已连接、未解锁时从 mavros 参数缓存里读 (不读 = 不占链路)
 PX4_PARAMS = ("MPC_XY_VEL_MAX", "MPC_XY_CRUISE", "MPC_ACC_HOR", "MPC_ACC_HOR_MAX",
               "MPC_JERK_AUTO", "MPC_TILTMAX_AIR", "MPC_XY_P", "MPC_XY_VEL_P_ACC",
-              "MPC_Z_VEL_MAX_UP", "COM_OBL_ACT")
+              "MPC_Z_VEL_MAX_UP", "COM_OBL_ACT", "COM_OBL_RC_ACT",
+              "EKF2_HGT_MODE", "EKF2_RNG_AID", "MPC_ALT_MODE")
 
 # ---- 飞行日志 (网页「回放」, 只读)
 LOG_DIR_RE = re.compile(r"^flight_[\w\-]+$")
-LOG_FILE_RE = re.compile(r"^[\w\-.]+\.(csv|txt|log)$")
+LOG_FILE_RE = re.compile(r"^[\w\-.]+\.(csv|txt|log|jsonl)$")
 LOG_MAX_BYTES = 40 * 1024 * 1024
 TASK_LABEL = {"gate": "穿环"}
 

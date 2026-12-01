@@ -95,7 +95,9 @@ import math
 import os
 import re
 import sys
+from dataclasses import asdict
 
+from vb09.flight.height_config import HEIGHT_KNOBS, HeightConfig
 from vb09.profile import gate as _g
 
 
@@ -150,7 +152,7 @@ CORE_KNOBS = [
 
 ]
 # 穿环旋钮在 vb09/profile/gate.py (GATE_KNOBS), 表顺序 = 共用在前、穿环在后 (和拆分前同一个顺序)
-KNOBS = CORE_KNOBS + _g.GATE_KNOBS
+KNOBS = CORE_KNOBS + HEIGHT_KNOBS + _g.GATE_KNOBS
 KNOB_INDEX = {k["key"]: k for k in KNOBS}
 
 # ★2026-10-30 删掉的旋钮 (戳点模式)。老档案里还有 → **警告并忽略** (列出来), 不拒绝起飞。
@@ -749,11 +751,25 @@ def finalize(report, g):
         e, w = ["校验过程出错 (%s: %s) —— 两个文件版本不配套, 或参数值异常"
                 % (type(ex).__name__, ex)], []
     report["errors"] += e
+    height = HeightConfig.from_knobs(report["knobs"])
+    report["errors"].extend(height.errors())
+    if height.laser_takeoff:
+        if height.agl_takeoff_max_m <= g["TAKEOFF_HEIGHT"] + height.agl_margin_m:
+            report["errors"].append("起飞净空上限须高于起飞高度与制动余量之和，并预留装机离地高度")
+        if g["TAKEOFF_HEIGHT"] + height.agl_margin_m >= g["MAX_HEIGHT"]:
+            report["errors"].append("激光起飞目标高度与制动余量之和不得达到全局安全硬顶 MAX_HEIGHT")
+        reach_s = g.get("TAKEOFF_REACH_S", 0.5)
+        if g["TAKEOFF_HEIGHT"] / height.agl_vz_max + reach_s + 2.0 >= g["TAKEOFF_TIMEOUT"]:
+            report["errors"].append("激光起飞限速无法在起飞超时 TAKEOFF_TIMEOUT 内到位")
+    if height.laser_landing and g["MAX_HEIGHT"] / height.agl_vz_max + 2.0 >= g["DESCEND_TIMEOUT"]:
+        report["errors"].append("激光降落限速无法在下降超时 DESCEND_TIMEOUT 内覆盖最大高度")
     for x in w:
         if x not in report["warnings"]:
             report["warnings"].append(x)
     try:
         report["derived"] = derived_snapshot(g)
+        if any(k["key"] in report["knobs"] for k in HEIGHT_KNOBS):
+            report["derived"]["height_protection"] = asdict(height)
     except Exception as ex:
         report["derived"] = None
         report["errors"].append("生成包络摘要出错 (%s: %s)" % (type(ex).__name__, ex))

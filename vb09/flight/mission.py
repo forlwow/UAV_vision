@@ -20,6 +20,7 @@ from vb09.flight.ctx import _f, check_abort, request_abort, request_land, set_ph
 from vb09.flight.log import gate_queue
 from vb09.flight.steps.base import StepBack, StepFail
 from vb09.flight.devices import KeyReader, clamp, tilt_deg_from_quat, wrap_pi
+from vb09.flight.height_control import RestartMission
 
 
 # =============================================================================
@@ -83,6 +84,7 @@ class MissionCtx:
                              tick() 推迟 LAND 到刹停后
           vel_lim "pre"    → 冲刺前的速度包络 GATE_PRE_VEL_LIM
         """
+        self.wait_height_protection()
         self.step = step
         if step.committed:
             set_phase("gate")                                  # 速度包络放开到冲刺档
@@ -120,6 +122,8 @@ class MissionCtx:
 
     def set_seg(self, name, msg=None):
         if name != self.seg:
+            if name == "commit":
+                self.wait_height_protection()
             self.seg = name
             F.sub_mode_ref[0] = name
             rospy.loginfo(f"[gate] ── 段 {name}" + (f": {msg}" if msg else ""))
@@ -190,13 +194,7 @@ class MissionCtx:
         return None, None
 
     # ---------------- 每拍 ----------------
-    def tick(self, dash=None):
-        """dash=None: 按当前步骤 committed 决定 (冲刺中 LAND 推迟、不响应 M)。"""
-        if dash is None:
-            dash = bool(self.step is not None and self.step.committed)
-        now = rospy.Time.now().to_sec()
-        dt = min(max(now - self.last_t, 0.0), 0.2)
-        self.last_t = now
+    def _poll_operator(self, dash, allow_back=True):
         if self.keys is not None:
             move, flags, eof, nk = self.keys.poll()
             if 'x' in flags:
@@ -217,8 +215,31 @@ class MissionCtx:
             if self.land_deferred is None:
                 self.land_deferred = F.land_reason[0]
                 rospy.logwarn(f"[gate] LAND 请求 ({F.land_reason[0]}) —— 冲刺中, 推迟到刹停后执行")
-        if not dash and self.back_ok and ('m' in self.flags or self.move is not None):
+        if allow_back and not dash and self.back_ok and ('m' in self.flags or self.move is not None):
             raise GateBack("操作员按了 %s" % ("M" if 'm' in self.flags else "方向键"))
+
+    def wait_height_protection(self):
+        if F.height is None or not F.height.config.active:
+            return
+        while True:
+            decision = F.height.decision()
+            if not decision.blocks_mission:
+                return
+            self._poll_operator(dash=False, allow_back=False)
+            if decision.state == "ready" and F.height.restart_mission(F.setpoint):
+                rospy.loginfo("[height] 净空已恢复，从当前位置重新规划")
+                raise RestartMission()
+            self.rate.sleep()
+
+    def tick(self, dash=None):
+        """dash=None: 按当前步骤 committed 决定 (冲刺中 LAND 推迟、不响应 M)。"""
+        if dash is None:
+            dash = bool(self.step is not None and self.step.committed)
+        now = rospy.Time.now().to_sec()
+        dt = min(max(now - self.last_t, 0.0), 0.2)
+        self.last_t = now
+        self._poll_operator(dash)
+        self.wait_height_protection()
         try:
             self._telem_and_log(now)
         except Exception as e:
@@ -562,6 +583,15 @@ def run_mission(z_hold, steps):
                     why_manual = run._again
                     continue
                 break
+            except RestartMission:
+                manual_on = run.seg == "manual"
+                why_manual = "离地保护恢复"
+                run.yaw_sp = F.tele.yaw_measured()
+                if F.dash_tilt_on[0]:
+                    F.dash_tilt_on[0] = False
+                    set_phase("gate", vel=C.GATE_PRE_VEL_LIM)
+                run.set_seg("replan", "离地保护恢复")
+                continue
             except GateStop as e:
                 back = isinstance(e, GateBack)
                 if (back or (e.retry and can_retry)) and F.takeover[0] is None and not F.land_flag.is_set():
@@ -591,10 +621,18 @@ def run_mission(z_hold, steps):
                 run.set_seg("hold", f"在当前位置悬停 {C.GATE_HOLD_S:.1f}s 后降落")
             set_phase("gate")                     # 刹停后可能还有残速, 用冲刺档包络
             t_end = rospy.Time.now().to_sec() + C.GATE_HOLD_S
-            while rospy.Time.now().to_sec() < t_end and not stop_requested():
+            while not stop_requested():
+                wait_height = False
+                if F.height is not None and F.height.config.agl_mode == "启用":
+                    decision = F.height.decision()
+                    wait_height = decision.blocks_mission or decision.state in ("observe", "rearming", "pending")
+                if rospy.Time.now().to_sec() >= t_end and not wait_height:
+                    break
                 run.hold(hp)
                 try:
                     run.tick(dash=True)           # dash=True: LAND 不再抛 GateStop, 反正马上降
+                except RestartMission:
+                    hp = run.pos()
                 except GateStop:
                     break
         F.dash_tilt_on[0] = False                   # 降落段回到平时的停桨线

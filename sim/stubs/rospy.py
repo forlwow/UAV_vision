@@ -97,6 +97,9 @@ def init_node(name, **kw):
 def get_name():
     return "/flight_ctrl"
 
+def get_param(name, default=None):
+    return default
+
 def is_shutdown():
     return _shutdown[0]
 

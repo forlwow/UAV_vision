@@ -33,7 +33,7 @@ const FLYING = new Set(["takeoff","hover","teleop","return_home","descend","auto
 Object.assign(PHASE, {gate: "穿环", gate_wait: "等待识别", gate_align: "对准", gate_commit: "提交",
   gate_dash: "冲刺", gate_brake: "制动", gate_hold: "过环悬停"});
 const SEG = {manual: "手动", wait: "等待识别", align: "对准", commit: "提交", dash: "冲刺", brake: "制动",
-  hold: "过环悬停", abort: "中止"};
+  hold: "过环悬停", replan: "保护重规划", abort: "中止"};
 const isGatePhase = ph => typeof ph === "string" && (ph === "gate" || ph.startsWith("gate_"));
 const isFlying = ph => FLYING.has(ph) || isGatePhase(ph);
 

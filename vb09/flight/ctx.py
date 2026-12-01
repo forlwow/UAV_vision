@@ -29,6 +29,8 @@ class FlightContext(object):
         self.tele = None             # telemetry.Telemetry()
         self.setpoint = None         # setpoint.SetpointState()
         self.gate_in = None          # target_in.GateInput()
+        self.height = None           # 可选的离地高度控制器
+        self.height_log = None
         # =============================================================================
         # ================================   全局   ===================================
         self.abort_flag = threading.Event()  # FATAL: 立即停桨

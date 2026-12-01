@@ -659,6 +659,12 @@ def _gate_lines(g, d):
                  % (sw.get("GATE_ALLOW_SIM_DRIVE"), sw.get("GATE_REQUIRE_NORMAL")))
     L.append("              手动段起步 %s  放弃后回手动段 %s"
              % (sw.get("GATE_MANUAL_START"), sw.get("GATE_ABORT_TO_MANUAL")))
+    hc = d.get("height_protection")
+    if hc:
+        lo_s = "%.2f m" % hc["agl_min_m"] if hc.get("agl_min_enable") == "启用" else "关"
+        hi_s = "%.2f m" % hc["agl_max_m"] if hc.get("agl_max_enable") == "启用" else "关"
+        L.append("离地保护      模式 %s  下限 %s  上限 %s  起飞 %s  降落 %s"
+                 % (hc.get("agl_mode"), lo_s, hi_s, hc.get("agl_takeoff"), hc.get("agl_landing")))
     return L
 
 
