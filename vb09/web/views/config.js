@@ -6,6 +6,8 @@
 // =====================================================================
 let SCHEMA = null, baseKnobs = {}, baseName = "", defaults = null, lastPreviewOk = false;
 let baseSets = "";        // 载入档案时的 set. 行 (判断"改过没有")
+let patrolEditor = null;
+const isPatrolPreview = r => !!r?.derived?.patrol?.preview_only;
 
 // ---- 配置页表单状态: 存浏览器, 刷新/重开页面还在; 同时决定监控页用的参考配置 (REF) ----
 const normSets = t => String(t || "").split("\n").map(l => l.trim()).filter(Boolean).join("\n");
@@ -48,7 +50,7 @@ async function restoreRef() {
     } catch (e) {}
   }
   const r = await previewRaw({knobs, sets});
-  if (!REF && r && r.ok && r.derived) setRef(r, st);   // 配置页已经先给了就不覆盖
+  if (!REF && r && r.ok && r.derived && !isPatrolPreview(r)) setRef(r, st);
 }
 let pvTimer = null, pvSeq = 0;
 const DEFAULT_OF = {   // 旋钮 → 从默认 dry-run 结果里取"默认值"作占位
@@ -124,6 +126,7 @@ function applyTaskFilter() {
     hb.title = hiddenSet.map(k => `${k.label} = ${document.querySelector(`[data-k="${k.key}"]`).value}  （${secLabel(k.section)}）`).join("\n");
   }
   renderPickers();
+  patrolEditor?.setContext(formTarget(), mode);
   const ta = $("#cfg-sets");
   if (ta) ta.placeholder = "GATE_HOLD_S=2";
 }
@@ -161,6 +164,7 @@ async function initConfig() {
   try { SCHEMA = await getJSON("/api/schema"); }
   catch (e) { $("#cfg-form").innerHTML = '<p class="bad">取不到旋钮表（flight_profile.py 不在？）</p>'; return; }
   MODE_INFO = SCHEMA.modes || MODE_INFO;
+  if (SCHEMA.patrol) patrolEditor = createPatrolEditor($("#cfg-patrol"), SCHEMA.patrol, schedulePreview);
   buildForm();
   const st = loadFormState();
   if (st) {
@@ -226,12 +230,13 @@ function field(k) {
     <small>${esc(k.help)}${range ? ` <span class="dim">(${range})</span>` : ""}</small></label>`;
 }
 function readKnobs() {
-  const out = {};
+  const out = patrolEditor?.readFields() || {};
   for (const el of $$("#cfg-form [data-k]")) if (el.value !== "") out[el.dataset.k] = el.value;
   return out;
 }
 function setKnobs(kn) {
   for (const el of $$("#cfg-form [data-k]")) el.value = kn[el.dataset.k] ?? "";   // 包括隐藏的 (别的模式的值保留)
+  patrolEditor?.setFields(kn);
   // 档案里填了高级项 → 自动展开, 免得"看不见但生效"
   const adv = $("#cfg-adv");
   if (adv && SCHEMA) adv.open = adv.open || SCHEMA.knobs.some(k => k.adv && kn[k.key] !== undefined && kn[k.key] !== "");
@@ -288,9 +293,12 @@ function schedulePreview(ms) {
   if (ms === undefined && key === pvKey) return;
   pvKey = key;
   clearTimeout(pvTimer);
-  lastPreviewOk = false; setSaveEnabled(!(true));
+  const seq = ++pvSeq;
+  LAST_PV = null;
+  lastPreviewOk = false;
+  setSaveEnabled(false);
   $("#pv-verdict").className = "verdict busy"; $("#pv-verdict").textContent = "校验中…";
-  pvTimer = setTimeout(runPreview, ms ?? 450);
+  pvTimer = setTimeout(() => runPreview(seq), ms ?? 450);
 }
 async function previewRaw(body) {
   try {
@@ -298,13 +306,12 @@ async function previewRaw(body) {
                                          body: JSON.stringify(body)});
   } catch (e) { return {ok: false, errors: ["连不上飞机上的监控服务"]}; }
 }
-async function runPreview() {
-  const seq = ++pvSeq;
-  const r = await previewRaw({knobs: readKnobs(), sets: $("#cfg-sets").value});
-  if (seq !== pvSeq) return;            // 只显示最后一次
+async function runPreview(seq) {
   const st = formState();
+  const r = await previewRaw({knobs: st.knobs, sets: st.sets});
+  if (seq !== pvSeq) return;            // 只显示最后一次
   try { store("fm_cfg_form", JSON.stringify(st)); } catch (e) {}
-  if (r && r.ok && r.derived) setRef(r, st);
+  if (r && r.ok && r.derived && !isPatrolPreview(r)) setRef(r, st);
   else if (REF) REF.stale = true;      // 监控页继续画上一套通过的, 卡片上注明
   renderPreview(r);
 }
@@ -312,15 +319,19 @@ let LAST_PV = null;       // 最近一次预览结果, 窗口尺寸变化时重�
 function renderPreview(r) {
   loadColors();
   LAST_PV = r;
-  lastPreviewOk = !!r.ok;
-  const armed = !$("#cfg-armed").hidden;
-  setSaveEnabled(!(!r.ok || armed));
+  const offline = patrolEditor?.enabled();
+  lastPreviewOk = !!r.ok && (!offline || isPatrolPreview(r));
+  setSaveEnabled(lastPreviewOk);
   $("#pv-time").textContent = new Date().toLocaleTimeString();
   const v = $("#pv-verdict");
-  v.className = "verdict " + (r.ok ? "ok" : "bad");
-  v.textContent = r.ok ? "✓ 校验通过 —— 这套配置可以起飞" : "✗ 拒绝起飞 —— 下面的问题必须先解决";
+  v.className = "verdict " + (lastPreviewOk ? "ok" : "bad");
+  if (offline) v.textContent = lastPreviewOk ? "✓ 航点与边界校验通过，可保存预览档案" : "✗ 航线校验未通过";
+  else v.textContent = r.ok ? "✓ 校验通过 —— 这套配置可以起飞" : "✗ 拒绝起飞 —— 下面的问题必须先解决";
   $("#pv-err").innerHTML = (r.errors || []).map(e => `<li>${esc(e)}</li>`).join("");
   $("#pv-warn").innerHTML = (r.warnings || []).map(e => `<li>${esc(e)}</li>`).join("");
+  if (!r.ok && r.stderr) $("#pv-err").innerHTML += `<li><pre class="small">${esc(r.stderr)}</pre></li>`;
+  patrolEditor?.renderPreview(r.derived, r.errors || []);
+  if (offline) return;
   // 标出出错的旋钮: 旋钮级错误带键名, 生效值级错误带中文名 (如"停靠距离")
   for (const f of $$(".f")) f.classList.remove("err");
   for (const e of (r.errors || [])) for (const k of (SCHEMA ? SCHEMA.knobs : []))
@@ -360,7 +371,6 @@ function renderPreview(r) {
   } else { $("#pv-env").innerHTML = ""; prep($("#pv-top")); prep($("#pv-h")); }
   $("#pv-applied").innerHTML = (r.applied || []).map(([k, v]) => `<div>${esc(k)} = ${esc(v)}</div>`).join("") || '<span class="muted">（无，全是代码默认值）</span>';
   $("#pv-lines").innerHTML = (r.lines || []).map(l => `<li>${esc(l)}</li>`).join("");
-  if (!r.ok && r.stderr) $("#pv-err").innerHTML += `<li><pre class="small">${esc(r.stderr)}</pre></li>`;
 }
 // ★2026-11-06 右侧核对表按模式的 preview 选 (mode_spec.MODE_SPECS[..].preview)。加一种预览 = 这里加一项
 const PREVIEWS = {
@@ -424,7 +434,19 @@ function gateEnvRows(d, row) {
     `<dt></dt><dd class="small muted">以上按"正对进入"估算；起飞后按环的实际位置重新规划，场地放不下会自动降速</dd>`,
   ].join("");
 }
-function setSaveEnabled(en) { $("#sv-btn").disabled = $("#sv-go").disabled = $("#sv-temp").disabled = !en; }
+function setSaveEnabled(en) {
+  const offline = !!patrolEditor?.enabled();
+  const canSave = en && $("#cfg-armed").hidden;
+  const launchRow = $("#sv-launch-only");
+  if (launchRow.hidden !== offline) {
+    $("#sv-cmds").replaceChildren();
+    $("#sv-msg").textContent = "";
+    if (offline) $("#sv-more").open = true;
+  }
+  launchRow.hidden = $("#sv-go").hidden = $("#ln-box").hidden = $("#pv-flight").hidden = offline;
+  $("#sv-btn").disabled = !canSave;
+  $("#sv-go").disabled = $("#sv-temp").disabled = !canSave || offline;
+}
 function dangerOk(sets, verb) {
   const danger = [];
   if (/GATE_SHADOW\s*=\s*(False|false|0)\b/.test(sets)) danger.push("关闭穿环影子模式（锁定后会冲刺）");
@@ -434,6 +456,7 @@ function dangerOk(sets, verb) {
 }
 // 只生成启动脚本, 不存档案 (配置进飞机上的临时文件, 每次覆盖)
 async function genTemp() {
+  if (patrolEditor?.enabled()) return;
   const sets = $("#cfg-sets").value;
   if (!dangerOk(sets, "生成")) return;
   setSaveEnabled(false);
@@ -458,7 +481,9 @@ async function genTemp() {
   pollLauncher(true).then(renderLauncher);
 }
 async function save(withLauncher) {
+  if (withLauncher && patrolEditor?.enabled()) return;
   const name = $("#sv-name").value.trim();
+  const knobs = readKnobs();
   const sets = $("#cfg-sets").value;
   if (!dangerOk(sets, "保存")) return;
   setSaveEnabled(!(true));
@@ -467,10 +492,10 @@ async function save(withLauncher) {
   let r;
   try {
     r = await getJSON("/api/save", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({name, knobs: readKnobs(), sets, overwrite: $("#sv-over").checked,
+      body: JSON.stringify({name, knobs, sets, overwrite: $("#sv-over").checked,
                             launcher: !!withLauncher})});
   } catch (e) { r = {ok: false, error: "连不上飞机"}; }
-  setSaveEnabled(!(!lastPreviewOk));
+  setSaveEnabled(lastPreviewOk);
   if (!r.ok) {
     msg.className = "small bad";
     msg.textContent = "✗ " + (r.error || "保存失败") + ((r.errors && r.errors.length) ? "：" + r.errors.join("；") : "");
@@ -480,13 +505,14 @@ async function save(withLauncher) {
   msg.textContent = "✓ 已保存 " + r.path + (r.launcher ? "，并生成启动脚本 " + r.launcher.command : "");
   $("#sv-cmds").innerHTML = r.launcher
     ? cmdRow("起飞：笔记本新开普通 SSH 窗口（tmux / VSCode 终端会被拒绝），登录飞机后直接运行", r.launcher.command)
+    : r.preview_only ? cmdRow("终端预览", r.dry_run_command)
     : cmdRow("1. 先核对（哪里都能跑）", r.dry_run_command) +
       cmdRow("2. 起飞 —— 必须在笔记本新开的普通 SSH 窗口里（tmux / VSCode 终端会被拒绝）", r.command);
   if (r.launcher) pollLauncher(true);
-  baseName = name; baseKnobs = readKnobs(); baseSets = sets; markChanged(); refreshSites();
+  baseName = name; baseKnobs = knobs; baseSets = sets; markChanged(); refreshSites();
   const st = formState();
   try { store("fm_cfg_form", JSON.stringify(st)); } catch (e) {}
-  if (REF) { REF.label = refLabel(st); REF.dirty = false; }
+  if (REF && !r.preview_only) { REF.label = refLabel(st); REF.dirty = dirtyOf(st); }
   HELP = null;                       // 帮助页的档案下拉框下次重新拉
 }
 // ---------------- 启动脚本状态 (和 fly.sh 运行时的自查用同一套判断) ----------------

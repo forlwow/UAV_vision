@@ -1,0 +1,201 @@
+# -*- coding: utf-8 -*-
+"""巡逻档案校验和离线航线预览。坐标以 A 为原点，X 指向 B，Z 为相对高度。"""
+
+import json
+import math
+import re
+
+
+KEYS = ("patrol_enabled", "patrol_plan")
+PREVIEW_ONLY = "巡逻档案仅供离线校验和预览，请使用 --dry-run"
+SCHEMA = {
+    "version": 1,
+    "target": "reddot",
+    "mode": "dock",
+    "defaults": {
+        "speed_mps": 1.0,
+        "scan_step_deg": 45,
+        "dwell_s": 1.5,
+        "select_timeout_s": 30,
+    },
+}
+_COMMENT_OR_STRING = re.compile(r'"(?:\\.|[^"\\])*"|#.*$')
+
+
+def plan_text(value):
+    """保留单行计划原文，允许 JSON 字符串内的 # 和 JSON 后的档案注释。"""
+    return _COMMENT_OR_STRING.sub(lambda m: "" if m[0].startswith("#") else m[0], value).strip()
+
+
+def enabled(knobs):
+    return knobs.get("patrol_enabled", "false").lower() == "true"
+
+
+def flag_errors(knobs):
+    if knobs.get("patrol_enabled", "false").lower() not in ("true", "false"):
+        return ["patrol_enabled 只能是 true 或 false"]
+    return []
+
+
+def web_conf_field(key, value):
+    """允许网页回传档案中的单行原文，包括未启用的无效计划。"""
+    if not isinstance(value, str) or len(value.strip().splitlines()) > 1:
+        raise ValueError(f"{key} 需要单行文本")
+    return plan_text(value) if key == "patrol_plan" else value.split("#", 1)[0].strip()
+
+
+def web_fields(value):
+    """将网页请求的结构化巡逻项转为同一份 .conf 输入。"""
+    if not isinstance(value, dict) or set(value) - {"enabled", "plan"}:
+        raise ValueError("patrol 必须是包含 enabled 和可选 plan 的对象")
+    if not isinstance(value.get("enabled"), bool):
+        raise ValueError("patrol.enabled 需要 true 或 false")
+    fields = {"patrol_enabled": str(value["enabled"]).lower()}
+    plan = value.get("plan")
+    if plan is not None:
+        if not isinstance(plan, dict):
+            raise ValueError("patrol.plan 必须是对象")
+        try:
+            fields["patrol_plan"] = json.dumps(plan, allow_nan=False, separators=(",", ":"))
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("patrol.plan 需要有限数值和有效 JSON") from exc
+    return fields
+
+
+def _object(value, fields, name):
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} 必须是对象")
+    unknown = sorted(value.keys() - fields)
+    if unknown:
+        raise ValueError(f"{name} 有未知字段 {', '.join(unknown)}")
+
+
+def _unique_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"patrol_plan 有重复字段 {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _number(value, name):
+    if type(value) in (int, float):
+        try:
+            number = float(value)
+            if math.isfinite(number):
+                return number
+        except OverflowError:
+            pass
+    raise ValueError(f"{name} 需要有限数字")
+
+
+def _scan_fields(raw, defaults, name):
+    step = _number(raw.get("scan_step_deg", defaults["scan_step_deg"]), f"{name}.scan_step_deg")
+    dwell = _number(raw.get("dwell_s", defaults["dwell_s"]), f"{name}.dwell_s")
+    if step not in (45, 90):
+        raise ValueError(f"{name}.scan_step_deg 只能是 45 或 90")
+    if not 1 <= dwell <= 2:
+        raise ValueError(f"{name}.dwell_s 必须在 [1, 2] s 内")
+    return {"scan_step_deg": int(step), "dwell_s": dwell}
+
+
+def profile_preview(text, cfg):
+    """将档案派生值转成路线校验需要的边界。"""
+    if cfg["TARGET_KIND"] != SCHEMA["target"] or cfg["MISSION_MODE"] != SCHEMA["mode"]:
+        raise ValueError("patrol_enabled=true 需要 target = 红点 和生效的 mode = 停靠")
+    return preview(
+        text,
+        radius=cfg["GATE_XY_MAX"],
+        height_range=(max(cfg["GATE_Z_MIN_DZ"], cfg["TELEOP_DZ_MIN"]),
+                      min(cfg["GATE_Z_MAX_DZ"], cfg["TELEOP_DZ_MAX"])),
+        takeoff_height=cfg["TAKEOFF_HEIGHT"],
+        speed_limit=cfg["PHASE_ENVELOPE"]["gate"][1],
+        rate_limit=math.degrees(cfg["GATE_YAW_RATE"]),
+    )
+
+
+def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_limit):
+    """编译场地坐标下的去程、原路回程和时间估计。"""
+    if not text:
+        raise ValueError("patrol_enabled=true 需要填写 patrol_plan")
+    try:
+        raw = json.loads(text, object_pairs_hook=_unique_keys)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("patrol_plan 需要单行 JSON 对象") from exc
+    _object(raw, {"version", "site_yaw_enu_deg", "speed_mps", "scan_step_deg", "dwell_s",
+                  "turn_rate_deg_s", "select_timeout_s", "waypoints"}, "patrol_plan")
+    if type(raw.get("version")) is not int or raw["version"] != SCHEMA["version"]:
+        raise ValueError("patrol_plan.version 必须为 1")
+    yaw = _number(raw.get("site_yaw_enu_deg"), "patrol_plan.site_yaw_enu_deg")
+    defaults = SCHEMA["defaults"]
+    speed = _number(raw.get("speed_mps", defaults["speed_mps"]), "patrol_plan.speed_mps")
+    if not 0 < speed <= speed_limit:
+        raise ValueError(f"patrol_plan.speed_mps 必须大于 0 且 ≤ {speed_limit:g} m/s")
+    rate = _number(raw.get("turn_rate_deg_s", rate_limit), "patrol_plan.turn_rate_deg_s")
+    if not 0 < rate <= rate_limit:
+        raise ValueError(f"patrol_plan.turn_rate_deg_s 必须大于 0 且 ≤ {rate_limit:.4g} °/s")
+    timeout = raw.get("select_timeout_s", defaults["select_timeout_s"])
+    if timeout is not None:
+        timeout = _number(timeout, "patrol_plan.select_timeout_s")
+        if timeout <= 0:
+            raise ValueError("patrol_plan.select_timeout_s 必须为正数或 null")
+    scan = _scan_fields(raw, defaults, "patrol_plan")
+    if not isinstance(raw.get("waypoints"), list) or not raw["waypoints"]:
+        raise ValueError("patrol_plan.waypoints 需要至少一个航点")
+
+    z_min, z_max = height_range
+    origin = dict(id="A", x_m=0.0, y_m=0.0, z_m=takeoff_height)
+    ids = {"A"}
+    points = []
+    for index, entry in enumerate(raw["waypoints"], 1):
+        name = f"patrol_plan.waypoints[{index}]"
+        _object(entry, {"id", "x_m", "y_m", "z_m", "look_yaw_deg", "scan_step_deg", "dwell_s"}, name)
+        ident = entry.get("id")
+        if not isinstance(ident, str) or not ident.strip() or not ident.isprintable():
+            raise ValueError(f"{name}.id 需要非空文本")
+        ident = ident.strip()
+        if ident in ids:
+            raise ValueError(f"{name}.id {ident!r} 重复或与起飞点 A 同名")
+        ids.add(ident)
+        name += f" ({ident})"
+        point = {key: _number(entry.get(key), f"{name}.{key}") for key in ("x_m", "y_m", "z_m")}
+        if math.hypot(point["x_m"], point["y_m"]) > radius:
+            raise ValueError(f"{name} 超出 A 周围 {radius:g} m 的水平范围")
+        if not z_min <= point["z_m"] <= z_max:
+            raise ValueError(f"{name}.z_m 必须在 [{z_min:g}, {z_max:g}] m 内")
+        point.update(id=ident, **_scan_fields(entry, scan, name))
+        if "look_yaw_deg" in entry:
+            point["look_yaw_deg"] = _number(entry["look_yaw_deg"], f"{name}.look_yaw_deg") % 360
+        points.append(point)
+
+    if not z_min <= origin["z_m"] <= z_max:
+        raise ValueError(f"patrol_plan 起飞点 A 的接入高度必须在 [{z_min:g}, {z_max:g}] m 内")
+    # 同一圆柱范围内的直线航段由端点覆盖，回程保留原航段及其高度。
+    outbound = [origin] + points
+    axes = [(p["x_m"], p["y_m"], p["z_m"]) for p in outbound]
+    distance = 2 * sum(math.dist(a, b) for a, b in zip(axes, axes[1:]))
+    transit = distance / speed
+    observation = sum(360 / rate + 360 / p["scan_step_deg"] * p["dwell_s"] for p in points)
+    if not all(map(math.isfinite, (transit, observation))):
+        raise ValueError("patrol_plan 的速度或偏航速率过小，无法计算路线耗时")
+    return {
+        "version": SCHEMA["version"], "preview_only": True, "terrain_clearance_checked": False,
+        "site_yaw_enu_deg": yaw % 360,
+        "speed_mps": speed, "turn_rate_deg_s": rate, "select_timeout_s": timeout, **scan,
+        "waypoints": points, "outbound": outbound, "return_route": list(reversed(outbound)),
+        "xy_limit_m": radius, "height_range_m": [z_min, z_max], "distance_m": distance,
+        "max_radius_m": max(math.hypot(x, y) for x, y, _ in axes),
+        "transit_s": transit, "observation_s": observation,
+    }
+
+
+def summary_lines(route):
+    outbound = " → ".join(point["id"] for point in route["outbound"])
+    inbound = " → ".join(point["id"] for point in route["return_route"])
+    return [
+        f"巡逻路线仅供离线预览，去程 {outbound}，回程 {inbound}",
+        f"总航程 {route['distance_m']:.2f} m，最大半径 {route['max_radius_m']:.2f} m，"
+        f"巡航约 {route['transit_s']:.1f} s，观察约 {route['observation_s']:.1f} s",
+        "航点高度以起飞点为基准，离地净空待评估",
+    ]
