@@ -20,6 +20,7 @@ from vb09.flight.ctx import _f, check_abort, request_abort, request_land, set_ph
 from vb09.flight.log import gate_queue
 from vb09.flight.steps.base import StepBack, StepFail
 from vb09.flight.devices import KeyReader, clamp, tilt_deg_from_quat, wrap_pi
+from vb09.flight.terminal_output import log_progress
 
 
 # =============================================================================
@@ -439,9 +440,9 @@ class MissionCtx:
                 else:
                     seen = rtxt or "没看到环"
                     self.pre = None
-                rospy.loginfo(f"    [manual] d=({pn[0]-F.INITIAL_X:+.2f},{pn[1]-F.INITIAL_Y:+.2f},"
-                              f"{pn[2]-F.INITIAL_Z:+.2f}) yaw={math.degrees(yaw):+.0f}°  {seen}  "
-                              f"(无按键 {idle:.0f}s / {C.GATE_MANUAL_TIMEOUT:.0f}s)")
+                log_progress(f"    [manual] d=({pn[0]-F.INITIAL_X:+.2f},{pn[1]-F.INITIAL_Y:+.2f},"
+                             f"{pn[2]-F.INITIAL_Z:+.2f}) yaw={math.degrees(yaw):+.0f}°  {seen}  "
+                             f"(无按键 {idle:.0f}s / {C.GATE_MANUAL_TIMEOUT:.0f}s)")
             dt = self.tick()
         F.setpoint.set_zhold_mode(tx, ty, tz, yaw, 0.0, 0.0)
 

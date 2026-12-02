@@ -28,6 +28,7 @@ from vb09.common import geom
 from vb09.flight import config as C
 from vb09.flight.steps.base import Step
 from vb09.flight.steps.common import move_to, turn_to
+from vb09.flight.terminal_output import log_progress
 
 DOCK_ERR_OK_CM = 20.0          # 验收线 (PLAN_refactor_v2 第 7 步), 只用于打印 ✓ / ✗
 DOCK_AIM_SD_OK_CM = 3.0
@@ -174,8 +175,8 @@ class Hold(Step):
                 e_med, sd = self._stats(ctx, t0, errs, d_in)
                 if ctx.dock is not None:
                     ctx.dock.update(err_cm=round(e_med * 100, 1), aim_sd_cm=sd)
-                rospy.loginfo(f"    [停靠] 还剩 {t_end - now:.0f}s  离停靠点 {e_med * 100:.0f}cm"
-                              + (f"  aim 抖动 h {sd[0]:.1f} / v {sd[1]:.1f} cm (n={sd[2]})" if sd else ""))
+                log_progress(f"    [停靠] 还剩 {t_end - now:.0f}s  离停靠点 {e_med * 100:.0f}cm"
+                             + (f"  aim 抖动 h {sd[0]:.1f} / v {sd[1]:.1f} cm (n={sd[2]})" if sd else ""))
             ctx.tick()
         e_med, sd = self._stats(ctx, t0, errs, d_in)
         e_max = max(errs) if errs else float("nan")
