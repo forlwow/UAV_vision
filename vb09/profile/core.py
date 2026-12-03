@@ -541,7 +541,7 @@ def pop_our_args(argv):
       ROS 的参数都是 `name:=value` / `__name:=x` / `_param:=v`, 不以 "-" 开头。
     """
     opts = {"site": None, "sets": [], "dry_run": False, "json": False,
-            "sites_dir": None}
+            "sites_dir": None, "patrol_live": False}
     errs = []
     rest = list(argv[:1])            # argv[0] 是脚本自己, 原样保留
     i = 1
@@ -565,6 +565,8 @@ def pop_our_args(argv):
             continue
         if a == "--dry-run":
             opts["dry_run"] = True; i += 1; continue
+        if a == "--patrol-live":
+            opts["patrol_live"] = True; i += 1; continue
         if a == "--json":
             opts["json"] = True; i += 1; continue
         if a.startswith("-"):
@@ -576,7 +578,7 @@ def pop_our_args(argv):
     return opts, rest, errs
 
 
-OUR_FLAGS = ("--site", "--sites-dir", "--set", "--dry-run", "--json")
+OUR_FLAGS = ("--site", "--sites-dir", "--set", "--dry-run", "--json", "--patrol-live")
 
 
 def parse_sets(sets, g, src="--set"):
@@ -670,6 +672,11 @@ def setup(argv, g, default_sites_dir=None):
         _die(report, g)
     if _patrol.enabled(knobs):
         report["patrol_plan"] = knobs.get("patrol_plan")
+    if opts["patrol_live"]:
+        report["patrol_live"] = True
+        if "patrol_plan" not in report:
+            report["errors"].append("--patrol-live 需要现场档案启用巡逻")
+            _die(report, g)
     knobs, w4 = _g.drop_inactive_bad(flight_knobs, inactive)
     report["warnings"] += w4
 
@@ -784,8 +791,8 @@ def finalize(report, g):
         report["derived"] = None
         report["errors"].append("生成包络摘要出错 (%s: %s)" % (type(ex).__name__, ex))
     if "patrol_plan" in report:
-        if not report["dry_run"]:
-            report["errors"].append(_patrol.PREVIEW_ONLY)
+        if not (report["dry_run"] or report.get("patrol_live")):
+            report["errors"].append(_patrol.TERMINAL_ONLY)
         elif not report["errors"]:
             try:
                 route = _patrol.profile_preview(report["patrol_plan"], g)
@@ -794,6 +801,9 @@ def finalize(report, g):
             else:
                 report["derived"]["patrol"] = route
                 report["lines"].extend(_patrol.summary_lines(route))
+                if report.get("patrol_live"):
+                    report["errors"].extend(_patrol.live_errors(route, g))
+                    report["lines"].append("巡逻实飞模式为定点扫视和原路回收，红点仅用于观察记录")
     if report["errors"]:
         _die(report, g)
     if report["dry_run"]:

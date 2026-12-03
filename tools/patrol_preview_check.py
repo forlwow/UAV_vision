@@ -164,6 +164,35 @@ class PatrolPreviewTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("--dry-run", " ".join(result["errors"]))
 
+    def test_live_flag_validates_enabled_route_without_reaching_ros(self):
+        plan = {**PLAN, "heading_reference": "takeoff_heading"}
+        body = {"name": "live_route", "knobs": KNOBS, "patrol": {"enabled": True, "plan": plan}}
+        code, saved = self.request("/api/save", body)
+        self.assertEqual(code, 200)
+        checked = subprocess.run(saved["patrol_check_command"], shell=True, capture_output=True, text=True, timeout=10)
+        self.assertEqual(checked.returncode, 0, checked.stdout)
+        self.assertIn("原路回收", checked.stdout)
+        code, result = self.terminal("live_route", "--patrol-live", "--dry-run", "--set", "VISION_LOST_ENABLE=False")
+        self.assertEqual(code, 1)
+        self.assertIn("VISION_LOST_ENABLE", " ".join(result["errors"]))
+        process = subprocess.run([sys.executable, SCRIPT, "--sites-dir", str(self.sites),
+                                  "--site", "live_route", "--patrol-live"],
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        self.assertEqual(process.returncode, 1)
+        self.assertIn("stdin 不是终端", process.stdout)
+
+    def test_live_flag_requires_supported_reference_and_enabled_route(self):
+        cases = (
+            ("live_site", {"enabled": True, "plan": PLAN}, "机头方向"),
+            ("live_disabled", {"enabled": False, "plan": PLAN}, "需要现场档案启用巡逻"),
+        )
+        for name, data, expected_error in cases:
+            with self.subTest(name=name):
+                self.assertEqual(self.request("/api/save", {"name": name, "knobs": KNOBS, "patrol": data})[0], 200)
+                code, result = self.terminal(name, "--patrol-live", "--dry-run")
+                self.assertEqual(code, 1)
+                self.assertIn(expected_error, " ".join(result["errors"]))
+
     def test_invalid_plan_reports_field(self):
         for key, value in [("x_m", 12), ("id", "P#1"), ("z_m", 0.1), ("scan_step_deg", 60)]:
             with self.subTest(key=key):

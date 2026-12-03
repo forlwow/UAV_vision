@@ -747,6 +747,8 @@ def build_telemetry(read_ground_clearance=None):
         "safety": sections.get("safety", {}),
         "gate": sections.get("gate", {}),
     }
+    if "patrol" in sections:
+        payload["patrol"] = sections["patrol"]
     if read_ground_clearance is not None:
         try:
             payload["ground_clearance"] = asdict(read_ground_clearance())

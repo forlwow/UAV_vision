@@ -199,20 +199,39 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 | `GET /api/logs` / `GET /api/log?dir=&file=` | 回放页只读日志（单文件 ≤ 40 MB） |
 | `GET /fake/snapshot.jpg` | 仅 `--fake` 模式下的模拟识别画面（支持 `--fake-kind reddot`） |
 
-### 巡逻航线预览
+### 巡逻航线与真飞入口
 
-红点停靠档案的配置页支持在俯视图点取和拖动航点，也可直接修改表格。航点使用以起飞点 A 为原点的局部坐标系，X/Y 以米为单位，航点高度相对 A。「航点坐标系」可将 X 轴正方向设为预演开始时的机头方向，也可设为起飞点指向所选地面参考点的方向。面向 X 轴正方向时，左侧是 Y 轴正方向。地面参考方向的角度按 ENU 填写，东为 0°，北为 90°。
+红点停靠档案的配置页支持在俯视图点取和拖动航点，也可直接修改表格。航点使用以起飞点 A 为原点的局部坐标系，X/Y 以米为单位，航点高度相对 A。「航点坐标系」可将 X 轴正方向设为起飞点静置时的机头方向，也可设为起飞点指向所选地面参考点的方向。面向 X 轴正方向时，左侧是 Y 轴正方向。地面参考方向的角度按 ENU 填写，东为 0°，北为 90°。
 
 `patrol_plan.heading_reference` 可选 `site` 或 `takeoff_heading`。缺省时按 `site` 读取已有航线，并校验 `site_yaw_enu_deg`。网页新建航线默认使用 `takeoff_heading`，只需要相对航点坐标，预览结果中的 `site_yaw_enu_deg` 为 `null`。切换基准时，已填的地面参考角度和航点数值保留，航点数值按选中的坐标系解释。
 
 档案包含可选的 `patrol_enabled` 和单行 JSON `patrol_plan`。关闭或缺省时，计划原文保留在档案里，原任务照常运行。开启的档案可通过 `stage14_mission.py --site <档案名> --dry-run` 在终端校验，网页保存时同时给出完整预览命令。
 
-`POST /api/preview` 和 `POST /api/save` 支持附加 `patrol: {enabled, plan}`，或回传 `GET /api/site` 返回的两项档案字段。开启且校验通过时，`derived.patrol` 提供航点、去程、原路回程、总里程、最大半径和时间估计。`GET /api/sites` 对这类档案标记 `preview_only: true`。启用航线预览的档案只能走 `--dry-run`，保存接口只返回 `dry_run_command`，生成启动脚本请求返回 422。
+`POST /api/preview` 和 `POST /api/save` 支持附加 `patrol: {enabled, plan}`，或回传 `GET /api/site` 返回的两项档案字段。开启且校验通过时，`derived.patrol` 提供航点、去程、原路回程、总里程、最大半径和时间估计。`GET /api/sites` 对这类档案标记 `preview_only: true`。巡逻档案的保存接口返回 `dry_run_command` 及 `patrol_check_command`。网页用于配置和监控，生成巡逻启动脚本的请求返回 422。
 
 `derived.patrol.terrain_clearance_checked` 当前为 `false`。网页和终端预览均提示离地净空待评估，航点高度采用相对起飞点 A 的数值。
+
+#### 机载巡逻
+
+在网页保存启用巡逻的红点停靠档案，航点坐标系选择「按起飞点静置时的机头方向」。当前实飞使用已有 VINS 和 MAVROS 的局部位置、速度及 EKF 状态。`site` 地面参考方向仍可用于预览。
+
+在普通 SSH 终端进入机载实际使用的代码目录，先运行静态检查。已核实机载版本、起降区、整条航线净空、定位与飞手接管后，再用同一份档案启动。运行第二条命令会经过机载预检并进入正常解锁和起飞流程。
+
+```bash
+python3 stage14_mission.py --site <档案名> --patrol-live --dry-run
+python3 stage14_mission.py --site <档案名> --patrol-live
+```
+
+- 预检结束锁定 A 点和当时的机头朝向。起飞后在 A 点上方稳住，再按 `T` 开始巡逻。手动转头不会旋转已校验的航线。
+- 依次飞至航点。停稳后按档案分档扫视，只记录新鲜的红点观测。扫完沿原路回到 A 后降落。当前实飞只做固定路线观察和记录。
+- `M` 或方向键回手动，需回到 A 点上方才能重新开始。`L` 和终端 EOF 请求降落。定位失效或局部坐标重置时结束巡逻并请求 PX4 降落，飞手已接管时交还控制权。
+- 网页和 `/flight_ctrl/telemetry` 的 `patrol` 对象显示状态、当前航点、扫描档位及上一档的帧数和红点轨迹号。完整扫视结果写入 `events.log`。待选时长用于离线预演。
+- 巡航速度是位置设定点的推进上限，实际航速与位置环跟踪有关。不同高度的航段同时受设定点垂直速度限制。预览时间为估算值。
 
 #### 离线巡逻仿真
 
 `python3 sim/patrol_rehearsal.py --site <档案名> --terrain ramp` 使用同一份终端预检结果，在沿场地 X 轴变化的合成地形中回放起飞、转场、分档观察、确认、返航和降落。输出包含各航段净空和各阶段的事件、时间与坐标。航段净空为零或负值，或存在地形缺测时，仿真在起飞前拒绝执行。可选 `--review P1=return` 注入确认事件，让演练从该航点原路回收。
 
 仿真采用匀速直线运动和虚拟时钟。仓库回归入口为 `python3 tools/patrol_preview_check.py`，覆盖平地、缓坡、带台阶的通行航线、地形侵入、地形缺测、操作提前返航和超时。
+
+实飞入口另有仓库自带的闭环仿真。用本机终端运行 `python3 sim/run_sim.py patrol`，在手动段提示后让模拟飞机在 A 点稳住，再按 `T`。场景 `patrol_nav_loss` 在第一段巡航中注入 VINS 断流，场景 `patrol_land` 用于在第一段按 `L` 检验降落优先。三个场景使用 ROS 桩和模拟飞行器。

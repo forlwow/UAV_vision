@@ -22,6 +22,7 @@ SITES = os.path.join(_compat.HERE, "sites")
 # 有意改变行为的用例 → {用例名: (原因, 期望 rc, 输出里必须出现的文字)}。
 #   输出不和 golden 逐字比 (golden 里留旧输出供对照), 只查 rc 和关键文字。
 EXPECT_CHANGED = {
+    "bad_flag": ("未知参数仍拒绝执行，提示增加巡逻入口", 1, "--patrol-live"),
     # 第 1a 步 (删戳点)
     "poke": ("gate_mode = 戳点 → 报错拒绝 (不能悄悄当冲刺飞)", 1, "戳点模式已删除"),
     "dash_mode": ("gate_mode = 冲刺 → 警告并忽略 (已另行核对: 去掉这条警告后和不写 gate_mode 的档案逐字相同)",

@@ -35,7 +35,7 @@ from std_msgs.msg import String
 from vb09.flight import config as C
 
 from vb09.flight.ctx import F
-from vb09.flight.ctx import SEV_FATAL, SEV_LAND, check_abort, set_phase, statustext_cb
+from vb09.flight.ctx import SEV_FATAL, SEV_LAND, check_abort, set_phase, statustext_cb, telem_put
 from vb09.flight.ground_clearance_input import start_ground_clearance
 from vb09.flight.height_config import HeightConfig
 from vb09.flight.height_control import HeightControl, HeightFault
@@ -45,7 +45,9 @@ from vb09.flight.mission import phase_gate
 from vb09.flight.phases import arm_with_confirm, cleanup_decision, confirm_auto_land, disarm_on_ground, emergency_land, force_disarm_with_timeout, phase_auto_land, phase_descend, phase_handover, phase_takeoff, pose_cb, restore_ground_mode, single_instance_guard
 from vb09.flight.preflight import preflight, print_config_summary
 from vb09.flight.safety import safety_monitor
+from vb09.flight.steps.patrol import navigation_estimate
 from vb09.flight.terminal_output import configure_terminal_output
+from vb09.profile.patrol import live_route
 
 
 # =============================================================================
@@ -122,9 +124,14 @@ def main():
     last_zdrop_trigger[0] = rospy.Time(0)
     last_fsync[0] = rospy.Time.now()
 
+    patrol = live_route(F.site_report)
+    if patrol is not None:
+        telem_put("patrol", {"state": "preflight"})
     F.phase_ref[0] = "preflight"          # 网页显示用 (safety_monitor 此时还没起)
     if not preflight(param_get, set_mode, param_pull):
         F.phase_ref[0] = "preflight_failed"
+        if patrol is not None:
+            telem_put("patrol", {"state": "preflight_failed"})
         rospy.sleep(0.5)                # 让网页来得及看到"preflight 失败"
         return 1
 
@@ -182,7 +189,15 @@ def main():
         rospy.loginfo("[offboard] OK")
 
         set_phase("arm")
-        arm_with_confirm(arm_srv)
+        if patrol is not None:
+            def verify_patrol_arm():
+                est = navigation_estimate(rospy.Time.now())
+                if est is None or est.reset_count != F.site_report["patrol_reset_count"]:
+                    raise RuntimeError("巡逻解锁前定位失效或局部坐标重置")
+
+            arm_with_confirm(arm_srv, verify=verify_patrol_arm)
+        else:
+            arm_with_confirm(arm_srv)
         rospy.logwarn("*** ARMED ***")
 
         # ---------------- 飞行序列 ----------------
@@ -202,6 +217,9 @@ def main():
                 rospy.logwarn(f"[main] LAND 路径: {F.land_reason[0]}")
                 if F.height is not None and F.height.config.active:
                     F.height.hold_for_handoff(F.land_reason[0] or "land_requested")
+                    landing_complete = phase_auto_land(set_mode)
+                elif patrol is not None:
+                    F.setpoint.set_velocity_mode(0.0, 0.0, 0.0, 0.0)
                     landing_complete = phase_auto_land(set_mode)
                 else:
                     landing_complete = emergency_land(set_mode, gz, gyaw)

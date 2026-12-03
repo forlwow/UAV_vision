@@ -96,6 +96,7 @@
         </div>
       </div>
       <div class="counts" id="gate-counts"></div>
+      <div id="patrol-status" class="small counts" hidden></div>
       <div id="dot-box" hidden></div>
     </div>
   </div>
@@ -241,13 +242,13 @@
     <ul id="pv-err" class="msgs e"></ul>
     <ul id="pv-warn" class="msgs w"></ul>
     <div id="cfg-patrol" hidden>
-      <label class="patrol-toggle"><input type="checkbox" data-patrol-enable aria-describedby="patrol-note"> 启用巡逻（仅离线预览）</label>
+      <label class="patrol-toggle"><input type="checkbox" data-patrol-enable aria-describedby="patrol-note"> 启用巡逻</label>
       <span class="small muted" id="patrol-note" data-patrol-note></span>
       <div data-patrol-editor hidden>
         <div class="patrol-options">
           <label>航点坐标系
             <select data-patrol-heading-reference aria-describedby="patrol-axes">
-              <option value="takeoff_heading">按预演开始时的机头方向</option>
+              <option value="takeoff_heading">按起飞点静置时的机头方向</option>
               <option value="site">按起飞点指向地面参考点的方向</option>
             </select>
           </label>
@@ -272,8 +273,8 @@
           <summary>观察参数</summary>
           <div class="patrol-options">
             <label>偏航速率（°/s）<input data-plan="turn_rate_deg_s" type="number" step="any" placeholder="按档案偏航上限"></label>
-            <label>待选超时（s）<input data-plan="select_timeout_s" type="number" step="any"></label>
-            <label class="patrol-toggle"><input data-patrol-manual type="checkbox"> 人工结束待选</label>
+            <label>预演待选超时（s）<input data-plan="select_timeout_s" type="number" step="any"></label>
+            <label class="patrol-toggle"><input data-patrol-manual type="checkbox"> 预演中人工结束待选</label>
           </div>
         </details>
         <div class="patrol-map-head row">

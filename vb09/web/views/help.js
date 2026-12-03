@@ -19,7 +19,7 @@ async function initHelp() {
     try { HELP = await getJSON("/api/sites"); } catch (e) { HELP = {}; }
     const cur = $("#hp-site").value || baseName;
     $("#hp-site").innerHTML = `<option value="">（不用档案 = 代码默认值）</option>` +
-      (HELP.sites || []).map(s => `<option value="${esc(s.name)}">${esc(s.name)}${s.preview_only ? "（航线预览）" : ""}</option>`).join("");
+      (HELP.sites || []).map(s => `<option value="${esc(s.name)}">${esc(s.name)}${s.preview_only ? "（巡逻档案）" : ""}</option>`).join("");
     if (cur) $("#hp-site").value = cur;
   }
   renderHelp();
@@ -51,7 +51,7 @@ function renderHelp() {
   row("#hp-c-dry", `${run}${siteArg} --dry-run`);
   const previewOnly = (h.sites || []).some(s => s.name === site && s.preview_only);
   $("#hp-c-fly2").hidden = previewOnly;
-  if (previewOnly) $("#hp-c-fly").textContent = "该档案用于巡逻航线预览";
+  if (previewOnly) $("#hp-c-fly").textContent = "巡逻在普通 SSH 终端启动。用 --patrol-live --dry-run 检查实飞档案";
   else {
     row("#hp-c-fly", `${run}${siteArg}`);
     row("#hp-c-fly2", h.launcher || "~/fly.sh");
