@@ -2,6 +2,26 @@
 """现场档案和飞行任务共用的离地高度配置。"""
 
 from dataclasses import dataclass, fields
+from math import isfinite
+
+
+PX4_HEIGHT_SOURCES = {"气压计": 0, "GPS": 1, "视觉": 3}
+
+
+@dataclass(frozen=True)
+class TakeoffBootstrap:
+    """独立近距参考可用时，装机验证过的离地接入包络。"""
+
+    max_vz_mps: float
+    timeout_s: float
+    max_clearance_m: float
+    agreement_m: float
+
+    def __post_init__(self):
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if type(value) not in (int, float) or not isfinite(value) or value <= 0:
+                raise ValueError(f"ground_clearance.bootstrap.{field.name} 须为有限正数")
 
 
 @dataclass(frozen=True)
@@ -13,6 +33,7 @@ class HeightConfig:
     agl_max_m: float = 2.50
     agl_takeoff: str = "局部 Z"
     agl_landing: str = "局部 Z"
+    agl_px4_height_source: str = "任一非测距"
     agl_takeoff_max_m: float = 2.50
     agl_land_handoff_m: float = 0.40
     agl_margin_m: float = 0.15
@@ -90,6 +111,7 @@ HEIGHT_KNOBS = [
     _number("agl_max_m", "最高净空", "m", 0.30, 12.0),
     _choice("agl_takeoff", "起飞高度参照", ["局部 Z", "激光辅助"]),
     _choice("agl_landing", "降落高度参照", ["局部 Z", "激光辅助"]),
+    _choice("agl_px4_height_source", "预期 PX4 主高度源", ["任一非测距", *PX4_HEIGHT_SOURCES]),
     _number("agl_takeoff_max_m", "起飞净空上限", "m", 0.40, 12.0),
     _number("agl_land_handoff_m", "降落交接净空", "m", 0.20, 1.50),
     _number("agl_margin_m", "制动余量", "m", 0.05, 0.75, True),

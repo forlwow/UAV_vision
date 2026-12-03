@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(HERE, "stubs"))
 sys.path.insert(1, os.path.dirname(HERE))
 
 import rospy                                      # noqa: E402  (桩)
-from mavros_msgs.msg import State, ExtendedState  # noqa: E402
+from mavros_msgs.msg import State, ExtendedState, EstimatorStatus  # noqa: E402
 from geometry_msgs.msg import PoseStamped, TwistStamped  # noqa: E402
 from nav_msgs.msg import Odometry                 # noqa: E402
 from sensor_msgs.msg import BatteryState          # noqa: E402
@@ -28,6 +28,9 @@ from std_msgs.msg import String                   # noqa: E402
 
 G = 9.81
 scenario = sys.argv[1] if len(sys.argv) > 1 else "normal"
+HEIGHT_SCENARIOS = {"dock_height", "dock_height_blind", "dock_height_land_refused"}
+height_active = scenario in HEIGHT_SCENARIOS
+height_blind = scenario == "dock_height_blind"
 extra = sys.argv[2:]
 random.seed(3)
 
@@ -75,6 +78,9 @@ with open(os.path.join(sites, "sim.conf"), "w") as f:
             % (D_BACK, L_F, L_R))
     if scenario.startswith("dock"):
         f.write("mode=停靠\ndock_hold=6\n")          # 停靠: 字符串旋钮只能写在档案里
+    if height_active:
+        f.write("agl_mode=启用\nagl_min_enable=启用\nagl_max_enable=启用\n"
+                "agl_takeoff=激光辅助\nagl_landing=激光辅助\n")
     if scenario in ("dock_vscan", "dock_reddot"):
         f.write("vscan=0.3\n")                      # 停靠后上下扫描 (2026-11-05)
     if RD:
@@ -111,6 +117,7 @@ class Vehicle(object):
         self.max_past = -9.0            # 机头过纸面最远多少
         self.max_tilt = 0.0
         self.disarm_air = False
+        self.land_requests = 0
         self.log = []
 
     def on_sp(self, m):
@@ -129,10 +136,8 @@ class Vehicle(object):
             aff = [0.0, 0.0, 0.0] if tm & 448 else [sp.acceleration_or_force.x,
                                                     sp.acceleration_or_force.y,
                                                     sp.acceleration_or_force.z]
-            if not tm & 7:
-                vc = [vff[i] + self.KP * (pos[i] - self.p[i]) for i in range(3)]
-            else:
-                vc = [sp.velocity.x, sp.velocity.y, sp.velocity.z]
+            vc = [vff[i] + (0.0 if tm & (1 << i) else self.KP * (pos[i] - self.p[i]))
+                  for i in range(3)]
             a_cmd = [aff[i] + self.KV * (vc[i] - self.v[i]) for i in range(3)]
             if not tm & 1024:
                 e = math.atan2(math.sin(sp.yaw - self.yaw), math.cos(sp.yaw - self.yaw))
@@ -208,7 +213,10 @@ rospy.Subscriber("/mavros/setpoint_raw/local", None, veh.on_sp)
 
 def set_mode(custom_mode=""):
     class R: mode_sent = True
-    if custom_mode == "OFFBOARD" and time.time() - veh.sp_t > 0.5:
+    if custom_mode == "AUTO.LAND":
+        veh.land_requests += 1
+    if ((custom_mode == "OFFBOARD" and time.time() - veh.sp_t > 0.5)
+            or (custom_mode == "AUTO.LAND" and scenario == "dock_height_land_refused")):
         R.mode_sent = False
     else:
         veh.mode = custom_mode
@@ -234,6 +242,9 @@ def command(**kw):
 
 
 PARAMS = {"COM_OBL_ACT": ("i", 2), "MPC_TILTMAX_AIR": ("r", 25.0), "MPC_XY_VEL_MAX": ("r", 5.0)}
+if height_active:
+    PARAMS.update(COM_OBL_ACT=("i", 0), COM_OBL_RC_ACT=("i", 4), COM_OF_LOSS_T=("r", 1.0),
+                  EKF2_HGT_MODE=("i", 3), EKF2_RNG_AID=("i", 0), MPC_ALT_MODE=("i", 0))
 
 
 def param_get(param_id=""):
@@ -338,6 +349,8 @@ def sim_loop():
              m.pose.orientation.w) = q
             rospy._pub("/mavros/local_position/pose", m)
             t = TwistStamped()
+            if height_active:
+                t.header.stamp = m.header.stamp
             t.twist.linear.x, t.twist.linear.y, t.twist.linear.z = veh.v
             rospy._pub("/mavros/local_position/velocity_local", t)
         if k % 20 == 0:                                  # 10Hz vins
@@ -352,6 +365,12 @@ def sim_loop():
             e = ExtendedState()
             e.landed_state = 1 if veh.p[2] < 0.05 else 2
             rospy._pub("/mavros/extended_state", e)
+            if height_active:
+                est = EstimatorStatus()
+                est.attitude_status_flag = est.velocity_horiz_status_flag = est.velocity_vert_status_flag = True
+                est.pos_vert_abs_status_flag = est.pos_horiz_rel_status_flag = True
+                est.pos_horiz_abs_status_flag = est.const_pos_mode_status_flag = False
+                rospy._pub("/mavros/estimator_status", est)
         if scenario == "lowbatt" and math.hypot(veh.v[0], veh.v[1]) > 2.0:
             b = BatteryState()
             b.voltage = 13.0                              # 冲刺中掉电压 → LAND 请求
@@ -402,6 +421,37 @@ def sim_loop():
 
 rospy.PRINT[0] = os.environ.get("SIM_QUIET") != "1"
 import stage14_mission as S                       # noqa: E402  (档案 setup 在 import 时)
+if height_active:
+    from vb09.flight import runner
+    from vb09.flight.ground_clearance_input import BootstrapInput, GroundClearanceInput
+    from vb09.flight.height_config import TakeoffBootstrap
+    from vb09.perception.ground_clearance import GroundClearanceObservation
+
+    ground_clearance = .18
+    sensor_offset = .13 if height_blind else .04
+    ground_slant = ground_clearance - sensor_offset
+
+    def simulated_clearance():
+        clearance = ground_clearance + veh.p[2]
+        slant = clearance - sensor_offset
+        if height_blind and slant < .10:
+            # 注入会通过协议门限的盲区假值。
+            slant, clearance = .25, .25 + sensor_offset
+        return GroundClearanceObservation(rospy.Time.now().to_sec(), slant, clearance,
+                                          valid=True, reason="ok", beam_down_cos=1.0)
+
+    def simulated_reference():
+        clearance = ground_clearance + veh.p[2]
+        return GroundClearanceObservation(rospy.Time.now().to_sec(), clearance, clearance,
+                                          valid=True, reason="ok", beam_down_cos=1.0)
+
+    bootstrap = None
+    if height_blind:
+        bootstrap = BootstrapInput(TakeoffBootstrap(.20, 2.5, .48, .025),
+                                   simulated_reference, lambda: True)
+    source = GroundClearanceInput(simulated_clearance, (.23 if height_blind else .14, 4.0),
+                                  (ground_slant - .01, ground_slant + .01), bootstrap=bootstrap)
+    runner.start_ground_clearance = lambda _: source
 threading.Thread(target=sim_loop, daemon=True).start()
 if os.environ.get("SIM_WEB_SEL"):                 # 手动测试: 起飞前网页选点 (轨迹号), Detect 应优先用它
     def _web_sel():
@@ -472,3 +522,20 @@ print("gate.csv %d 行, 列 %d" % (len(rows) - 1, len(rows[0].split(","))))
 print("日志目录", os.path.join(logs, d))
 with open(os.path.join(logs, d, "sim_config_msg.json"), "w") as f:      # 等价验证用 (tools/baseline)
     json.dump(config[-1] if config else None, f, ensure_ascii=False, indent=1, sort_keys=True)
+
+if height_active:
+    from vb09.flight.ctx import F
+    with open(os.path.join(logs, d, "height_control.jsonl"), encoding="utf-8") as f:
+        height_frames = [r for r in map(json.loads, f) if "decision" in r]
+    states = {r["decision"]["state"] for r in height_frames}
+    print("高度状态 %s · AUTO.LAND 请求次数 %d · 交接 %s" %
+          (", ".join(sorted(states)), veh.land_requests, F.landing_handoff[0]))
+    assert {"laser_takeoff", "takeoff_reached", "laser_landing", "land_handoff"} <= states
+    assert ("takeoff_bootstrap" in states) == height_blind
+    assert all(r["effective"].get("pz") is None for r in height_frames
+               if r["decision"]["state"] in ("takeoff_bootstrap", "laser_takeoff", "laser_landing"))
+    assert veh.land_requests == 1 and not veh.disarm_air
+    if scenario == "dock_height_land_refused":
+        assert rc != 0 and F.landing_handoff[0] == "unconfirmed"
+    else:
+        assert rc == 0 and not veh.armed and F.landing_handoff[0] == "confirmed"

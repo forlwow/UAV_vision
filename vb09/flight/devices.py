@@ -11,6 +11,7 @@ vb09/flight/devices.py —— 飞机的输入输出: 遥测汇聚 (Telemetry) / 
 import math
 import sys
 import threading
+import time
 
 import rospy
 from mavros_msgs.msg import PositionTarget
@@ -30,6 +31,8 @@ class Telemetry:
 
     def __init__(self):
         self.state = None
+        self._state_received = None
+        self._connected_since = None
         self.pose = None
         self.pose_time = None
         self.pose_stamp_prev = None
@@ -45,6 +48,7 @@ class Telemetry:
         self.estimator_status = None
         self.estimator_time = None
         self.extended_state = None
+        self._extended_state_received = None
 
         self._z_filt = None
         self._yaw = 0.0
@@ -59,7 +63,14 @@ class Telemetry:
 
     def set_state(self, m):
         with self._lock:
+            now = time.monotonic()
+            if m.connected and self._connected_since is None:
+                self._connected_since = now
+            elif not m.connected:
+                self._connected_since = None
+                self._extended_state_received = None
             self.state = m
+            self._state_received = now
 
     def set_pose(self, m):
         with self._lock:
@@ -162,6 +173,21 @@ class Telemetry:
     def set_extended_state(self, m):
         with self._lock:
             self.extended_state = m
+            self._extended_state_received = time.monotonic()
+
+    def fcu_status(self, *, after=None):
+        """返回当前链接上的新鲜模式与着陆状态，过期或未收到时返回未知。"""
+        with self._lock:
+            now = time.monotonic()
+            if (self._connected_since is None or now - self._state_received > 3.0
+                    or (after is not None and (self._state_received <= after
+                                               or self._connected_since > after))):
+                return None, None
+            t = self._extended_state_received
+            landed = (self.extended_state.landed_state if t is not None
+                      and t >= self._connected_since and now - t <= 3.0
+                      and (after is None or t > after) else None)
+            return self.state, landed
 
     def z_filtered(self):
         with self._lock:

@@ -128,6 +128,45 @@ class GroundClearanceTelemetryTest(unittest.TestCase):
         self.assertIsNone(observation['clearance_m'])
         self.assertEqual(observation['reason'], 'range_frame_mismatch')
 
+    def test_bootstrap_consumes_independent_range_and_fresh_primary_diagnostics(self):
+        self.ros.resolve_name = lambda topic: topic
+        self.ros.get_param.return_value = {
+            'enabled': True, 'ground_slant_limits_m': [.04, .06], 'control_limits_m': [.23, 4.0],
+            'sensor_offset_flu_m': [0, 0, -.13], 'sensor_to_body_quat_xyzw': list(pitch(90)),
+            'bootstrap': {
+                'range_topic': '/test/independent_range', 'range_frame_id': 'reference_down',
+                'control_limits_m': [.05, .6],
+                'sensor_offset_flu_m': [0, 0, -.02], 'sensor_to_body_quat_xyzw': list(pitch(90)),
+                'envelope': {'max_vz_mps': .15, 'timeout_s': 2.0, 'max_clearance_m': .45, 'agreement_m': .02},
+            },
+        }
+        diagnostics = SimpleNamespace(DiagnosticArray=object)
+        with patch.multiple('sensor_msgs.msg', Imu=object, Range=object, create=True):
+            with patch.dict(sys.modules, {'diagnostic_msgs.msg': diagnostics}):
+                source = start_ground_clearance(self.ros)
+            self.ros.get_param.return_value['bootstrap']['range_topic'] = '/vb09/tfmini_plus/range'
+            with self.assertRaisesRegex(ValueError, '独立测距话题'):
+                start_ground_clearance(self.ros)
+        callbacks = {call.args[0]: call.args[2] for call in self.ros.Subscriber.call_args_list}
+        header = SimpleNamespace(stamp=self.stamp(10.0), frame_id='reference_down')
+        callbacks['/mavros/imu/data'](SimpleNamespace(
+            header=header, orientation=SimpleNamespace(x=0, y=0, z=0, w=1), orientation_covariance=[0],
+        ))
+        callbacks['/test/independent_range'](SimpleNamespace(
+            header=header, range=.13, min_range=.02, max_range=1.0,
+        ))
+        self.assertAlmostEqual(source.bootstrap.snapshot().clearance_m, .15)
+        self.assertFalse(source.bootstrap.primary_ready())
+        status = SimpleNamespace(name='/tfmini_plus', message='out_of_range', values=[
+            SimpleNamespace(key='mode', value='observe'), SimpleNamespace(key='age_s', value='.01'),
+        ])
+        callbacks['/diagnostics'](SimpleNamespace(header=header, status=[status]))
+        self.assertTrue(source.bootstrap.primary_ready())
+        self.assertFalse(source().valid)
+        status.message = 'disconnected'
+        callbacks['/diagnostics'](SimpleNamespace(header=header, status=[status]))
+        self.assertFalse(source.bootstrap.primary_ready())
+
 
 if __name__ == '__main__':
     unittest.main()

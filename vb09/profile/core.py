@@ -753,14 +753,14 @@ def finalize(report, g):
     report["errors"] += e
     height = HeightConfig.from_knobs(report["knobs"])
     report["errors"].extend(height.errors())
-    if height.laser_takeoff:
+    if height.active:
         if height.agl_takeoff_max_m <= g["TAKEOFF_HEIGHT"] + height.agl_margin_m:
             report["errors"].append("起飞净空上限须高于起飞高度与制动余量之和，并预留装机离地高度")
         if g["TAKEOFF_HEIGHT"] + height.agl_margin_m >= g["MAX_HEIGHT"]:
-            report["errors"].append("激光起飞目标高度与制动余量之和不得达到全局安全硬顶 MAX_HEIGHT")
+            report["errors"].append("受保护起飞目标高度与制动余量之和不得达到全局安全硬顶 MAX_HEIGHT")
         reach_s = g.get("TAKEOFF_REACH_S", 0.5)
         if g["TAKEOFF_HEIGHT"] / height.agl_vz_max + reach_s + 2.0 >= g["TAKEOFF_TIMEOUT"]:
-            report["errors"].append("激光起飞限速无法在起飞超时 TAKEOFF_TIMEOUT 内到位")
+            report["errors"].append("受保护起飞限速无法在起飞超时 TAKEOFF_TIMEOUT 内到位")
     if height.laser_landing and g["MAX_HEIGHT"] / height.agl_vz_max + 2.0 >= g["DESCEND_TIMEOUT"]:
         report["errors"].append("激光降落限速无法在下降超时 DESCEND_TIMEOUT 内覆盖最大高度")
     for x in w:

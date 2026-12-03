@@ -12,6 +12,8 @@ class PositionTarget(object):
 class State(object):
     def __init__(self): self.connected = True; self.armed = False; self.mode = "POSCTL"
 class ExtendedState(object):
+    LANDED_STATE_UNDEFINED, LANDED_STATE_ON_GROUND, LANDED_STATE_IN_AIR = 0, 1, 2
+    LANDED_STATE_TAKEOFF, LANDED_STATE_LANDING = 3, 4
     def __init__(self): self.landed_state = 1; self.vtol_state = 0
 class EstimatorStatus(object):
     pass

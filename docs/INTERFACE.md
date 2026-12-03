@@ -157,6 +157,12 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 
 启用后 `/flight_ctrl/telemetry` 带有 `ground_clearance` 快照。`stamp_s` 是测距消息的 ROS 时间戳，`slant_m` 是斜距，`clearance_m` 是机体参考点到测距落点的垂直距离，`age_s` 是斜距样本的年龄，`attitude_skew_s` 是匹配到的姿态与测距的时间差绝对值。`valid` 为 `false` 时，`reason` 给出原因，未取得的数值为 `null`。快照读取异常时只报告 `valid` 和 `reason`，原有任务遥测照常发布。
 
+主动高度保护在同一字典中读取 `control_limits_m`、`ground_slant_limits_m` 和可选的 `reliable_slant_min_m`。前两项分别是装机验证过的机体净空范围与独立量得的地面静置原始斜距范围。可靠斜距近端默认取 TFmini Plus 的规格下限 0.10 m，现场按实测收紧。静置范围以实际起落架、传感器位置和起飞面测量为准。预检先核对斜距落在该范围内，然后才用稳定净空建立起飞基准。
+
+静置斜距范围触及盲区时，主动模式需要配置 `~ground_clearance.bootstrap`。它接入另一个已装机标定的近距测距器，使用独立的 `range_topic`、`range_frame_id`、`sensor_offset_flu_m`、`sensor_to_body_quat_xyzw` 和 `control_limits_m`，共用 MAVROS 姿态。子字典 `envelope` 的 `max_vz_mps`、`timeout_s`、`max_clearance_m`、`agreement_m` 分别给出接入段的限速、超时、净空上限和两路净空计入安装及测量误差后的允许差值。这些量来自装机台架标定。主 TFmini Plus 使用 `observe`，其节点名和诊断话题可通过 `tfmini_node` 与 `diagnostics_topic` 指定，默认 `/tfmini_plus` 与 `/diagnostics`。诊断只核对串口仍有近期测距帧。
+
+接入阶段由独立参考建立地面基准，与主测距的时间配对及净空误差同时用于判定何时恢复可靠斜距。对应遥测为 `height_protection.latest.bootstrap_reference`。独立近距参考缺失或无效时，盲区内的主动起飞会在预检被拦截。使用关闭或只记录的档案时可单独观测 TFmini Plus 数据。
+
 ---
 
 ## 5. 飞行日志目录（`~/uav_logs/flight_NNNN/`）

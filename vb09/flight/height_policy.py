@@ -33,11 +33,12 @@ class Decision:
 
 
 class HeightPolicy:
-    def __init__(self, config, takeoff_h, takeoff_tolerance, takeoff_dwell):
+    def __init__(self, config, takeoff_h, takeoff_tolerance, takeoff_dwell, takeoff_timeout=None):
         self.config = config
         self.takeoff_h = takeoff_h
         self.takeoff_tolerance = min(takeoff_tolerance, 0.12)
         self.takeoff_dwell = takeoff_dwell
+        self.takeoff_timeout = takeoff_timeout
         self.decision = Decision()
         self.baseline = None
         self.takeoff_z = None
@@ -49,10 +50,25 @@ class HeightPolicy:
         self._stage = None
         self._assist_reference = None
         self._correction = None
+        self._takeoff_progress = None
+        self._ground_slant_limits = None
+        self._bootstrap = None
+        self._takeoff_start = None
+        self._sensor_floor = None
+        self._sensor_slant_min = None
 
-    def initialize(self, estimate, baseline):
+    def initialize(self, estimate, baseline, *, ground_slant_limits=None, bootstrap=None,
+                   sensor_floor=None, sensor_slant_min=None):
         self.reset_count = estimate.reset_count
         self.baseline = baseline
+        self._ground_slant_limits = ground_slant_limits
+        self._bootstrap = bootstrap
+        self._sensor_floor = sensor_floor
+        self._sensor_slant_min = sensor_slant_min
+
+    @property
+    def bootstrap_pending(self):
+        return self._bootstrap is not None
 
     def fault(self, reason):
         if self.decision.state != "fault":
@@ -76,7 +92,7 @@ class HeightPolicy:
         started, _, stamp = self._stable
         return now - started >= seconds and obs.stamp_s - stamp >= seconds * 0.8
 
-    def update(self, now, phase, segment, obs, estimate):
+    def update(self, now, phase, segment, obs, estimate, reference=None):
         if self.decision.state == "fault":
             return self.decision
         c = self.config
@@ -89,19 +105,20 @@ class HeightPolicy:
                 self._holding = self._rearm = None
             self._stage = stage
             self._stable = self._violation = self._assist_reference = self._correction = None
+            self._takeoff_progress = None
 
         reset_guarded = (
-            (phase == "takeoff" and c.laser_takeoff)
+            (phase == "takeoff" and c.active)
             or (phase == "descend" and c.laser_landing)
             or (phase == "gate" and c.agl_mode == "启用" and (not stage[1] or self._holding is not None))
         )
         if reset_guarded and estimate.reset_count != self.reset_count:
             return self.fault("suspected_local_reset")
 
-        if phase == "takeoff" and c.laser_takeoff:
-            self.decision = self._assist(now, obs, estimate, takeoff=True)
+        if phase == "takeoff" and c.active:
+            self.decision = self._takeoff(now, obs, estimate, reference)
         elif phase == "descend" and c.laser_landing:
-            self.decision = self._assist(now, obs, estimate, takeoff=False)
+            self.decision = self._land(now, obs, estimate)
         elif phase == "gate" and c.agl_mode != "关闭":
             decision = self._cruise(now, obs, estimate, stage[1])
             self.decision = decision if c.agl_mode == "启用" else replace(
@@ -110,48 +127,127 @@ class HeightPolicy:
             self.decision = Decision("local_z", "phase_exempt")
         return self.decision
 
-    def _assist(self, now, obs, estimate, *, takeoff):
+    def _takeoff(self, now, obs, estimate, reference):
         c = self.config
         if not estimate.valid:
             return self.fault("estimate_invalid")
-        if self.decision.state == ("takeoff_reached" if takeoff else "land_handoff"):
+        if self.decision.state == "takeoff_reached":
+            return self.decision
+        boot = self._bootstrap
+        source = reference if boot is not None else obs
+        if source is None or not source.valid:
+            reason = source.reason if source is not None else "no_bootstrap_reference"
+            return self.fault("range_" + reason)
+        height = source.clearance_m
+        z = estimate.position[2]
+        upward = max(0.0, estimate.velocity[2])
+        if height + upward ** 2 >= c.agl_takeoff_max_m - c.agl_margin_m:
+            return self.fault("takeoff_upper_limit")
+
+        if self._assist_reference is None:
+            ground_slant = self._ground_slant_limits
+            if (self.baseline is None or abs(height - self.baseline) > 0.08
+                    or (boot is None and ground_slant is not None
+                        and not ground_slant[0] <= obs.slant_m <= ground_slant[1])):
+                return self.fault("takeoff_baseline_changed")
+            self._assist_reference = (z, self.baseline)
+            self._takeoff_start = now
+        elapsed = now - self._takeoff_start
+        if self.takeoff_timeout is not None and elapsed >= self.takeoff_timeout:
+            return self.fault("protected_takeoff_timeout")
+        start_z, start_height = self._assist_reference
+
+        if boot is not None:
+            if elapsed >= boot.timeout_s:
+                return self.fault("takeoff_range_acquire_timeout")
+            if height + upward ** 2 >= boot.max_clearance_m:
+                return self.fault("takeoff_bootstrap_ceiling")
+            fault = self._motion_fault(1, z, height)
+            if fault is not None:
+                return self.fault(fault)
+            # 两路须同时有效。独立参考先证明已越过主测距的装机近端，再校验主测距。
+            aligned = obs.valid and obs.beam_down_cos is not None and abs(obs.stamp_s - source.stamp_s) <= 0.05
+            agreement = obs.clearance_m - height if aligned else 0.0
+            # 用参考净空与主光束的投影反推实际斜距下界，防止盲区稳定假值提前接入。
+            slant_lower = obs.slant_m - (agreement + boot.agreement_m) / obs.beam_down_cos if aligned else 0.0
+            eligible = (aligned and height - boot.agreement_m > self._sensor_floor
+                        and slant_lower >= self._sensor_slant_min
+                        and abs(agreement) <= boot.agreement_m and hypot(*estimate.velocity[:2]) <= 0.35)
+            pair = replace(source, stamp_s=min(source.stamp_s, obs.stamp_s)) if aligned else source
+            if not self._window(now, pair, agreement, eligible, c.agl_stable_s, tolerance=boot.agreement_m):
+                if self._check_reversal(now, 1, z, height):
+                    return self.fault("height_motion_reversed")
+                if self._range_stalled(now, height, estimate.velocity[2], boot.max_vz_mps):
+                    return self.fault("takeoff_range_stalled")
+                return Decision("takeoff_bootstrap", "waiting_for_verified_range", boot.max_vz_mps)
+            self._bootstrap = self._stable = self._correction = self._takeoff_progress = None
+            height = obs.clearance_m
+            if height + upward ** 2 >= c.agl_takeoff_max_m - c.agl_margin_m:
+                return self.fault("takeoff_upper_limit")
+
+        fault = self._motion_fault(1, z, height)
+        if fault is not None:
+            return self.fault(fault)
+        error = self.takeoff_h - ((height - start_height) if c.laser_takeoff else (z - start_z))
+        if self._window(now, obs, height, abs(error) <= self.takeoff_tolerance and estimate.settled,
+                        self.takeoff_dwell):
+            self.takeoff_z = z
+            return Decision("takeoff_reached", "target_reached", 0.0)
+        if error < -2 * self.takeoff_tolerance:
+            return self.fault("takeoff_overshoot")
+        vz = max(-min(0.20, c.agl_vz_max), min(c.agl_vz_max, 2.0 * error))
+        if self._check_reversal(now, 1 if vz > 0.08 else 0, z, height):
+            return self.fault("height_motion_reversed")
+        if self._range_stalled(now, height, estimate.velocity[2], vz):
+            return self.fault("takeoff_range_stalled")
+        state = "laser_takeoff" if c.laser_takeoff else "local_z_takeoff"
+        return Decision(state, "rising" if vz >= 0.0 else "settling", vz)
+
+    def _motion_fault(self, direction, z, height):
+        start_z, start_height = self._assist_reference
+        dz, dh = z - start_z, height - start_height
+        if direction * dz < -0.10 or direction * dh < (-0.10 if direction > 0 else -0.15):
+            return "height_motion_reversed"
+        if abs(dz - dh) > max(0.25, 0.20 * max(abs(dz), abs(dh))):
+            return "height_motion_disagrees"
+        return None
+
+    def _range_stalled(self, now, height, measured_vz, command_vz):
+        """PX4 已报告上升时，防止局部 Z 和测距同时保持一段假平台。"""
+        if command_vz <= 0.08:
+            self._takeoff_progress = None
+            return False
+        if self._takeoff_progress is None:
+            self._takeoff_progress = (now, height, 0.0)
+            return False
+        last, start_height, travelled = self._takeoff_progress
+        travelled = max(0.0, travelled + measured_vz * min(max(now - last, 0.0), 0.2))
+        self._takeoff_progress = (now, start_height, travelled)
+        return travelled - (height - start_height) > max(0.15, self.config.agl_margin_m)
+
+    def _land(self, now, obs, estimate):
+        c = self.config
+        if not estimate.valid:
+            return self.fault("estimate_invalid")
+        if self.decision.state == "land_handoff":
             return self.decision
         if not obs.valid:
+            if self._assist_reference is None and obs.reason == "above_calibrated_range":
+                return Decision("land_handoff", "above_laser_range", 0.0)
             return self.fault("range_" + obs.reason)
-        height = obs.clearance_m
-        z = estimate.position[2]
+        height, z = obs.clearance_m, estimate.position[2]
         if self._assist_reference is None:
             self._assist_reference = (z, height)
-            if takeoff and (self.baseline is None or abs(height - self.baseline) > 0.08):
-                return self.fault("takeoff_baseline_changed")
-        start_z, start_height = self._assist_reference
-        if (takeoff and (z < start_z - 0.10 or height < start_height - 0.10)
-                or not takeoff and (z > start_z + 0.10 or height > start_height + 0.15)):
-            return self.fault("height_motion_reversed")
-        disagree_tol = max(0.25, 0.20 * max(abs(z - start_z), abs(height - start_height)))
-        if abs((z - start_z) - (height - start_height)) > disagree_tol:
-            return self.fault("height_motion_disagrees")
-
-        if takeoff:
-            if height >= c.agl_takeoff_max_m - c.agl_margin_m:
-                return self.fault("takeoff_upper_limit")
-            error = self.baseline + self.takeoff_h - height
-            if self._window(now, obs, height, abs(error) <= self.takeoff_tolerance and estimate.settled,
-                            self.takeoff_dwell):
-                self.takeoff_z = z
-                return Decision("takeoff_reached", "target_reached", 0.0)
-            if error < -2 * self.takeoff_tolerance:
-                return self.fault("takeoff_overshoot")
-            vz = max(-min(0.20, c.agl_vz_max), min(c.agl_vz_max, 2.0 * error))
-            if self._check_reversal(now, 1 if vz > 0.08 else 0, z, height):
-                return self.fault("height_motion_reversed")
-            return Decision("laser_takeoff", "rising" if vz >= 0.0 else "settling", vz)
+        fault = self._motion_fault(-1, z, height)
+        if fault is not None:
+            return self.fault(fault)
 
         remaining = height - c.agl_land_handoff_m
         near_ground = remaining <= 0.02
         if self._window(now, obs, height, near_ground and estimate.settled, 0.20, tolerance=0.05):
             return Decision("land_handoff", "near_ground", 0.0)
-        if near_ground:
+        descent = max(0.0, -estimate.velocity[2])
+        if remaining <= 0.02 + descent ** 2:
             self._correction = None
             return Decision("land_settling", "confirming_near_ground", 0.0)
         vz = -min(c.agl_vz_max, max(0.08, remaining))
@@ -168,17 +264,14 @@ class HeightPolicy:
             return False
         _, started, ref_z, ref_height = self._correction
         # 随同向运动推进参考极值，以便捕获爬升/下降中段的反向运动
-        if direction > 0:
-            ref_z = max(ref_z, z)
-            ref_height = max(ref_height, height)
-        else:
-            ref_z = min(ref_z, z)
-            ref_height = min(ref_height, height)
+        extreme = max if direction > 0 else min
+        ref_z = extreme(ref_z, z)
+        ref_height = height if height is None or ref_height is None else extreme(ref_height, height)
         self._correction = (direction, started, ref_z, ref_height)
         if now - started < 0.60:
             return False
         return (direction * (z - ref_z) < -0.10
-                or direction * (height - ref_height) < -0.15)
+                or (height is not None and direction * (height - ref_height) < -0.15))
 
     def _cruise(self, now, obs, estimate, excluded):
         c = self.config
@@ -238,12 +331,10 @@ class HeightPolicy:
             speed = -min(c.agl_vz_max, max(0.05, 1.5 * (height - high_target)))
         else:
             speed = 0.0
-        direction = 1 if speed > 0.08 else -1 if speed < -0.08 else 0
-        if direction == 0:
-            self._correction = None
-        elif self._correction is None or direction != self._correction[0]:
-            self._correction = (direction, now, estimate.position[2])
-        elif now - self._correction[1] >= 0.60 and direction * (estimate.position[2] - self._correction[2]) < -0.10:
+        direction = 1 if speed > 0.0 else -1 if speed < 0.0 else 0
+        # 横移尚未刹住时，净空可能因光斑扫过台阶而变化。此时用 Z 判定反向。
+        height_for_reversal = height if hypot(*estimate.velocity[:2]) <= 0.35 and estimate.tilt_deg <= 15 else None
+        if self._check_reversal(now, direction, estimate.position[2], height_for_reversal):
             if running:
                 return self.fault("height_motion_reversed")
             self._holding = self._violation = self._stable = self._correction = None

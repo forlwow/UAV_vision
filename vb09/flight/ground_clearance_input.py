@@ -1,19 +1,49 @@
 # -*- coding: utf-8 -*-
 """将 ROS 测距和 MAVROS 姿态消息接到离地观测。"""
 
-from dataclasses import dataclass
+import math
+import time
+from dataclasses import dataclass, replace
 from typing import Callable, Optional, Tuple
 
+from vb09.flight.height_config import TakeoffBootstrap
 from vb09.perception.ground_clearance import GroundClearance, GroundClearanceConfig
+from vb09.perception.tfmini_plus import HARDWARE_MIN_DISTANCE_CM
+
+
+@dataclass(frozen=True)
+class BootstrapInput:
+    config: TakeoffBootstrap
+    snapshot: Callable
+    primary_ready: Callable
 
 
 @dataclass(frozen=True)
 class GroundClearanceInput:
     snapshot: Callable
     control_limits: Optional[Tuple[float, float]]
+    ground_slant_limits: Optional[Tuple[float, float]] = None
+    reliable_slant_min: float = HARDWARE_MIN_DISTANCE_CM / 100
+    bootstrap: Optional[BootstrapInput] = None
 
     def __call__(self):
         return self.snapshot()
+
+
+def _limits(value, name):
+    if value is None:
+        return None
+    if (not isinstance(value, (list, tuple)) or len(value) != 2
+            or not all(type(v) in (int, float) for v in value)
+            or not 0 <= value[0] < value[1] < float('inf')):
+        raise ValueError(f'{name} 须为装机实测的 [最低, 最高] 米')
+    return tuple(value)
+
+
+def _name(value, field):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'ground_clearance.{field} 须为非空字符串')
+    return value
 
 
 def start_ground_clearance(ros):
@@ -28,42 +58,97 @@ def start_ground_clearance(ros):
     if not enabled:
         return None
 
-    range_topic = settings.pop('range_topic', '/vb09/tfmini_plus/range')
-    attitude_topic = settings.pop('attitude_topic', '/mavros/imu/data')
-    range_frame_id = settings.pop('range_frame_id', 'tfmini_plus_down')
-    control_limits = settings.pop('control_limits_m', None)
-    if control_limits is not None:
-        if (not isinstance(control_limits, (list, tuple)) or len(control_limits) != 2
-                or not all(type(v) in (int, float) for v in control_limits)
-                or not 0 <= control_limits[0] < control_limits[1] < float('inf')):
-            raise ValueError('ground_clearance.control_limits_m 必须是装机验证过的 [最低, 最高] 净空')
-        control_limits = tuple(control_limits)
-    for name, value in (('range_topic', range_topic), ('attitude_topic', attitude_topic),
-                        ('range_frame_id', range_frame_id)):
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(f'ground_clearance.{name} 必须是非空字符串')
+    range_topic = _name(settings.pop('range_topic', '/vb09/tfmini_plus/range'), 'range_topic')
+    attitude_topic = _name(settings.pop('attitude_topic', '/mavros/imu/data'), 'attitude_topic')
+    range_frame_id = _name(settings.pop('range_frame_id', 'tfmini_plus_down'), 'range_frame_id')
+    control_limits = _limits(settings.pop('control_limits_m', None), 'ground_clearance.control_limits_m')
+    ground_slant = _limits(settings.pop('ground_slant_limits_m', None), 'ground_clearance.ground_slant_limits_m')
+    minimum = HARDWARE_MIN_DISTANCE_CM / 100
+    reliable_slant = settings.pop('reliable_slant_min_m', minimum)
+    if type(reliable_slant) not in (int, float) or not minimum <= reliable_slant < float('inf'):
+        raise ValueError('ground_clearance.reliable_slant_min_m 须至少为 TFmini Plus 的近端规格')
+    bootstrap_settings = settings.pop('bootstrap', None)
     observer = GroundClearance(GroundClearanceConfig(**settings))
 
     from sensor_msgs.msg import Imu, Range
 
-    def on_range(msg):
-        reason = None
-        if msg.header.frame_id != range_frame_id:
-            reason = 'range_frame_mismatch'
-        elif not 0 <= msg.min_range <= msg.range <= msg.max_range < float('inf'):
-            reason = 'invalid_range'
-        observer.add_range(msg.header.stamp.to_sec(), msg.range, reason)
+    def range_callback(target, frame):
+        def on_range(msg):
+            reason = None
+            if msg.header.frame_id != frame:
+                reason = 'range_frame_mismatch'
+            elif not 0 <= msg.min_range <= msg.range <= msg.max_range < float('inf'):
+                reason = 'invalid_range'
+            target.add_range(msg.header.stamp.to_sec(), msg.range, reason)
+        return on_range
+
+    ref = bootstrap = None
+    subscribers = [(range_topic, Range, range_callback(observer, range_frame_id))]
+    if bootstrap_settings is not None:
+        if not isinstance(bootstrap_settings, dict):
+            raise ValueError('ground_clearance.bootstrap 须为参数字典')
+        ref_settings = dict(bootstrap_settings)
+        boot = TakeoffBootstrap(**ref_settings.pop('envelope', {}))
+        ref_topic = _name(ref_settings.pop('range_topic', None), 'bootstrap.range_topic')
+        ref_frame = _name(ref_settings.pop('range_frame_id', None), 'bootstrap.range_frame_id')
+        if ros.resolve_name(ref_topic) == ros.resolve_name(range_topic) or ref_frame == range_frame_id:
+            raise ValueError('起飞近距参考须使用独立测距话题及传感器坐标系')
+        ref_limits = _limits(ref_settings.pop('control_limits_m', None), 'bootstrap.control_limits_m')
+        if ref_limits is None or not ref_limits[0] < boot.max_clearance_m < ref_limits[1]:
+            raise ValueError('近距参考的可靠量程须覆盖起飞接入包络')
+        diagnostics_topic = _name(ref_settings.pop('diagnostics_topic', '/diagnostics'), 'bootstrap.diagnostics_topic')
+        diagnostic_name = _name(ref_settings.pop('tfmini_node', '/tfmini_plus'), 'bootstrap.tfmini_node')
+        ref = GroundClearance(GroundClearanceConfig(**ref_settings))
+
+        # 诊断只证明主测距串口仍有帧，不能证明处在近端或已经离开盲区。
+        from diagnostic_msgs.msg import DiagnosticArray
+        last_frame = [None]
+
+        def on_diagnostics(msg):
+            for status in msg.status:
+                if status.name != diagnostic_name:
+                    continue
+                values = {pair.key: pair.value for pair in status.values}
+                try:
+                    age = float(values['age_s'])
+                    stamp = msg.header.stamp.to_sec()
+                    fresh = 0 <= age <= 0.2 and stamp > 0
+                    valid = (fresh and values.get('mode') == 'observe' and status.message in
+                             ('ok', 'out_of_range', 'weak_signal', 'saturated'))
+                except (KeyError, TypeError, ValueError):
+                    valid = False
+                last_frame[0] = (stamp, time.monotonic()) if valid else None
+
+        def primary_ready():
+            sample = last_frame[0]
+            return (sample is not None and time.monotonic() - sample[1] <= 2.0
+                    and -0.05 <= ros.Time.now().to_sec() - sample[0] <= 2.0)
+
+        def reference():
+            obs = ref.snapshot(ros.Time.now().to_sec())
+            if obs.valid and not ref_limits[0] <= obs.clearance_m <= ref_limits[1]:
+                return replace(obs, valid=False, reason='outside_calibrated_range')
+            return obs
+
+        bootstrap = BootstrapInput(boot, reference, primary_ready)
+        subscribers.extend(((ref_topic, Range, range_callback(ref, ref_frame)),
+                            (diagnostics_topic, DiagnosticArray, on_diagnostics)))
 
     def on_attitude(msg):
         q = msg.orientation
         orientation = None if msg.orientation_covariance[0] == -1 else (q.x, q.y, q.z, q.w)
-        observer.add_attitude(msg.header.stamp.to_sec(), orientation)
+        stamp = msg.header.stamp.to_sec()
+        observer.add_attitude(stamp, orientation)
+        if ref is not None:
+            ref.add_attitude(stamp, orientation)
 
-    attitude_sub = ros.Subscriber(attitude_topic, Imu, on_attitude, queue_size=1)
+    registered = [ros.Subscriber(attitude_topic, Imu, on_attitude, queue_size=1)]
     try:
-        ros.Subscriber(range_topic, Range, on_range, queue_size=1)
+        for topic, message, callback in subscribers:
+            registered.append(ros.Subscriber(topic, message, callback, queue_size=1))
     except Exception:
-        attitude_sub.unregister()
+        for subscriber in registered:
+            subscriber.unregister()
         raise
 
     ros.loginfo(f'离地观测已启用，测距 {range_topic}，姿态 {attitude_topic}')
@@ -71,4 +156,4 @@ def start_ground_clearance(ros):
     def snapshot():
         return observer.snapshot(ros.Time.now().to_sec())
 
-    return GroundClearanceInput(snapshot, control_limits)
+    return GroundClearanceInput(snapshot, control_limits, ground_slant, reliable_slant, bootstrap)

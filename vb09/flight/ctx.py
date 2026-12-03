@@ -40,6 +40,7 @@ class FlightContext(object):
         self.exc_reason = [None]  # 飞行序列里的普通异常 (不是 FATAL, 不停桨)
         self.in_air = [False]
         self.voluntary_land = [False]
+        self.landing_handoff = [None]
         # preflight [1/6] 读到的飞控模式。退出时 (地上已上锁) 还原成它, 见 restore_ground_mode。
         self.start_mode = [None]
         # 飞控 STATUSTEXT (PX4 的 "Preflight Fail: ..." / "Arming denied ..." 就在这里)。

@@ -362,7 +362,9 @@ function renderPreview(r) {
       row("飞行净空下限 / 上限", ["min", "max"].map(side =>
         hc[`agl_${side}_enable`] === "启用" ? `${fx(hc[`agl_${side}_m`], 2)} m` : "关").join(" / ")),
       row("起飞 / 降落高度参照", `${esc(hc.agl_takeoff)} / ${esc(hc.agl_landing)}`),
-      hc.agl_takeoff === "激光辅助" ? row("起飞净空上限", `${fx(hc.agl_takeoff_max_m, 2)} m`) : "",
+      row("预期 PX4 主高度源", esc(hc.agl_px4_height_source || "任一非测距")),
+      hc.agl_mode === "启用" || hc.agl_takeoff === "激光辅助" || hc.agl_landing === "激光辅助"
+        ? row("起飞净空上限", `${fx(hc.agl_takeoff_max_m, 2)} m`) : "",
       hc.agl_landing === "激光辅助" ? row("降落交接净空", `${fx(hc.agl_land_handoff_m, 2)} m`) : "",
     ].join("") : "";
     $("#pv-env").innerHTML = pvw.rows(d, row) + heightRows;

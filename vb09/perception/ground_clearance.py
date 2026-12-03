@@ -61,6 +61,7 @@ class GroundClearanceObservation:
     attitude_skew_s: Optional[float] = None
     valid: bool = False
     reason: str = 'no_range'
+    beam_down_cos: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -158,4 +159,4 @@ class GroundClearance:
         clearance_m = sample.slant_m * down_cos - sensor_up_m
         if not math.isfinite(clearance_m) or clearance_m <= 0:
             return replace(observation, reason='invalid_clearance')
-        return replace(observation, clearance_m=clearance_m, valid=True, reason='ok')
+        return replace(observation, clearance_m=clearance_m, valid=True, reason='ok', beam_down_cos=down_cos)

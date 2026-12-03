@@ -49,7 +49,7 @@ function renderMonitor() {
 function _fmtHeightCfg(c) {
   const lower = c.agl_min_enable === "启用" ? `${fx(c.agl_min_m, 2)} m` : "关";
   const upper = c.agl_max_enable === "启用" ? `${fx(c.agl_max_m, 2)} m` : "关";
-  return `${c.agl_mode || "关闭"} · 下限 ${lower} · 上限 ${upper} · 起飞 ${c.agl_takeoff || "局部 Z"} · 降落 ${c.agl_landing || "局部 Z"}`;
+  return `${c.agl_mode || "关闭"} · 下限 ${lower} · 上限 ${upper} · 起飞 ${c.agl_takeoff || "局部 Z"} · 降落 ${c.agl_landing || "局部 Z"} · 预期 PX4 主高度源 ${c.agl_px4_height_source || "任一非测距"}`;
 }
 
 function renderHeightControl(t) {
@@ -64,6 +64,7 @@ function renderHeightControl(t) {
     const c = height.config || {}, px = height.px4_preflight || {};
     const live = height.latest || {}, d = live.decision || {};
     const a = live.ground_clearance || t.ground_clearance || {};
+    const ref = live.bootstrap_reference;
     const source = ({0: "气压计", 1: "GPS", 2: "测距", 3: "视觉"})[px.EKF2_HGT_MODE] || "未知";
     const rng = px.EKF2_RNG_AID === 0 ? "关" : px.EKF2_RNG_AID === 1 ? "开" : "未知";
     const handoff = height.handoff ? ` · PX4 交接 ${height.handoff.state}` : "";
@@ -73,12 +74,13 @@ function renderHeightControl(t) {
     const ph = PHASE[t.phase] || t.phase || "—";
     lines.push(`当前生效 ${_fmtHeightCfg(c)} · 阶段 ${ph} · 控制 ${(live.effective || {}).mode || "等待发布"}` +
       ` · 净空 ${agl} · 保护 ${d.state || "预检"}${d.reason ? " / " + d.reason : ""}` +
+      (ref ? ` · 起飞参考 ${ref.valid ? fx(ref.clearance_m, 2) + " m" : ref.reason}` : "") +
       ` · PX4 预检高度源 ${source} · Range Aid ${rng} · 实时融合未知` + handoff);
     if (saved && _fmtHeightCfg(saved) !== _fmtHeightCfg(c)) {
       lines.push(`已保存/配置档案(${REF.label || "配置页"}，下次预检生效): ${_fmtHeightCfg(saved)}`);
     }
-    fault = d.state === "fault";
-    warn = !fault && (d.state === "holding" || d.state === "pending" || d.state === "rearming");
+    fault = d.state === "fault" || height.handoff?.state === "unconfirmed";
+    warn = !fault && ["holding", "pending", "rearming", "takeoff_bootstrap"].includes(d.state);
   } else if (saved) {
     const px = (S && S.px4 && S.px4.params) || {};
     const source = ({0: "气压计", 1: "GPS", 2: "测距", 3: "视觉"})[px.EKF2_HGT_MODE] || "未知";
