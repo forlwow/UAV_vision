@@ -388,6 +388,12 @@ const PREVIEWS = {
   dash: {rows: (d, row) => gateEnvRows(d, row)},
   dock: {rows: (d, row) => dockEnvRows(d, row), marks: d => dockMarks(d)},
 };
+function takeoffTimeoutText(d) {
+  const timeout = fx(d.timeouts?.TAKEOFF_TIMEOUT, 0);
+  const hc = d.height_protection;
+  const active = hc && (hc.agl_mode === "启用" || hc.agl_takeoff === "激光辅助" || hc.agl_landing === "激光辅助");
+  return active ? `等待离地 ${timeout} s · 爬升 ${timeout} s` : `起飞 ${timeout} s`;
+}
 function dockEnvRows(d, row) {
   const k = d.dock || {}, pe = d.phase_envelope || {}, sf = d.safety || {}, t = d.timeouts || {};
   const fitTxt = nz(k.d) && nz(d.xy_soft)
@@ -404,7 +410,7 @@ function dockEnvRows(d, row) {
                                  : `${fx(k.span_deg, 1)}°（要 ≥ ${fx(k.span_min, 0)}°）`))
              : row("上下扫描", "不扫（没有法向时按视线停靠）"),
     row("速度硬限", `gate ${fx(pe.gate && pe.gate[1])} m/s（按摆位速度）`),
-    row("时间", `起飞 ${fx(t.TAKEOFF_TIMEOUT, 0)} · 降落 ${fx(t.DESCEND_TIMEOUT, 0)} s`),
+    row("时间", `${takeoffTimeoutText(d)} · 降落 ${fx(t.DESCEND_TIMEOUT, 0)} s`),
     row("安全", `倾角停桨 ${fx(sf.MAX_TILT_DEG, 0)}° · 视觉断供 ${fx(sf.VISION_LOST_LAND_S)} s`),
     `<dt></dt><dd class="small muted">俯视图：目标画在起飞点正前方停靠距离处（示意），此时停靠点就是起飞点</dd>`,
   ].join("");
@@ -440,7 +446,7 @@ function gateEnvRows(d, row) {
     row("速度硬限", `gate ${fx(pe.gate && pe.gate[1])} m/s（冲刺前自动收紧）`),
     ch.length ? row("速度上限链", ch.map(x => `${esc(x[0])} ${fx(x[1])}`).join(" · ") +
                     (m ? ` → <b class="warn">实际 ≤ ${fx(m[1])} m/s（瓶颈：${esc(m[0])}）</b>` : "")) : "",
-    row("时间", `起飞 ${fx(t.TAKEOFF_TIMEOUT, 0)} · 降落 ${fx(t.DESCEND_TIMEOUT, 0)} s`),
+    row("时间", `${takeoffTimeoutText(d)} · 降落 ${fx(t.DESCEND_TIMEOUT, 0)} s`),
     row("安全", `倾角停桨 ${fx(sf.MAX_TILT_DEG, 0)}° · 视觉断供 ${fx(sf.VISION_LOST_LAND_S)} s`),
     `<dt></dt><dd class="small muted">以上按"正对进入"估算；起飞后按环的实际位置重新规划，场地放不下会自动降速</dd>`,
   ].join("");

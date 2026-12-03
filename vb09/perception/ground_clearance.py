@@ -11,6 +11,12 @@ from typing import Optional, Tuple
 from vb09.common.geom import quat_to_R, vdot
 
 
+def range_in_window_m(value, lower, upper):
+    """包含 ROS Range.float32 在 TFmini Plus 量程内的舍入误差。"""
+    epsilon_m = 1e-6
+    return value is not None and math.isfinite(value) and lower - epsilon_m <= value <= upper + epsilon_m
+
+
 def _finite_vector(name, values, size):
     if not isinstance(values, (tuple, list)) or len(values) != size:
         raise ValueError(f'{name} 必须有 {size} 个分量')

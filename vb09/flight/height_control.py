@@ -14,7 +14,7 @@ from vb09.flight import config as C
 from vb09.flight.devices import height_velocity_msg
 from vb09.flight.height_config import PX4_HEIGHT_SOURCES
 from vb09.flight.height_policy import HeightPolicy
-from vb09.perception.ground_clearance import GroundClearanceObservation
+from vb09.perception.ground_clearance import GroundClearanceObservation, range_in_window_m
 from vb09.perception.tfmini_plus import HARDWARE_MIN_DISTANCE_CM
 
 
@@ -58,7 +58,8 @@ class HeightControl:
         self.reliable_slant_min = getattr(read_ground_clearance, "reliable_slant_min", HARDWARE_MIN_DISTANCE_CM / 100)
         self.bootstrap = getattr(read_ground_clearance, "bootstrap", None)
         self.policy = HeightPolicy(config, C.TAKEOFF_HEIGHT, C.TAKEOFF_REACH_TOL,
-                                   C.TAKEOFF_REACH_S, C.TAKEOFF_TIMEOUT)
+                                   C.TAKEOFF_REACH_S, C.TAKEOFF_TIMEOUT,
+                                   takeoff_liftoff_dz=C.TAKEOFF_LIFTOFF_DZ)
         self._lock = threading.Lock()
         self._anchor = None
         self._stage_anchor = None
@@ -68,7 +69,7 @@ class HeightControl:
         self.latest = None
         self.records = deque(maxlen=8192)
 
-    def observe(self):
+    def observe(self, *, allow_ground_baseline=False):
         if self.read_ground_clearance is None:
             return GroundClearanceObservation(reason="sensor_disabled")
         try:
@@ -76,12 +77,18 @@ class HeightControl:
         except Exception:
             return GroundClearanceObservation(reason="read_error")
         if obs.valid:
-            if obs.slant_m is None or obs.slant_m < self.reliable_slant_min:
+            if not range_in_window_m(obs.slant_m, self.reliable_slant_min, math.inf):
                 return replace(obs, valid=False, reason="below_reliable_slant")
             if self.limits is not None:
-                if obs.clearance_m < self.limits[0]:
+                lo, hi = self.limits
+                # 静置机体净空受投影和安装位置影响，可略低于传感器的可靠斜距下限。
+                # 若装机另外设了更高的控制下限，仍需满足该下限。
+                at_ground = (allow_ground_baseline and self.ground_slant_limits is not None
+                             and lo <= self.reliable_slant_min
+                             and range_in_window_m(obs.slant_m, *self.ground_slant_limits))
+                if not at_ground and not range_in_window_m(obs.clearance_m, lo, math.inf):
                     return replace(obs, valid=False, reason="below_calibrated_range")
-                if obs.clearance_m > self.limits[1]:
+                if not range_in_window_m(obs.clearance_m, 0.0, hi):
                     return replace(obs, valid=False, reason="above_calibrated_range")
         return obs
 
@@ -153,10 +160,10 @@ class HeightControl:
         reset_count = None
         end = time.monotonic() + max(4.0, c.agl_stable_s * 2.0)
         while time.monotonic() < end and not rospy.is_shutdown():
-            obs = self._observe_bootstrap() if boot is not None else self.observe()
+            obs = self._observe_bootstrap() if boot is not None else self.observe(allow_ground_baseline=True)
             estimate = self.estimate(rospy.Time.now())
             trusted = (obs.valid and estimate.valid and estimate.settled and
-                       (boot is not None or ground_slant[0] <= obs.slant_m <= ground_slant[1]))
+                       (boot is not None or range_in_window_m(obs.slant_m, *ground_slant)))
             if not trusted or reset_count != estimate.reset_count:
                 reset_count = estimate.reset_count
                 samples.clear()
@@ -172,8 +179,7 @@ class HeightControl:
                     if max(heights) - min(heights) <= 0.05:
                         baseline = sum(heights) / len(heights)
                         target = baseline + C.TAKEOFF_HEIGHT
-                        if ((boot is None and baseline < lo + 0.03)
-                                or (boot is not None and not baseline + boot.agreement_m < boot.max_clearance_m < target)
+                        if ((boot is not None and not baseline + boot.agreement_m < boot.max_clearance_m < target)
                                 or not target + c.agl_margin_m < min(hi, c.agl_takeoff_max_m)
                                 or not C.TAKEOFF_HEIGHT + c.agl_margin_m < C.MAX_HEIGHT):
                             raise HeightFault("起飞面或激光起飞目标超出装机净空限值或局部 Z 硬顶")
@@ -198,6 +204,10 @@ class HeightControl:
     def takeoff_z(self):
         with self._lock:
             return self.policy.takeoff_z
+
+    def takeoff_lifted(self):
+        with self._lock:
+            return self.policy.takeoff_lifted
 
     def decision(self):
         with self._lock:
@@ -243,7 +253,8 @@ class HeightControl:
             if passive:
                 pub.publish(requested)
             estimate = self.estimate(requested.header.stamp)
-            obs = self.observe()
+            checking_ground = phase == "takeoff" and not self.policy.takeoff_lifted
+            obs = self.observe(allow_ground_baseline=checking_ground)
             reference = None
             if not passive and land_requested and phase in ("takeoff", "descend") and self._handoff is None:
                 self._handoff = {"state": "requested", "reason": "land_requested"}

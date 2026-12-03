@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, Optional, Tuple
 
 from vb09.flight.height_config import TakeoffBootstrap
-from vb09.perception.ground_clearance import GroundClearance, GroundClearanceConfig
+from vb09.perception.ground_clearance import GroundClearance, GroundClearanceConfig, range_in_window_m
 from vb09.perception.tfmini_plus import HARDWARE_MIN_DISTANCE_CM
 
 
@@ -77,7 +77,8 @@ def start_ground_clearance(ros):
             reason = None
             if msg.header.frame_id != frame:
                 reason = 'range_frame_mismatch'
-            elif not 0 <= msg.min_range <= msg.range <= msg.max_range < float('inf'):
+            elif (not 0 <= msg.min_range <= msg.max_range < float('inf')
+                  or not range_in_window_m(msg.range, msg.min_range, msg.max_range)):
                 reason = 'invalid_range'
             target.add_range(msg.header.stamp.to_sec(), msg.range, reason)
         return on_range

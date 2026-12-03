@@ -5,8 +5,13 @@ from dataclasses import dataclass, replace
 from math import hypot
 from typing import Optional, Tuple
 
+from vb09.perception.ground_clearance import range_in_window_m
+
 
 OBSERVE_SEGMENTS = frozenset(("commit", "dash", "brake"))
+_LIFTOFF_CONFIRM_S = 0.15
+_TAKEOFF_DISAGREEMENT_S = 0.20
+_TAKEOFF_RANGE_PROGRESS_M = 0.05
 
 
 @dataclass(frozen=True)
@@ -33,12 +38,14 @@ class Decision:
 
 
 class HeightPolicy:
-    def __init__(self, config, takeoff_h, takeoff_tolerance, takeoff_dwell, takeoff_timeout=None):
+    def __init__(self, config, takeoff_h, takeoff_tolerance, takeoff_dwell, takeoff_timeout=None,
+                 *, takeoff_liftoff_dz=0.10):
         self.config = config
         self.takeoff_h = takeoff_h
         self.takeoff_tolerance = min(takeoff_tolerance, 0.12)
         self.takeoff_dwell = takeoff_dwell
         self.takeoff_timeout = takeoff_timeout
+        self.takeoff_liftoff_dz = takeoff_liftoff_dz
         self.decision = Decision()
         self.baseline = None
         self.takeoff_z = None
@@ -54,6 +61,9 @@ class HeightPolicy:
         self._ground_slant_limits = None
         self._bootstrap = None
         self._takeoff_start = None
+        self._liftoff_sample = None
+        self._lifted_at = None
+        self._takeoff_disagreement_since = None
         self._sensor_floor = None
         self._sensor_slant_min = None
 
@@ -69,6 +79,10 @@ class HeightPolicy:
     @property
     def bootstrap_pending(self):
         return self._bootstrap is not None
+
+    @property
+    def takeoff_lifted(self):
+        return self._lifted_at is not None
 
     def fault(self, reason):
         if self.decision.state != "fault":
@@ -106,6 +120,8 @@ class HeightPolicy:
             self._stage = stage
             self._stable = self._violation = self._assist_reference = self._correction = None
             self._takeoff_progress = None
+            if phase == "takeoff":
+                self._liftoff_sample = self._lifted_at = self._takeoff_disagreement_since = None
 
         reset_guarded = (
             (phase in ("takeoff", "descend") and c.active)
@@ -150,15 +166,19 @@ class HeightPolicy:
             ground_slant = self._ground_slant_limits
             if (self.baseline is None or abs(height - self.baseline) > 0.08
                     or (boot is None and ground_slant is not None
-                        and not ground_slant[0] <= obs.slant_m <= ground_slant[1])):
+                        and not range_in_window_m(obs.slant_m, *ground_slant))):
                 return self.fault("takeoff_baseline_changed")
             self._assist_reference = (z, self.baseline)
             self._takeoff_start = now
         elapsed = now - self._takeoff_start
-        if self.takeoff_timeout is not None and elapsed >= self.takeoff_timeout:
-            return self.fault("protected_takeoff_timeout")
+        if self.takeoff_timeout is not None:
+            if self._lifted_at is None and elapsed >= self.takeoff_timeout:
+                return self.fault("takeoff_no_liftoff")
+            if self._lifted_at is not None and now - self._lifted_at >= self.takeoff_timeout:
+                return self.fault("protected_takeoff_timeout")
         start_z, start_height = self._assist_reference
 
+        self._check_liftoff(now, source, start_height)
         if boot is not None:
             if elapsed >= boot.timeout_s:
                 return self.fault("takeoff_range_acquire_timeout")
@@ -187,11 +207,12 @@ class HeightPolicy:
             if height + upward ** 2 >= c.agl_takeoff_max_m - c.agl_margin_m:
                 return self.fault("takeoff_upper_limit")
 
-        fault = self._motion_fault(1, z, height)
+        fault = self._motion_fault(1, z, height, now=now if c.laser_takeoff and self.takeoff_lifted else None)
         if fault is not None:
             return self.fault(fault)
         error = self.takeoff_h - ((height - start_height) if c.laser_takeoff else (z - start_z))
-        if self._window(now, obs, height, abs(error) <= self.takeoff_tolerance and estimate.settled,
+        if self._window(now, obs, height,
+                        self.takeoff_lifted and abs(error) <= self.takeoff_tolerance and estimate.settled,
                         self.takeoff_dwell):
             self.takeoff_z = z
             return Decision("takeoff_reached", "target_reached", 0.0)
@@ -203,19 +224,41 @@ class HeightPolicy:
         if self._range_stalled(now, height, estimate.velocity[2], vz):
             return self.fault("takeoff_range_stalled")
         state = "laser_takeoff" if c.laser_takeoff else "local_z_takeoff"
-        return Decision(state, "rising" if vz >= 0.0 else "settling", vz)
+        reason = "waiting_for_liftoff" if not self.takeoff_lifted else ("rising" if vz >= 0.0 else "settling")
+        return Decision(state, reason, vz)
 
-    def _motion_fault(self, direction, z, height):
+    def _check_liftoff(self, now, obs, baseline):
+        if self.takeoff_lifted:
+            return
+        if obs.clearance_m - baseline < self.takeoff_liftoff_dz:
+            self._liftoff_sample = None
+        elif self._liftoff_sample is None or obs.stamp_s < self._liftoff_sample[1]:
+            self._liftoff_sample = (now, obs.stamp_s)
+        else:
+            since, stamp = self._liftoff_sample
+            if now - since >= _LIFTOFF_CONFIRM_S and obs.stamp_s - stamp >= _LIFTOFF_CONFIRM_S:
+                self._lifted_at = now
+
+    def _motion_fault(self, direction, z, height, *, now=None):
         start_z, start_height = self._assist_reference
         dz, dh = z - start_z, height - start_height
         if direction * dz < -0.10 or direction * dh < (-0.10 if direction > 0 else -0.15):
             return "height_motion_reversed"
-        if abs(dz - dh) > max(0.25, 0.20 * max(abs(dz), abs(dh))):
+        disagreement = abs(dz - dh)
+        tolerance = max(0.25, 0.20 * max(abs(dz), abs(dh)))
+        if disagreement <= tolerance:
+            self._takeoff_disagreement_since = None
+            return None
+        if now is None or disagreement >= 2.0 * tolerance:
+            return "height_motion_disagrees"
+        if self._takeoff_disagreement_since is None:
+            self._takeoff_disagreement_since = now
+        elif now - self._takeoff_disagreement_since >= _TAKEOFF_DISAGREEMENT_S:
             return "height_motion_disagrees"
         return None
 
     def _range_stalled(self, now, height, measured_vz, command_vz):
-        """PX4 已报告上升时，防止局部 Z 和测距同时保持一段假平台。"""
+        """PX4 已报告上升时，检测净空读数是否停在平台。"""
         if command_vz <= 0.08:
             self._takeoff_progress = None
             return False
@@ -223,6 +266,10 @@ class HeightPolicy:
             self._takeoff_progress = (now, height, 0.0)
             return False
         last, start_height, travelled = self._takeoff_progress
+        # 有实际测距进展后重新计量，避免把起飞初期的滞后累计到后续爬升。
+        if self._bootstrap is None and height - start_height >= _TAKEOFF_RANGE_PROGRESS_M:
+            self._takeoff_progress = (now, height, 0.0)
+            return False
         travelled = max(0.0, travelled + measured_vz * min(max(now - last, 0.0), 0.2))
         self._takeoff_progress = (now, start_height, travelled)
         return travelled - (height - start_height) > max(0.15, self.config.agl_margin_m)

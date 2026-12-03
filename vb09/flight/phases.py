@@ -118,13 +118,17 @@ def phase_takeoff():
     set_phase("takeoff")
     target_z = F.INITIAL_Z + C.TAKEOFF_HEIGHT
     mode = "激光辅助" if laser else ("局部 Z 限速" if managed else "ZHOLD")
+    timeout = f"{C.TAKEOFF_TIMEOUT}s"
+    if managed:
+        timeout = f"等待离地与爬升各 {timeout}"
     rospy.loginfo(f"[takeoff] {mode} xy=origin z={target_z:.2f} "
-                  f"(dz=+{C.TAKEOFF_HEIGHT}) timeout={C.TAKEOFF_TIMEOUT}s")
+                  f"(dz=+{C.TAKEOFF_HEIGHT}) timeout={timeout}")
     if not managed:
         F.setpoint.set_zhold_mode(F.INITIAL_X, F.INITIAL_Y, target_z, F.INITIAL_YAW, 0.0, 0.0)
 
     reach_frames_target = max(1, int(round(C.TAKEOFF_REACH_S * C.PHASE_LOOP_HZ)))
-    t_end = rospy.Time.now() + rospy.Duration(C.TAKEOFF_TIMEOUT)
+    # 受保护起飞由发布器按两段计时。这里保留整个阶段的兜底上限。
+    t_end = rospy.Time.now() + rospy.Duration(C.TAKEOFF_TIMEOUT * (2 if managed else 1))
     t_log = rospy.Time.now()
     reach_count = 0
     rate = rospy.Rate(C.PHASE_LOOP_HZ)
@@ -138,10 +142,13 @@ def phase_takeoff():
                 return target_z
             if F.takeover[0] is not None:
                 return target_z
+            if managed and not F.in_air[0] and F.height.takeoff_lifted():
+                F.in_air[0] = True
+                rospy.logwarn("[takeoff] LIFTOFF DETECTED by ground clearance")
             zf = F.tele.z_filtered()
             if zf is not None:
                 dz = zf - F.INITIAL_Z
-                if not F.in_air[0] and dz > C.TAKEOFF_LIFTOFF_DZ:
+                if not managed and not F.in_air[0] and dz > C.TAKEOFF_LIFTOFF_DZ:
                     F.in_air[0] = True
                     rospy.logwarn(f"[takeoff] LIFTOFF DETECTED at dz={dz:.2f}")
 
@@ -159,7 +166,7 @@ def phase_takeoff():
                     v = F.tele.velocity.twist.linear if F.tele.velocity else None
                     dx, dy = px - F.INITIAL_X, py - F.INITIAL_Y
                     if managed:
-                        obs = F.height.observe()
+                        obs = F.height.observe(allow_ground_baseline=not F.in_air[0])
                         agl = f"{obs.clearance_m:.2f}m" if obs.valid else obs.reason
                         log_progress(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) agl={agl}"
                                      + (f" v=({v.x:+.2f},{v.y:+.2f},{v.z:+.2f})" if v else ""))

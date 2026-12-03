@@ -3,6 +3,7 @@
 
 import json
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -149,6 +150,48 @@ class PolicyTest(unittest.TestCase):
         p = self.policy(agl_takeoff="激光辅助")
         self.tick(p, 0, 0.24, phase="takeoff", z=0)
         self.assertEqual(self.tick(p, 1, 0.10, phase="takeoff", z=-.14).reason, "height_motion_reversed")
+
+    def test_takeoff_after_slow_liftoff_gets_a_separate_climb_budget(self):
+        p = self.policy(agl_takeoff="激光辅助")
+        p.takeoff_timeout = 10.0
+        self.tick(p, 0, .24, phase="takeoff", z=0)
+        self.tick(p, 5.5, .28, phase="takeoff", z=.04)
+        for t, height in ((7, .44), (7.25, .48), (10.1, .94)):
+            d = self.tick(p, t, height, phase="takeoff", z=height - .24, vz=.30)
+            self.assertEqual(d.state, "laser_takeoff")
+        self.assertTrue(p.takeoff_lifted)
+        self.tick(p, 13.5, 1.74, phase="takeoff", z=1.50)
+        self.assertEqual(self.tick(p, 14.1, 1.74, phase="takeoff", z=1.50).state, "takeoff_reached")
+
+    def test_takeoff_never_lifts_from_local_z_drift_on_its_own(self):
+        p = self.policy(agl_takeoff="激光辅助")
+        p.takeoff_timeout = 10.0
+        for t, height, z in ((0, .24, 0), (5, .24, .05), (8, .25, .08), (9.9, .25, .12)):
+            self.assertEqual(self.tick(p, t, height, phase="takeoff", z=z).reason, "waiting_for_liftoff")
+        self.assertEqual(self.tick(p, 10, .25, phase="takeoff", z=.12).reason, "takeoff_no_liftoff")
+        self.assertFalse(p.takeoff_lifted)
+
+    def test_sustained_range_progress_does_not_accumulate_past_stall_error(self):
+        p = self.policy(agl_takeoff="激光辅助")
+        for i in range(1, 31):
+            height = .24 + i * .01
+            d = self.tick(p, i * .1, height, phase="takeoff", z=i * .01, vz=.23)
+            self.assertEqual(d.state, "laser_takeoff")
+
+    def test_takeoff_disagreement_recovers_briefly_but_sustained_disagreement_faults(self):
+        p = self.policy(agl_takeoff="激光辅助")
+        for t, height, z in ((0, .24, 0), (.5, .44, .20), (.75, .49, .25),
+                             (1.0, .54, .57), (1.1, .60, .59), (1.2, .65, .69)):
+            self.assertEqual(self.tick(p, t, height, phase="takeoff", z=z).state, "laser_takeoff")
+        self.assertEqual(self.tick(p, 1.45, .68, phase="takeoff", z=.72).reason, "height_motion_disagrees")
+
+    def test_takeoff_climb_deadline_remains_bounded(self):
+        p = self.policy(agl_takeoff="激光辅助")
+        p.takeoff_timeout = 10.0
+        self.tick(p, 0, .24, phase="takeoff", z=0)
+        self.tick(p, 1, .44, phase="takeoff", z=.20)
+        self.tick(p, 1.25, .49, phase="takeoff", z=.25)
+        self.assertEqual(self.tick(p, 11.25, .70, phase="takeoff", z=.46).reason, "protected_takeoff_timeout")
 
     def test_laser_descent_brakes_before_handoff_and_delegates_above_range(self):
         p = self.policy(agl_landing="激光辅助")
@@ -331,14 +374,21 @@ class FlightIntegrationTest(unittest.TestCase):
         tele = Telemetry()
         state = State()
         state.mode = "OFFBOARD"
-        tele.set_state(state)
+        clock = [10.0]
+
         def set_mode(custom_mode):
             state_now = State()
             state_now.mode = custom_mode
+            clock[0] += 0.01
             tele.set_state(state_now)
             return SimpleNamespace(mode_sent=True)
-        with patch.multiple(F, height=self.control, tele=tele,
-                            takeover=[None], voluntary_land=[False], landing_handoff=[None]):
+        fake_time = SimpleNamespace(monotonic=lambda: clock[0])
+        immediate = SimpleNamespace(Thread=lambda target, **_: SimpleNamespace(start=target))
+        with patch.object(devices, "time", fake_time), patch.object(phases, "time", fake_time), \
+                patch.object(phases, "threading", immediate), \
+                patch.multiple(F, height=self.control, tele=tele, abort_flag=Event(),
+                               takeover=[None], voluntary_land=[False], landing_handoff=[None]):
+            tele.set_state(state)
             self.assertTrue(phases.confirm_auto_land(set_mode))
         self.assertEqual(self.control.telemetry()["handoff"]["state"], "confirmed")
         self.assertIsNone(self.publish())
@@ -387,6 +437,39 @@ class FlightIntegrationTest(unittest.TestCase):
         control = HeightControl(HeightConfig(agl_takeoff="激光辅助"), source, lambda _: estimate(z=0))
         with self.assertRaisesRegex(HeightFault, "独立近距参考"):
             control.preflight(PX4_SETTINGS)
+
+    def test_static_slant_at_spec_minimum_allows_projected_ground_clearance(self):
+        slant = struct.unpack("f", struct.pack("f", .10))[0]
+        samples = Mock(side_effect=[observation(t, .098735, slant) for t in (0, .25, .50, .55)])
+        source = GroundClearanceInput(samples, (.10, 4.0), (.10, .105))
+        control = HeightControl(HeightConfig(agl_takeoff="激光辅助"), source, lambda _: estimate(z=0))
+        with patch("vb09.flight.height_control.time.sleep"):
+            control.preflight(PX4_SETTINGS)
+        self.assertAlmostEqual(control.policy.baseline, .098735)
+        control.prepare_stage((0.0, 0.0, 0.0))
+        control.publish(self.pub, self.sp, "takeoff", "", None, False, 3.5)
+        self.assertEqual(control.latest["decision"]["state"], "laser_takeoff")
+        self.assertEqual(control.latest["effective"]["vz"], .45)
+
+    def test_slant_rounding_does_not_allow_blind_range_or_bypass_flight_limits(self):
+        for slant, clearance, reason in ((.09, .10, "below_reliable_slant"),
+                                          (.10, .098735, "below_calibrated_range")):
+            source = GroundClearanceInput(lambda: observation(0, clearance, slant), (.10, 4.0), (.10, .11))
+            control = HeightControl(HeightConfig(agl_takeoff="激光辅助"), source, lambda _: estimate(z=0))
+            self.assertEqual(control.observe().reason, reason)
+            if slant < .10:
+                self.assertEqual(control.observe(allow_ground_baseline=True).reason, reason)
+
+    def test_takeoff_reuses_preflight_float_rounding_at_static_window_upper_edge(self):
+        # 20 cm 作为窗口上限时，float32 舍入会让斜距比十进制上限略大。
+        slant = struct.unpack("f", struct.pack("f", .20))[0]
+        samples = Mock(side_effect=[observation(t, .19, slant) for t in (0, .25, .50, .55)])
+        source = GroundClearanceInput(samples, (.10, 4.0), (.18, .20))
+        control = HeightControl(HeightConfig(agl_takeoff="激光辅助"), source, lambda _: estimate(z=0))
+        with patch("vb09.flight.height_control.time.sleep"):
+            control.preflight(PX4_SETTINGS)
+        control.publish(self.pub, self.sp, "takeoff", "", None, False, 3.5)
+        self.assertEqual(control.latest["decision"]["state"], "laser_takeoff")
 
     def test_static_ground_band_rejects_plausible_but_wrong_ranges(self):
         clock = Mock(side_effect=[0.0, .01, 5.0])
