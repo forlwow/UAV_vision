@@ -9,6 +9,8 @@ DEFAULT_PROJ_DIR="$HOME/program/UAV/src/uav_test/scripts/detect_track/UAV_vision
 DEFAULT_VISION_MODE="gate_gcs"
 DEFAULT_TARGET_KIND="reddot"
 DEFAULT_FCU_URL="/dev/ttyS7:921600"
+DEFAULT_TFMINI_CONFIG_REL="config/tfmini_plus.json"
+DEFAULT_GROUND_CLEARANCE_REL="config/ground_clearance.yaml"
 
 # 展开路径开头的 ~
 uav_expand_path() {
@@ -96,6 +98,14 @@ uav_parse_args() {
             --tfmini-config)
                 TFMINI_CONFIG="${2:?--tfmini-config 需要配置文件路径}"
                 shift 2
+                ;;
+            --ground-clearance-config)
+                GROUND_CLEARANCE_CONFIG="${2:?--ground-clearance-config 需要配置文件路径}"
+                shift 2
+                ;;
+            --no-tfmini)
+                DISABLE_TFMINI=1
+                shift
                 ;;
             -y|--yes|--default)
                 UAV_NONINTERACTIVE=1

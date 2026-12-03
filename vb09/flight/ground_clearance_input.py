@@ -66,7 +66,7 @@ def start_ground_clearance(ros):
     minimum = HARDWARE_MIN_DISTANCE_CM / 100
     reliable_slant = settings.pop('reliable_slant_min_m', minimum)
     if type(reliable_slant) not in (int, float) or not minimum <= reliable_slant < float('inf'):
-        raise ValueError('ground_clearance.reliable_slant_min_m 须至少为 TFmini Plus 的近端规格')
+        raise ValueError(f'ground_clearance.reliable_slant_min_m 须至少为 TFmini Plus 近端下限 ({minimum:.2f} m)')
     bootstrap_settings = settings.pop('bootstrap', None)
     observer = GroundClearance(GroundClearanceConfig(**settings))
 

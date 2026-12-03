@@ -1,23 +1,24 @@
 # TFmini Plus 机载接入
 
-测距节点复用台架的 UART 解析器，通过 ROS 话题提供数据。项目的一键启动在提供 `--tfmini-config` 时拉起独立的 `tfmini_plus` 窗口。默认示例使用 `observe` 模式。
+测距节点复用台架的 UART 解析器，通过 ROS 话题提供数据。项目内置默认配置 [`config/tfmini_plus.json`](../config/tfmini_plus.json)（8 cm ~ 12 m）与离地观测配置 [`config/ground_clearance.yaml`](../config/ground_clearance.yaml)，一键启动 `scripts/start_all.sh` 默认拉起独立的 `tfmini_plus` 窗口并自动加载 `/flight_ctrl/ground_clearance`（可用 `--no-tfmini` 跳过）。默认使用 `observe` 模式。
 
 ## 配置和启动
 
-机载机使用 ROS Noetic、`sensor_msgs`、`diagnostic_msgs` 和 Python 3 的 `pyserial`。将 TFmini Plus 配置为 UART 标准厘米帧，建议用一次已知距离的台架测量确认单位。复制 [示例配置](../config/tfmini_plus.example.json)，填写实际的 `serial_device`，Linux 上优先使用 `/dev/serial/by-id/` 下的稳定设备路径。`baud` 要与模块一致。配置文件在启动时读取，修改后重启节点生效。
+机载机使用 ROS Noetic、`sensor_msgs`、`diagnostic_msgs` 和 Python 3 的 `pyserial`。将 TFmini Plus 配置为 UART 标准厘米帧，建议用一次已知距离的台架测量确认单位。直接按实机核对 [`config/tfmini_plus.json`](../config/tfmini_plus.json)（或复制 [示例配置](../config/tfmini_plus.example.json)），填写实际的 `serial_device`，Linux 上优先使用 `/dev/serial/by-id/` 下的稳定设备路径。`baud` 要与模块一致。配置文件在启动时读取，修改后重启节点生效。
 
 ```bash
-cp config/tfmini_plus.example.json ~/tfmini_plus.json
-# 填写 serial_device 后检查配置
-python3 tfmini_plus_node.py --config ~/tfmini_plus.json --check-config
+# 检查项目内置配置
+python3 tfmini_plus_node.py --config config/tfmini_plus.json --check-config
 
-# 使用已有 ROS 环境单独启动；或把选项传给 scripts/start_all.sh
-bash scripts/start_tfmini_plus.sh --tfmini-config ~/tfmini_plus.json
+# 单独启动（默认读取 config/tfmini_plus.json 并加载 config/ground_clearance.yaml）；
+# 或直接运行 bash scripts/start_all.sh 一键拉起全部服务（可用 --tfmini-config / --ground-clearance-config 覆盖）
+bash scripts/start_tfmini_plus.sh
 
 # 查询本地距离与诊断
 rostopic hz /vb09/tfmini_plus/range
 rostopic echo -n 1 /vb09/tfmini_plus/range
 rostopic echo /diagnostics
+rosparam get /flight_ctrl/ground_clearance
 ```
 
 | 配置项 | 含义 |

@@ -439,25 +439,25 @@ class FlightIntegrationTest(unittest.TestCase):
             control.preflight(PX4_SETTINGS)
 
     def test_static_slant_at_spec_minimum_allows_projected_ground_clearance(self):
-        slant = struct.unpack("f", struct.pack("f", .10))[0]
-        samples = Mock(side_effect=[observation(t, .098735, slant) for t in (0, .25, .50, .55)])
-        source = GroundClearanceInput(samples, (.10, 4.0), (.10, .105))
+        slant = struct.unpack("f", struct.pack("f", .08))[0]
+        samples = Mock(side_effect=[observation(t, .078735, slant) for t in (0, .25, .50, .55)])
+        source = GroundClearanceInput(samples, (.08, 12.0), (.08, .12))
         control = HeightControl(HeightConfig(agl_takeoff="激光辅助"), source, lambda _: estimate(z=0))
         with patch("vb09.flight.height_control.time.sleep"):
             control.preflight(PX4_SETTINGS)
-        self.assertAlmostEqual(control.policy.baseline, .098735)
+        self.assertAlmostEqual(control.policy.baseline, .078735)
         control.prepare_stage((0.0, 0.0, 0.0))
         control.publish(self.pub, self.sp, "takeoff", "", None, False, 3.5)
         self.assertEqual(control.latest["decision"]["state"], "laser_takeoff")
         self.assertEqual(control.latest["effective"]["vz"], .45)
 
     def test_slant_rounding_does_not_allow_blind_range_or_bypass_flight_limits(self):
-        for slant, clearance, reason in ((.09, .10, "below_reliable_slant"),
-                                          (.10, .098735, "below_calibrated_range")):
-            source = GroundClearanceInput(lambda: observation(0, clearance, slant), (.10, 4.0), (.10, .11))
+        for slant, clearance, reason in ((.07, .08, "below_reliable_slant"),
+                                          (.08, .078735, "below_calibrated_range")):
+            source = GroundClearanceInput(lambda: observation(0, clearance, slant), (.08, 12.0), (.08, .12))
             control = HeightControl(HeightConfig(agl_takeoff="激光辅助"), source, lambda _: estimate(z=0))
             self.assertEqual(control.observe().reason, reason)
-            if slant < .10:
+            if slant < .08:
                 self.assertEqual(control.observe(allow_ground_baseline=True).reason, reason)
 
     def test_takeoff_reuses_preflight_float_rounding_at_static_window_upper_edge(self):

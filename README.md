@@ -41,7 +41,8 @@ python tools/tfmini_plus_check.py --port COM5 --seconds 15 --csv tfmini_test.csv
 ### 0. 机载后台服务一键启动（推荐，`scripts/`）
 
 ```bash
-# 一键在 tmux session "uav" 中创建 5 个常驻窗口（mavros / vins / main / bridge / web）
+# 一键在 tmux session "uav" 中创建 6 个常驻窗口（mavros / vins / main / bridge / web / tfmini_plus）
+# 默认同时启动 TFmini Plus（config/tfmini_plus.json）并加载 config/ground_clearance.yaml；可用 --no-tfmini 跳过
 # 交互提示直接回车采用默认值（上位机 192.168.2.67、默认项目路径、gate_gcs + reddot）
 ./scripts/start_all.sh
 

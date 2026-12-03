@@ -46,9 +46,9 @@ class TFminiPlusTest(unittest.TestCase):
 
     def test_validity_boundaries(self):
         cases = (
-            (10, 100, "ok", 0.1), (1200, 65534, "ok", 12.0),
+            (8, 100, "ok", 0.08), (1200, 65534, "ok", 12.0),
             (0, 99, "weak_signal", None), (0, 65535, "saturated", None),
-            (9, 100, "out_of_range", None), (1201, 100, "out_of_range", None),
+            (7, 100, "out_of_range", None), (1201, 100, "out_of_range", None),
         )
         for cm, strength, status, metres in cases:
             with self.subTest(cm=cm, strength=strength):
@@ -56,8 +56,8 @@ class TFminiPlusTest(unittest.TestCase):
                 self.assertEqual((sample.status, sample.distance_m), (status, metres))
 
     def test_invalid_limits(self):
-        for limits in ((0, 400, 100), (400, 400, 100), (10, 1201, 100),
-                       (10, 400, 99), (10, 400, 65535)):
+        for limits in ((7, 400, 100), (0, 400, 100), (400, 400, 100), (8, 1201, 100),
+                       (8, 400, 99), (8, 400, 65535)):
             with self.subTest(limits=limits), self.assertRaises(ValueError):
                 TFminiPlusLimits(*limits)
 
@@ -254,11 +254,18 @@ class RangeNodeTest(unittest.TestCase):
 
     def test_reject_bad_node_config(self):
         cases = ({'mode': 'bad'}, {'baud': True}, {'publish_hz': 120}, {'max_sample_age_s': 0.001},
-                 {'min_distance_cm': 9}, {'min_strength': 100.1}, {'frame_id': ''},
+                 {'min_distance_cm': 7}, {'min_strength': 100.1}, {'frame_id': ''},
                  {'diagnostics_hz': float('nan')}, {'field_of_view_rad': 5.0})
         for values in cases:
             with self.subTest(values=values), self.assertRaises(ValueError):
                 NodeConfig(serial_device='fake', **values)
+
+    def test_project_tfmini_configs(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        for rel in ('config/tfmini_plus.json', 'config/tfmini_plus.example.json'):
+            cfg = NodeConfig.load(root / rel)
+            self.assertEqual((cfg.min_distance_cm, cfg.max_distance_cm), (8, 1200))
 
 
 if __name__ == "__main__":

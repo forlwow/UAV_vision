@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/start_all.sh —— 一键拉起 uav tmux 会话的全部机载常驻服务窗口
-# 窗口: main (清理 /geometric_controller + 主指令台) / mavros / vins / bridge / web
+# 窗口: main (清理 /geometric_controller + 主指令台) / mavros / vins / bridge / web / tfmini_plus
 # 已存在的窗口一律跳过不做任何操作；各窗口常驻交互 bash，进程退出后不关闭。
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,14 +10,16 @@ source "$SCRIPT_DIR/_common.sh"
 usage() {
     cat <<EOF
 用法: $0 [选项]
-  --gcs <IP>          上位机 IP（默认: ${DEFAULT_GCS_IP}）
-  --dir <路径>        项目路径（默认: ${DEFAULT_PROJ_DIR}）
-  --mode <模式>       视觉模式 gate_gcs / gate / aruco（默认: ${DEFAULT_VISION_MODE}）
-  --target <目标>     目标类型 reddot / ring（默认: ${DEFAULT_TARGET_KIND}）
-  --fcu <串口>        飞控串口（默认: ${DEFAULT_FCU_URL}）
-  --tfmini-config <路径>  用指定 JSON 启动 TFmini Plus 节点
-  -y, --yes           跳过交互询问，未指定项全部使用默认值
-  -h, --help          显示此帮助
+  --gcs <IP>                    上位机 IP（默认: ${DEFAULT_GCS_IP}）
+  --dir <路径>                  项目路径（默认: ${DEFAULT_PROJ_DIR}）
+  --mode <模式>                 视觉模式 gate_gcs / gate / aruco（默认: ${DEFAULT_VISION_MODE}）
+  --target <目标>               目标类型 reddot / ring（默认: ${DEFAULT_TARGET_KIND}）
+  --fcu <串口>                  飞控串口（默认: ${DEFAULT_FCU_URL}）
+  --tfmini-config <路径>        TFmini Plus JSON 配置（默认: <项目路径>/${DEFAULT_TFMINI_CONFIG_REL}）
+  --ground-clearance-config <路径>  离地观测 YAML 配置（默认: <项目路径>/${DEFAULT_GROUND_CLEARANCE_REL}）
+  --no-tfmini                   跳过 TFmini Plus 节点启动与离地观测参数加载
+  -y, --yes                     跳过交互询问，未指定项全部使用默认值
+  -h, --help                    显示此帮助
 EOF
 }
 
@@ -38,6 +40,14 @@ uav_prompt_var VISION_MODE "视觉模式 (gate_gcs / gate / aruco)" "$DEFAULT_VI
 uav_prompt_var TARGET_KIND "目标类型 (reddot / ring)"         "$DEFAULT_TARGET_KIND"
 PROJ_DIR="$(uav_expand_path "$PROJ_DIR")"
 FCU_URL="${FCU_URL:-$DEFAULT_FCU_URL}"
+if [ "${DISABLE_TFMINI:-0}" != "1" ]; then
+    TFMINI_CONFIG="$(uav_expand_path "${TFMINI_CONFIG:-$PROJ_DIR/$DEFAULT_TFMINI_CONFIG_REL}")"
+    if [ -n "${GROUND_CLEARANCE_CONFIG:-}" ]; then
+        GROUND_CLEARANCE_CONFIG="$(uav_expand_path "$GROUND_CLEARANCE_CONFIG")"
+    elif [ -r "$PROJ_DIR/$DEFAULT_GROUND_CLEARANCE_REL" ]; then
+        GROUND_CLEARANCE_CONFIG="$PROJ_DIR/$DEFAULT_GROUND_CLEARANCE_REL"
+    fi
+fi
 
 export GCS_IP PROJ_DIR VISION_MODE TARGET_KIND FCU_URL
 export UAV_NONINTERACTIVE=1
@@ -46,12 +56,20 @@ echo "----------------------------------------------------------------"
 echo "  上位机 IP: ${GCS_IP}"
 echo "  项目路径:  ${PROJ_DIR}"
 echo "  视觉链路:  ${VISION_MODE}  (target=${TARGET_KIND})"
+if [ "${DISABLE_TFMINI:-0}" != "1" ]; then
+    echo "  测距节点:  ${TFMINI_CONFIG}"
+    if [ -n "${GROUND_CLEARANCE_CONFIG:-}" ]; then
+        echo "  离地配置:  ${GROUND_CLEARANCE_CONFIG}"
+    fi
+else
+    echo "  测距节点:  已禁用 (--no-tfmini)"
+fi
 echo "----------------------------------------------------------------"
 
 # 1. 先起 mavros（拉起 roscore）
 "$SCRIPT_DIR/start_mavros.sh"
 
-# 2. 等待 ROS master 在线后再起 vins / main / bridge / web
+# 2. 等待 ROS master 在线后再起 vins / main / bridge / web / tfmini_plus
 uav_wait_ros_master 15 || true
 
 # 3. 启动 vins
@@ -64,9 +82,13 @@ uav_wait_ros_master 15 || true
 "$SCRIPT_DIR/start_bridge.sh"
 "$SCRIPT_DIR/start_web.sh"
 
-# 6. 按配置启动独立测距节点
-if [ -n "${TFMINI_CONFIG:-}" ]; then
-    bash "$SCRIPT_DIR/start_tfmini_plus.sh" --dir "$PROJ_DIR" --tfmini-config "$TFMINI_CONFIG" || exit $?
+# 6. 启动 TFmini Plus 测距节点并加载离地观测配置
+if [ "${DISABLE_TFMINI:-0}" != "1" ]; then
+    TFMINI_ARGS=(--dir "$PROJ_DIR" --tfmini-config "$TFMINI_CONFIG")
+    if [ -n "${GROUND_CLEARANCE_CONFIG:-}" ]; then
+        TFMINI_ARGS+=(--ground-clearance-config "$GROUND_CLEARANCE_CONFIG")
+    fi
+    bash "$SCRIPT_DIR/start_tfmini_plus.sh" "${TFMINI_ARGS[@]}" || exit $?
 fi
 
 # 默认聚焦到 main 窗口

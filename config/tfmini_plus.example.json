@@ -2,7 +2,7 @@
   "mode": "observe",
   "serial_device": "/dev/serial/by-id/REPLACE_WITH_DEVICE_ID",
   "baud": 115200,
-  "min_distance_cm": 10,
+  "min_distance_cm": 8,
   "max_distance_cm": 1200,
   "min_strength": 100,
   "poll_hz": 100.0,

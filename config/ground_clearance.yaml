@@ -1,0 +1,8 @@
+# TFmini Plus 下视离地观测装机配置（8 cm 装机，可信范围 0.08 m ~ 12.0 m）
+# 由 scripts/start_all.sh 或 scripts/start_tfmini_plus.sh 自动加载到 /flight_ctrl/ground_clearance
+enabled: true
+sensor_offset_flu_m: [0.0, 0.0, 0.0]
+sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
+reliable_slant_min_m: 0.08
+control_limits_m: [0.08, 12.0]
+ground_slant_limits_m: [0.08, 0.12]
