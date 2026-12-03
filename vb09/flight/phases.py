@@ -119,8 +119,11 @@ def phase_takeoff():
     target_z = F.INITIAL_Z + C.TAKEOFF_HEIGHT
     mode = "激光辅助" if laser else ("局部 Z 限速" if managed else "ZHOLD")
     timeout = f"{C.TAKEOFF_TIMEOUT}s"
+    t_end_budget = C.TAKEOFF_TIMEOUT
     if managed:
-        timeout = f"等待离地与爬升各 {timeout}"
+        climb_budget = C.takeoff_climb_budget_for(C.TAKEOFF_HEIGHT)
+        timeout = f"等待离地 {C.TAKEOFF_TIMEOUT:.0f}s + 爬升 {climb_budget:.0f}s"
+        t_end_budget = C.TAKEOFF_TIMEOUT + climb_budget
     rospy.loginfo(f"[takeoff] {mode} xy=origin z={target_z:.2f} "
                   f"(dz=+{C.TAKEOFF_HEIGHT}) timeout={timeout}")
     if not managed:
@@ -128,7 +131,7 @@ def phase_takeoff():
 
     reach_frames_target = max(1, int(round(C.TAKEOFF_REACH_S * C.PHASE_LOOP_HZ)))
     # 受保护起飞由发布器按两段计时。这里保留整个阶段的兜底上限。
-    t_end = rospy.Time.now() + rospy.Duration(C.TAKEOFF_TIMEOUT * (2 if managed else 1))
+    t_end = rospy.Time.now() + rospy.Duration(t_end_budget)
     t_log = rospy.Time.now()
     reach_count = 0
     rate = rospy.Rate(C.PHASE_LOOP_HZ)

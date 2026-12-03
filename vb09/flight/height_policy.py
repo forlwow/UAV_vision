@@ -39,12 +39,14 @@ class Decision:
 
 class HeightPolicy:
     def __init__(self, config, takeoff_h, takeoff_tolerance, takeoff_dwell, takeoff_timeout=None,
-                 *, takeoff_liftoff_dz=0.10):
+                 *, takeoff_liftoff_dz=0.10, takeoff_climb_timeout=None):
         self.config = config
         self.takeoff_h = takeoff_h
         self.takeoff_tolerance = min(takeoff_tolerance, 0.12)
         self.takeoff_dwell = takeoff_dwell
         self.takeoff_timeout = takeoff_timeout
+        # 离地后爬升段的独立预算；None 时退回 takeoff_timeout（老调用方行为不变）。
+        self.takeoff_climb_timeout = takeoff_climb_timeout
         self.takeoff_liftoff_dz = takeoff_liftoff_dz
         self.decision = Decision()
         self.baseline = None
@@ -171,11 +173,14 @@ class HeightPolicy:
             self._assist_reference = (z, self.baseline)
             self._takeoff_start = now
         elapsed = now - self._takeoff_start
-        if self.takeoff_timeout is not None:
-            if self._lifted_at is None and elapsed >= self.takeoff_timeout:
-                return self.fault("takeoff_no_liftoff")
-            if self._lifted_at is not None and now - self._lifted_at >= self.takeoff_timeout:
-                return self.fault("protected_takeoff_timeout")
+        # 两段独立计时：等待离地用 TAKEOFF_TIMEOUT（PX4 推力爬升），离地后的爬升段
+        # 用按可达爬升率推导的 takeoff_climb_timeout（未提供时退回同一个值）。
+        climb_budget = (self.takeoff_climb_timeout if self.takeoff_climb_timeout is not None
+                        else self.takeoff_timeout)
+        if self.takeoff_timeout is not None and self._lifted_at is None and elapsed >= self.takeoff_timeout:
+            return self.fault("takeoff_no_liftoff")
+        if climb_budget is not None and self._lifted_at is not None and now - self._lifted_at >= climb_budget:
+            return self.fault("protected_takeoff_timeout")
         start_z, start_height = self._assist_reference
 
         self._check_liftoff(now, source, start_height)

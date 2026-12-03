@@ -59,7 +59,8 @@ class HeightControl:
         self.bootstrap = getattr(read_ground_clearance, "bootstrap", None)
         self.policy = HeightPolicy(config, C.TAKEOFF_HEIGHT, C.TAKEOFF_REACH_TOL,
                                    C.TAKEOFF_REACH_S, C.TAKEOFF_TIMEOUT,
-                                   takeoff_liftoff_dz=C.TAKEOFF_LIFTOFF_DZ)
+                                   takeoff_liftoff_dz=C.TAKEOFF_LIFTOFF_DZ,
+                                   takeoff_climb_timeout=C.takeoff_climb_budget_for(C.TAKEOFF_HEIGHT))
         self._lock = threading.Lock()
         self._anchor = None
         self._stage_anchor = None
@@ -140,8 +141,9 @@ class HeightControl:
                                       f" ({lo:.3f}, {hi:.3f}) m 内")
         if c.laser_landing and not lo + 0.15 <= c.agl_land_handoff_m < hi - 0.10:
             raise HeightFault("降落交接净空须高于近距盲区至少 0.15 m，并留有远端测距余量")
-        if C.TAKEOFF_HEIGHT / c.agl_vz_max + C.TAKEOFF_REACH_S + 2.0 >= C.TAKEOFF_TIMEOUT:
-            raise HeightFault("受保护起飞限速无法在起飞超时内到位")
+        # 用离地后爬升段的预算检查（离地前那段由 TAKEOFF_TIMEOUT 单独管）。
+        if C.TAKEOFF_HEIGHT / c.agl_vz_max + C.TAKEOFF_REACH_S + 2.0 >= C.takeoff_climb_budget_for(C.TAKEOFF_HEIGHT):
+            raise HeightFault("受保护起飞限速无法在爬升预算内到位")
 
         ground_slant = self.ground_slant_limits
         if ground_slant is None:

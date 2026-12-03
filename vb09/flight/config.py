@@ -10,6 +10,8 @@ vb09/flight/config.py —— 飞行脚本的全部参数 (原 stage12_gate.py �
 ★ 这里的值是"不给档案时"的代码默认值 (默认没有 gate_params.json / 档案时就飞这些),
   重构时整块原样搬, 不许改。派生量在 derive() 之前**不存在** (--set 不能直接改它们, 和以前一样)。
 """
+import math
+
 from vb09.flight import mode_spec as _ms     # 纯数据 (derive 按模式定速度包络)
 
 # =============================================================================
@@ -210,10 +212,30 @@ GATE_STUCK_HOLD      = 0.15    # s，… 持续这么久 → 判卡纸
 # =============================================================================
 # ========================  F. 各阶段时序  ========================
 # =============================================================================
-TAKEOFF_TIMEOUT      = 10.0    # s
+TAKEOFF_TIMEOUT      = 10.0    # s，等待离地（PX4 推力爬升 + 离地判定）的预算
 TAKEOFF_REACH_TOL    = 0.20    # m
 TAKEOFF_REACH_S      = 0.50    # s，连续到位时间
 TAKEOFF_LIFTOFF_DZ   = 0.10    # m，判定离地
+# 2026-12-03：主动高度保护把起飞拆成「等待离地」和「离地后爬升」两段分别计时。
+#   TAKEOFF_TIMEOUT 继续管等待离地；离地后的爬升段按可达爬升率估：
+#     - 实测（flight_0019，tk=1.5 m，10 cm 装配）：5.6 s 推力爬升 + 离地，
+#       之后 0.26 m/s 爬 1.35 m，11.2 s 到位；
+#     - 推重比更差的装机（flight_0010）离地后只有约 0.20 m/s；
+#     - 两段共用 10 s 时，1.5 m 的爬升段只剩约 2 s 余量，偏紧。
+#   TAKEOFF_HEIGHT 是档案 takeoff_h 覆盖后的**生效值**，所以显式配置和默认值
+#   走同一套推导，不需要在档案层再算一遍。
+TAKEOFF_CLIMB_MPS    = 0.20    # m/s，估算爬升段预算用的保守可达爬升率
+TAKEOFF_CLIMB_PAD_S  = 3.0     # s，到位判定/通信/余量
+
+
+def takeoff_climb_budget_for(height_m):
+    """离地后爬升段的超时预算（s）。height_m 为相对起飞点的目标高度。
+
+    返回不低于 TAKEOFF_TIMEOUT，保证不会因为高度小反而比等待离地的预算还短。
+    """
+    if height_m is None or height_m <= 0:
+        return TAKEOFF_TIMEOUT
+    return max(TAKEOFF_TIMEOUT, math.ceil(height_m / TAKEOFF_CLIMB_MPS + TAKEOFF_CLIMB_PAD_S))
 DESCEND_SPEED        = 0.50    # m/s
 DESCEND_Z_TARGET_DZ  = 0.30    # m，下降到此高度后切 AUTO.LAND
 DESCEND_TIMEOUT      = 45.0    # s

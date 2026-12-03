@@ -685,5 +685,33 @@ class WebProfileTest(unittest.TestCase):
             self.assertNotIn("height_protection", legacy["derived"])
 
 
+class TakeoffClimbBudgetTest(unittest.TestCase):
+    """离地后爬升段的预算按可达爬升率推导，等待离地段仍用固定 TAKEOFF_TIMEOUT。
+
+    2026-12-03 实测（flight_0019，tk=1.5 m，10 cm 装配）：5.6 s 推力爬升 + 离地，
+    之后 0.26 m/s 爬 1.35 m，11.2 s 到位；推重比更差的装机离地后只有约 0.20 m/s。
+    """
+
+    def test_budget_covers_conservative_climb(self):
+        for height in (1.0, 1.5, 2.0):
+            with self.subTest(height=height):
+                self.assertGreaterEqual(C.takeoff_climb_budget_for(height),
+                                        height / C.TAKEOFF_CLIMB_MPS)
+
+    def test_budget_never_shorter_than_liftoff_budget(self):
+        for height in (0.0, 0.5, 1.0):
+            with self.subTest(height=height):
+                self.assertGreaterEqual(C.takeoff_climb_budget_for(height), C.TAKEOFF_TIMEOUT)
+
+    def test_budget_grows_with_height(self):
+        values = [C.takeoff_climb_budget_for(h) for h in (0.5, 1.5, 2.5)]
+        self.assertEqual(values, sorted(values))
+
+    def test_policy_falls_back_to_single_budget(self):
+        # 只给 takeoff_timeout 时，爬升段仍用同一个值（老调用方行为不变）
+        policy = HeightPolicy(HeightConfig(agl_mode="启用"), 1.5, 0.2, 0.5, 10.0)
+        self.assertIsNone(policy.takeoff_climb_timeout)
+
+
 if __name__ == "__main__":
     unittest.main()
