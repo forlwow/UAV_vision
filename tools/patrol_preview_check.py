@@ -1,0 +1,232 @@
+# -*- coding: utf-8 -*-
+"""巡逻预览与原档案的隔离检查。python3 tools/patrol_preview_check.py"""
+import copy
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from flight_monitor import Handler
+from sim.patrol_rehearsal import TERRAINS, load_route, rehearse
+
+SCRIPT = str(ROOT / "stage14_mission.py")
+REHEARSAL = str(ROOT / "sim" / "patrol_rehearsal.py")
+KNOBS = {"target": "红点", "mode": "停靠"}
+PLAN = {
+    "version": 1,
+    "site_yaw_enu_deg": 90,
+    "waypoints": [
+        {"id": "P#1", "x_m": 3, "y_m": 4, "z_m": 1.5},
+        {"id": "P2", "x_m": 3, "y_m": 4, "z_m": 2, "scan_step_deg": 90},
+    ],
+}
+
+
+class PatrolPreviewTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(prefix="patrol preview ")
+        cls.addClassCleanup(tmp.cleanup)
+        cls.sites = Path(tmp.name)
+        cls.launcher = cls.sites / "fly.sh"
+        args = SimpleNamespace(sites_dir=str(cls.sites), task="gate", script=SCRIPT,
+                               scripts={"gate": SCRIPT}, launcher=str(cls.launcher))
+        handler = type("PreviewHandler", (Handler,), {"args": args})
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        cls.addClassCleanup(server.server_close)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        cls.addClassCleanup(server.shutdown)
+        cls.url = f"http://127.0.0.1:{server.server_port}"
+
+    def request(self, path, body=None):
+        request = Request(self.url + path, data=None if body is None else json.dumps(body).encode(),
+                          headers={"Content-Type": "application/json"})
+        try:
+            with urlopen(request, timeout=10) as response:
+                return response.status, json.load(response)
+        except HTTPError as response:
+            with response:
+                return response.status, json.load(response)
+
+    def terminal(self, name, *args):
+        command = [sys.executable, SCRIPT, "--sites-dir", str(self.sites), "--site", name, "--json", *args]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        self.assertTrue(result.stdout, result.stderr)
+        return result.returncode, json.loads(result.stdout)
+
+    def test_off_ignores_unused_plan(self):
+        original = "target = 红点\nmode = 停靠\ndash_v = 9.9\n"
+        path = self.sites / "off.conf"
+        path.write_text(original, encoding="utf-8")
+        before = self.terminal("off", "--dry-run")
+        path.write_text(original + "patrol_enabled = false\npatrol_plan = {invalid\n", encoding="utf-8")
+        self.assertEqual(self.terminal("off", "--dry-run"), before)
+        _, site = self.request("/api/site?name=off")
+        self.assertEqual(site["knobs"]["patrol_plan"], "{invalid")
+        _, result = self.request("/api/preview", {"knobs": site["knobs"]})
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("patrol", result["derived"])
+        code, copied = self.request("/api/save", {"name": "off_copy", "knobs": site["knobs"]})
+        self.assertEqual(code, 200, copied)
+        self.assertIn("command", copied)
+        _, reloaded = self.request("/api/site?name=off_copy")
+        self.assertEqual(reloaded["knobs"], site["knobs"])
+
+    def test_preview_save_and_reload_share_profile(self):
+        body = {"name": "route", "knobs": KNOBS, "patrol": {"enabled": True, "plan": PLAN}}
+        _, preview = self.request("/api/preview", body)
+        self.assertTrue(preview["ok"], preview)
+        route = preview["derived"]["patrol"]
+        self.assertEqual([p["id"] for p in route["outbound"]], ["A", "P#1", "P2"])
+        self.assertEqual(route["return_route"], route["outbound"][::-1])
+        self.assertEqual(route["distance_m"], 11)
+        self.assertEqual(route["max_radius_m"], 5)
+        self.assertIs(route["terrain_clearance_checked"], False)
+        self.assertEqual([p["scan_step_deg"] for p in route["waypoints"]], [45, 90])
+        code, saved = self.request("/api/save", body)
+        self.assertEqual(code, 200, saved)
+        self.assertTrue(saved["preview_only"])
+        self.assertNotIn("command", saved)
+        checked = subprocess.run(saved["dry_run_command"], shell=True, capture_output=True, text=True, timeout=10)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertIn("总航程 11.00 m", checked.stdout)
+        self.assertIn("离地净空待评估", checked.stdout)
+        _, listing = self.request("/api/sites")
+        self.assertTrue(next(x for x in listing["sites"] if x["name"] == "route")["preview_only"])
+        _, saved_site = self.request("/api/site?name=route")
+        self.assertEqual(json.loads(saved_site["knobs"]["patrol_plan"]), PLAN)
+        _, from_loaded = self.request("/api/preview", {"knobs": saved_site["knobs"]})
+        self.assertEqual(from_loaded["derived"]["patrol"], route)
+        rc, from_terminal = self.terminal("route", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertEqual(from_terminal["derived"]["patrol"], route)
+
+    def test_multileg_profiles_preserve_waypoint_heights(self):
+        # 构造相对起飞点的高度剖面，分别检查水平折线和有升降的连续航段。
+        for label, second_height, expected_distance in [("level", 1.5, 14), ("changing", 2.0, 14.0827625303)]:
+            with self.subTest(profile=label):
+                plan = copy.deepcopy(PLAN)
+                plan["waypoints"][0].update(x_m=3, y_m=0, z_m=second_height)
+                plan["waypoints"][1].update(x_m=3, y_m=4, z_m=second_height)
+                _, result = self.request("/api/preview", {
+                    "knobs": KNOBS, "patrol": {"enabled": True, "plan": plan},
+                })
+                self.assertTrue(result["ok"], result)
+                route = result["derived"]["patrol"]
+                self.assertEqual([p["z_m"] for p in route["outbound"]], [1.5, second_height, second_height])
+                self.assertEqual(route["return_route"], route["outbound"][::-1])
+                self.assertAlmostEqual(route["distance_m"], expected_distance, places=6)
+                self.assertIs(route["terrain_clearance_checked"], False)
+
+    def test_enabled_profile_cannot_enter_launch_paths(self):
+        body = {"name": "blocked", "knobs": KNOBS, "patrol": {"enabled": True, "plan": PLAN}}
+        code, _ = self.request("/api/save", dict(body, launcher=True))
+        self.assertEqual(code, 422)
+        self.assertFalse((self.sites / "blocked.conf").exists())
+        self.assertEqual(self.request("/api/launcher_temp", body)[0], 422)
+        self.assertEqual(self.request("/api/save", body)[0], 200)
+        self.assertEqual(self.request("/api/launcher", {"name": "blocked"})[0], 422)
+        self.assertFalse(self.launcher.exists())
+        code, result = self.terminal("blocked")
+        self.assertEqual(code, 1)
+        self.assertIn("--dry-run", " ".join(result["errors"]))
+
+    def test_invalid_plan_reports_field(self):
+        for key, value in [("x_m", 12), ("id", "P#1"), ("z_m", 0.1), ("scan_step_deg", 60)]:
+            with self.subTest(key=key):
+                plan = copy.deepcopy(PLAN)
+                plan["waypoints"][1][key] = value
+                _, result = self.request("/api/preview", {
+                    "knobs": KNOBS, "patrol": {"enabled": True, "plan": plan},
+                })
+                self.assertFalse(result["ok"])
+                self.assertIn("waypoints[2]", " ".join(result["errors"]))
+
+    def save_rehearsal(self, name, coords, **fields):
+        waypoints = [dict(id=f"P{i + 1}", x_m=x, y_m=y, z_m=z,
+                          look_yaw_deg=170 if i == 0 else 0,
+                          scan_step_deg=45 if i == 0 else 90)
+                     for i, (x, y, z) in enumerate(coords)]
+        plan = dict(version=1, site_yaw_enu_deg=0, waypoints=waypoints, **fields)
+        body = {"name": name, "knobs": KNOBS, "patrol": {"enabled": True, "plan": plan}}
+        code, saved = self.request("/api/save", body)
+        self.assertEqual(code, 200, saved)
+        return load_route(name, self.sites)
+
+    def test_saved_profiles_rehearse_takeoff_observations_and_landing(self):
+        cases = [
+            ("rehearse_flat", "flat", [(3, 0, 1.5), (3, 4, 1.5)], 1.5),
+            ("rehearse_ramp", "ramp", [(3, 0, 1.7), (6, 0, 2.3)], 1.34),
+            ("rehearse_step", "step", [(2, 0, 2.2), (4, 0, 2.2), (6, 0, 1.8)], 0.60),
+        ]
+        for name, terrain, coords, minimum in cases:
+            with self.subTest(terrain=terrain):
+                route = self.save_rehearsal(name, coords)
+                result = rehearse(route, TERRAINS[terrain])
+                self.assertEqual(result["result"], "landed")
+                legs = result["legs"]
+                for direction in ("outbound", "return"):
+                    self.assertAlmostEqual(min(leg["min_clearance_m"] for leg in legs if leg["phase"] == direction),
+                                           minimum, places=6)
+                events = result["events"]
+                self.assertEqual([events[0]["phase"], events[-2]["phase"], events[-1]["phase"]],
+                                 ["takeoff", "land", "landed"])
+                self.assertEqual(events[-1]["position_m"], (0.0, 0.0, 0.0))
+                self.assertEqual([e["waypoint"] for e in events if e["phase"] == "outbound"],
+                                 [point["id"] for point in route["waypoints"]])
+                self.assertEqual([e["waypoint"] for e in events if e["phase"] == "return"],
+                                 [point["id"] for point in route["return_route"][1:]])
+                first_scan = [e["yaw_deg"] for e in events if e["phase"] == "observe" and e["waypoint"] == "P1"]
+                self.assertEqual(first_scan, [170, 215, 260, 305, 350, 35, 80, 125])
+                self.assertEqual(len([e for e in events if e["phase"] == "observe" and e["waypoint"] == "P2"]), 4)
+                self.assertEqual([e["decision"] for e in events if e["phase"] == "review"], ["confirm"] * len(coords))
+
+    def test_obstructions_and_missing_terrain_stop_rehearsal_before_takeoff(self):
+        route = self.save_rehearsal("blocked_terrain", [(6, 0, 1.5)])
+        for terrain, expected in [("ridge", -0.20), ("step", -0.10), ("gap", None)]:
+            with self.subTest(terrain=terrain):
+                result = rehearse(route, TERRAINS[terrain])
+                self.assertEqual(result["result"], "route_rejected")
+                self.assertEqual(result["events"], [])
+                self.assertEqual([leg["phase"] for leg in result["legs"]], ["outbound", "return"])
+                for leg in result["legs"]:
+                    self.assertAlmostEqual(leg["min_clearance_m"], expected)
+
+    def test_terminal_rehearsal_accepts_scripted_return(self):
+        self.save_rehearsal("return_at_first", [(3, 0, 1.6), (5, 0, 1.8)])
+        command = [sys.executable, REHEARSAL, "--sites-dir", str(self.sites), "--site", "return_at_first",
+                   "--terrain", "ramp", "--review", "P1=return"]
+        process = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        result = json.loads(process.stdout)
+        self.assertEqual(result["result"], "landed")
+        events = result["events"]
+        self.assertEqual([e["waypoint"] for e in events if e["phase"] == "outbound"], ["P1"])
+        self.assertEqual([e["waypoint"] for e in events if e["phase"] == "return"], ["A"])
+        self.assertEqual([e["decision"] for e in events if e["phase"] == "review"], ["return"])
+
+    def test_rehearsal_respects_review_wait(self):
+        route = self.save_rehearsal("review_timing", [(2, 0, 1.5), (3, 0, 1.6)])
+        result = rehearse(route, TERRAINS["flat"], {"P1": "timeout", "P2": "skip"})
+        self.assertEqual(result["result"], "landed")
+        reviews = [(e["decision"], e["duration_s"]) for e in result["events"] if e["phase"] == "review"]
+        self.assertEqual(reviews, [("timeout", 30.0), ("skip", 0.0)])
+        manual = self.save_rehearsal("manual_review", [(2, 0, 1.5)], select_timeout_s=None)
+        result = rehearse(manual, TERRAINS["flat"], {"P1": "timeout"})
+        self.assertEqual(result["result"], "waiting_for_review")
+        self.assertEqual(result["events"][-1]["decision"], "waiting")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

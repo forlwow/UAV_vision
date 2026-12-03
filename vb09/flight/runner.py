@@ -45,6 +45,7 @@ from vb09.flight.mission import phase_gate
 from vb09.flight.phases import arm_with_confirm, cleanup_decision, confirm_auto_land, disarm_on_ground, emergency_land, force_disarm_with_timeout, phase_auto_land, phase_descend, phase_handover, phase_takeoff, pose_cb, restore_ground_mode, single_instance_guard
 from vb09.flight.preflight import preflight, print_config_summary
 from vb09.flight.safety import safety_monitor
+from vb09.flight.terminal_output import configure_terminal_output
 
 
 # =============================================================================
@@ -62,6 +63,8 @@ def main():
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, _sigterm)
     init_log_dir()
+    if configure_terminal_output():
+        rospy.loginfo("[终端] 周期状态在同一行更新，完整记录见 events.log")
 
     rospy.Subscriber("/mavros/state", State, F.tele.set_state)
     rospy.Subscriber("/mavros/local_position/pose", PoseStamped, pose_cb)

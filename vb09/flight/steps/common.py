@@ -16,6 +16,7 @@ from vb09.common.target import Lock
 from vb09.flight import config as C
 from vb09.flight.steps.base import Step
 from vb09.flight.devices import wrap_pi
+from vb09.flight.terminal_output import log_progress
 
 
 class Acquire(Step):
@@ -86,7 +87,7 @@ class Acquire(Step):
                 rej_snap, rtxt = ctx.gate_in.rej_since(rej_snap)
                 if not smp and rtxt:
                     last_why = rtxt
-                rospy.loginfo(f"    [wait] {last_why}")
+                log_progress(f"    [wait] {last_why}")
             dt = ctx.tick()
 
 
@@ -141,7 +142,7 @@ def move_to(ctx, S, yaw_mode, timeout, label, ref=None, v=None):
             ctx.fail(f"{label}: {timeout:.0f}s 没到位 (还差 {err:.2f}m)")
         if now - ctx.t_log > 1.0:
             ctx.t_log = now
-            rospy.loginfo(f"    [{label}] 离{goal} {err:.2f}m  离环平面 {-x_ring:.2f}m")
+            log_progress(f"    [{label}] 离{goal} {err:.2f}m  离环平面 {-x_ring:.2f}m")
         dt = ctx.tick()
 
 
@@ -217,7 +218,7 @@ def align_lock(ctx, hold_p):
             last_why = "; ".join(why)
             if now - ctx.t_log > 1.0:
                 ctx.t_log = now
-                rospy.loginfo(f"    [align] 还不能锁定: {last_why}")
+                log_progress(f"    [align] 还不能锁定: {last_why}")
             if now - t_al > C.GATE_ALIGN_MAX_S:
                 ctx.fail(f"取样 {C.GATE_ALIGN_MAX_S:.0f}s 仍不收敛: {last_why}")
         ctx.tick()

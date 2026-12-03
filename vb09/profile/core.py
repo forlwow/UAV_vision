@@ -98,7 +98,7 @@ import sys
 from dataclasses import asdict
 
 from vb09.flight.height_config import HEIGHT_KNOBS, HeightConfig
-from vb09.profile import gate as _g
+from vb09.profile import gate as _g, patrol as _patrol
 
 
 DEFAULT_SITES_DIR = os.path.expanduser("~/flight_sites")
@@ -368,9 +368,9 @@ def parse_conf_text(text, path="<text>", notes=None):
             continue
 
         spec = KNOB_INDEX.get(k)
-        if spec is None and _removed_knob(path, ln, k, v, errs, notes):
-            continue
-        if spec is None:
+        if spec is None and k not in _patrol.KEYS:
+            if _removed_knob(path, ln, k, v, errs, notes):
+                continue
             errs.append("%s:%d **未知键 %r** —— 拼错了不会静默生效，这里直接报错。"
                         "允许的键: %s (以及 set.参数名)"
                         % (path, ln, k, ", ".join(KNOB_INDEX)))
@@ -378,7 +378,9 @@ def parse_conf_text(text, path="<text>", notes=None):
         if k in knobs:
             errs.append("%s:%d 键 %r 重复出现 —— 不知道该信哪一个" % (path, ln, k))
             continue
-        if spec["type"] == "float":
+        if k == "patrol_plan":
+            knobs[k] = _patrol.plan_text(raw.split("=", 1)[1])
+        elif spec and spec["type"] == "float":
             try:
                 f = float(v)
             except ValueError:
@@ -414,6 +416,9 @@ def format_conf(knobs, header=None, sets=None):
         unit = (" " + spec["unit"]) if spec["unit"] else ""
         L.append("%-*s = %-10s # %s%s：%s"
                  % (width, k, vs, spec["label"], unit, spec["help"]))
+    for k in _patrol.KEYS:
+        if k in knobs:
+            L.append("%s = %s" % (k, knobs[k]))
     if sets:
         L.append("")
         L.append("# ---- 原始参数覆盖（等价于命令行 --set，照样过全部校验）")
@@ -450,7 +455,7 @@ def schema_json():
     return {"knobs": KNOBS, "scene_table": SCENE_TABLE,
             # 2026-11-06: 模式表 / 区表 (vb09/flight/mode_spec.py) + 目标 → 键 + 目标 × 模式支持表 (判定插件 MODES)
             "modes": _ms.schema(), "targets": [dict(label=k, key=v) for k, v in _g.TARGET_NAMES.items()],
-            "target_support": sup,
+            "target_support": sup, "patrol": _patrol.SCHEMA,
             "safety_rules": [dict(param=p, rule=r, limit=l, kind=k, why=w)
                              for p, r, l, k, w in SAFETY_RULES]}
 
@@ -461,9 +466,9 @@ def schema_json():
 def validate_knobs(knobs, inactive=()):
     """返回 (errors, warnings)。范围来自 KNOBS 表。
     inactive: 当前模式不用的旋钮 (别的区)。它们越界不算错误 —— 由 setup 降成提示并且不写进参数。"""
-    errs, warns = [], []
+    errs, warns = _patrol.flag_errors(knobs), []
     for k, v in knobs.items():
-        if k in inactive:
+        if k in inactive or k in _patrol.KEYS:
             continue
         spec = KNOB_INDEX[k]
         if spec["type"] == "choice":
@@ -503,6 +508,8 @@ def check_knob_task(knobs, task, script="飞行脚本"):
         E.append("档案是给「%s」写的 (task = %s), 但 %s 是「%s」脚本 —— 换对档案或脚本"
                  % (t, t, script, {v: k for k, v in TASK_NAMES.items()}.get(task, task)))
     for k in knobs:
+        if k in _patrol.KEYS:
+            continue
         ts = KNOB_INDEX[k].get("tasks")
         if ts and task not in ts and k != "task":
             E.append("旋钮 %s (%s) 只用于「%s」, %s 不用它 —— 从档案里删掉, 免得以为它生效了"
@@ -637,12 +644,13 @@ def setup(argv, g, default_sites_dir=None):
             report["errors"] += errs
             _die(report, g)
         knobs = knobs or {}
-    report["knobs"] = knobs
+    flight_knobs = {k: v for k, v in knobs.items() if k not in _patrol.KEYS}
+    report["knobs"] = flight_knobs
     report["sets"] = list(conf_sets) + list(opts["sets"])
 
     task = script_task(g)
     report["task"] = task
-    report["errors"] += check_knob_task(knobs, task, os.path.basename(sys.argv[0] or "飞行脚本"))
+    report["errors"] += check_knob_task(flight_knobs, task, os.path.basename(sys.argv[0] or "飞行脚本"))
 
     # 档案里的 set.KEY 和命令行 --set 走同一条路; 命令行优先级更高
     conf_ov, e2 = parse_sets(conf_sets, g, src="档案 set.")
@@ -652,7 +660,7 @@ def setup(argv, g, default_sites_dir=None):
     sets.update(cli_ov)
 
     # ★2026-11-06 按模式分区: 当前模式不用的旋钮 (别的区) 保留在档案里, 但不校验范围、越界的不写进参数
-    mode, inactive = _g.knob_activity(knobs, sets, g)
+    mode, inactive = _g.knob_activity(flight_knobs, sets, g)
     report["mode"] = mode
     report["inactive"] = sorted(inactive)
     e1, w1 = validate_knobs(knobs, inactive)
@@ -660,7 +668,9 @@ def setup(argv, g, default_sites_dir=None):
     report["warnings"] += w1
     if report["errors"]:
         _die(report, g)
-    knobs, w4 = _g.drop_inactive_bad(knobs, inactive)
+    if _patrol.enabled(knobs):
+        report["patrol_plan"] = knobs.get("patrol_plan")
+    knobs, w4 = _g.drop_inactive_bad(flight_knobs, inactive)
     report["warnings"] += w4
 
     view = {k: g[k] for k in allowed_params(g)}
@@ -773,6 +783,17 @@ def finalize(report, g):
     except Exception as ex:
         report["derived"] = None
         report["errors"].append("生成包络摘要出错 (%s: %s)" % (type(ex).__name__, ex))
+    if "patrol_plan" in report:
+        if not report["dry_run"]:
+            report["errors"].append(_patrol.PREVIEW_ONLY)
+        elif not report["errors"]:
+            try:
+                route = _patrol.profile_preview(report["patrol_plan"], g)
+            except ValueError as ex:
+                report["errors"].append(str(ex))
+            else:
+                report["derived"]["patrol"] = route
+                report["lines"].extend(_patrol.summary_lines(route))
     if report["errors"]:
         _die(report, g)
     if report["dry_run"]:

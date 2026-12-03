@@ -240,14 +240,60 @@
     <div id="pv-verdict" class="verdict busy">等待预览…</div>
     <ul id="pv-err" class="msgs e"></ul>
     <ul id="pv-warn" class="msgs w"></ul>
-    <div id="pv-sw"></div>
-    <div class="prev-cv"><div class="cv"><canvas id="pv-top"></canvas></div><div class="cv"><canvas id="pv-h"></canvas></div></div>
-    <dl id="pv-env" class="env" style="margin-top:10px"></dl>
-    <details><summary>实际覆盖的参数（相对代码默认值）</summary><div id="pv-applied" class="kv"></div></details>
-    <details><summary>推导说明</summary><ul id="pv-lines" class="msgs small"></ul></details>
+    <div id="cfg-patrol" hidden>
+      <label class="patrol-toggle"><input type="checkbox" data-patrol-enable> 巡逻航线预览</label>
+      <span class="small muted" data-patrol-note></span>
+      <div data-patrol-editor hidden>
+        <div class="patrol-options">
+          <label>A→B 朝向（ENU °）<input data-plan="site_yaw_enu_deg" type="number" step="any" placeholder="东 0°，北 90°"></label>
+          <label>速度上限（m/s）<input data-plan="speed_mps" type="number" step="any"></label>
+          <label>扫描步长<select data-plan="scan_step_deg"><option value="">全局默认</option><option value="45">45°</option><option value="90">90°</option></select></label>
+          <label>停留（s）<input data-plan="dwell_s" type="number" step="any"></label>
+        </div>
+        <details>
+          <summary>场地基准与观察参数</summary>
+          <div class="patrol-options">
+            <label>B 东向偏移（m）<input data-patrol-east type="number" step="any"></label>
+            <label>B 北向偏移（m）<input data-patrol-north type="number" step="any"></label>
+            <div><button type="button" class="btn sm" data-patrol-bearing>计算 A→B 朝向</button></div>
+            <span class="small bad" data-patrol-bearing-error role="status"></span>
+            <label>偏航速率（°/s）<input data-plan="turn_rate_deg_s" type="number" step="any" placeholder="按档案偏航上限"></label>
+            <label>待选超时（s）<input data-plan="select_timeout_s" type="number" step="any"></label>
+            <label class="patrol-toggle"><input data-patrol-manual type="checkbox"> 人工结束待选</label>
+          </div>
+        </details>
+        <div class="patrol-map-head row">
+          <span class="small muted">点击添加观察航点，拖点调整位置</span>
+          <div class="row">
+            <button type="button" class="btn sm" data-patrol-zoom="out" aria-label="缩小航线图">−</button>
+            <button type="button" class="btn sm" data-patrol-zoom="fit">适配</button>
+            <button type="button" class="btn sm" data-patrol-zoom="in" aria-label="放大航线图">+</button>
+          </div>
+        </div>
+        <div class="cv patrol-map"><canvas aria-label="巡逻观察航点俯视图"></canvas></div>
+        <div class="patrol-key small"><span>去程</span><span>原路回程</span><span>水平范围</span></div>
+        <div class="patrol-table">
+          <table><thead><tr><th>航点</th><th>X（m）</th><th>Y（m）</th><th>高度（m）</th><th title="相对场地 X 轴，空着按到达朝向">观察朝向（°）</th><th>步长</th><th>停留（s）</th><th>顺序</th></tr></thead>
+          <tbody data-patrol-points></tbody></table>
+        </div>
+        <button type="button" class="btn sm" data-patrol-add>添加航点</button>
+        <p class="small muted" data-patrol-summary role="status"></p>
+      </div>
+      <div data-patrol-repair hidden>
+        <label>航线计划 JSON<textarea data-patrol-raw spellcheck="false" rows="2"></textarea></label>
+        <button type="button" class="btn sm" data-patrol-apply>载入计划</button>
+      </div>
+    </div>
+    <div id="pv-flight">
+      <div id="pv-sw"></div>
+      <div class="prev-cv"><div class="cv"><canvas id="pv-top"></canvas></div><div class="cv"><canvas id="pv-h"></canvas></div></div>
+      <dl id="pv-env" class="env" style="margin-top:10px"></dl>
+      <details><summary>实际覆盖的参数（相对代码默认值）</summary><div id="pv-applied" class="kv"></div></details>
+      <details><summary>推导说明</summary><ul id="pv-lines" class="msgs small"></ul></details>
+    </div>
 
     <div id="sv-box">
-      <div class="row">
+      <div class="row" id="sv-launch-only">
         <button class="btn primary" id="sv-temp"
           title="只生成 ~/fly.sh，配置写进一个临时文件（每次覆盖），不在档案目录里多出副本">生成启动脚本（不存档案）</button>
         <span class="small muted" style="flex:1;min-width:160px">临时测试用。想留着下次用再展开下面「存为档案」</span>
@@ -518,6 +564,7 @@
 <script src="views/monitor.js"></script>
 <script src="views/detail.js"></script>
 <script src="views/checks.js"></script>
+<script src="views/patrol.js"></script>
 <script src="views/config.js"></script>
 <script src="views/help.js"></script>
 <script src="views/cam.js"></script>

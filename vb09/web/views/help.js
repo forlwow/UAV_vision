@@ -19,7 +19,7 @@ async function initHelp() {
     try { HELP = await getJSON("/api/sites"); } catch (e) { HELP = {}; }
     const cur = $("#hp-site").value || baseName;
     $("#hp-site").innerHTML = `<option value="">（不用档案 = 代码默认值）</option>` +
-      (HELP.sites || []).map(s => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join("");
+      (HELP.sites || []).map(s => `<option value="${esc(s.name)}">${esc(s.name)}${s.preview_only ? "（航线预览）" : ""}</option>`).join("");
     if (cur) $("#hp-site").value = cur;
   }
   renderHelp();
@@ -49,6 +49,11 @@ function renderHelp() {
   row("#hp-c-bridge", `cd ${monDir} && python3 run_vision.py ${task === "gate" ? "gate_gcs" : "aruco"} --gcs ${gcs}`);
   row("#hp-c-ssh", `ssh visbot@${ip}`);
   row("#hp-c-dry", `${run}${siteArg} --dry-run`);
-  row("#hp-c-fly", `${run}${siteArg}`);
-  row("#hp-c-fly2", h.launcher || "~/fly.sh");
+  const previewOnly = (h.sites || []).some(s => s.name === site && s.preview_only);
+  $("#hp-c-fly2").hidden = previewOnly;
+  if (previewOnly) $("#hp-c-fly").textContent = "该档案用于巡逻航线预览";
+  else {
+    row("#hp-c-fly", `${run}${siteArg}`);
+    row("#hp-c-fly2", h.launcher || "~/fly.sh");
+  }
 }

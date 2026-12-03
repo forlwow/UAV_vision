@@ -27,6 +27,7 @@ from vb09.flight.steps.base import Step
 from vb09.flight.steps.common import move_to, turn_to
 from vb09.flight.steps.dash import Commit, make_plan
 from vb09.flight.devices import wrap_pi
+from vb09.flight.terminal_output import log_progress
 
 
 def _r(v, nd=3):
@@ -196,7 +197,7 @@ class Detect(Step):
                 ctx.fail(f"{C.GATE_ACQ_TIMEOUT:.0f}s 内没选上目标 ({last_why})")
             if now - ctx.t_log > 1.0:
                 ctx.t_log = now
-                rospy.loginfo(f"    [detect] {last_why}  候选 {len(cands)}  选点 {sel.get('state', '-')}")
+                log_progress(f"    [detect] {last_why}  候选 {len(cands)}  选点 {sel.get('state', '-')}")
             dt = ctx.tick()
 
 
@@ -330,8 +331,8 @@ class Approach(Step):
                 ctx.fail(f"{self.LABEL}: {C.GATE_APPR_TIMEOUT:.0f}s 没到位 (离停靠点 {err:.2f}m, 深度 σ {sd_al * 100:.0f}cm)")
             if now - ctx.t_log > 1.0:
                 ctx.t_log = now
-                rospy.loginfo(f"    [{self.LABEL}] 离目标 {geom.vnorm(geom.vsub(aim, p)):.2f}m  离停靠点 {err:.2f}m  "
-                              f"σ {ctx._sig_txt({'sig_hva': sig})}  停在 {dist_cmd:.2f}m (方向按{src})")
+                log_progress(f"    [{self.LABEL}] 离目标 {geom.vnorm(geom.vsub(aim, p)):.2f}m  离停靠点 {err:.2f}m  "
+                             f"σ {ctx._sig_txt({'sig_hva': sig})}  停在 {dist_cmd:.2f}m (方向按{src})")
             dt = ctx.tick()
 
 

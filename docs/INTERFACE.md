@@ -198,3 +198,19 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 | `POST /api/select` | **网页红点选点**：校验 `{mode: track\|ray\|none, ...}` 后发布到 `/flight_ctrl/select` |
 | `GET /api/logs` / `GET /api/log?dir=&file=` | 回放页只读日志（单文件 ≤ 40 MB） |
 | `GET /fake/snapshot.jpg` | 仅 `--fake` 模式下的模拟识别画面（支持 `--fake-kind reddot`） |
+
+### 巡逻航线预览
+
+红点停靠档案的配置页支持在俯视图点取和拖动航点，也可直接修改表格。A 为起飞和回收参考点，X 指向 B，Y 指向左侧，航点高度为相对 A 的高度。A→B 朝向采用 ENU，东为 0°，北为 90°。
+
+档案包含可选的 `patrol_enabled` 和单行 JSON `patrol_plan`。关闭或缺省时，计划原文保留在档案里，原任务照常运行。开启的档案可通过 `stage14_mission.py --site <档案名> --dry-run` 在终端校验，网页保存时同时给出完整预览命令。
+
+`POST /api/preview` 和 `POST /api/save` 支持附加 `patrol: {enabled, plan}`，或回传 `GET /api/site` 返回的两项档案字段。开启且校验通过时，`derived.patrol` 提供航点、去程、原路回程、总里程、最大半径和时间估计。`GET /api/sites` 对这类档案标记 `preview_only: true`。启用航线预览的档案只能走 `--dry-run`，保存接口只返回 `dry_run_command`，生成启动脚本请求返回 422。
+
+`derived.patrol.terrain_clearance_checked` 当前为 `false`。网页和终端预览均提示离地净空待评估，航点高度采用相对起飞点 A 的数值。
+
+#### 离线巡逻仿真
+
+`python3 sim/patrol_rehearsal.py --site <档案名> --terrain ramp` 使用同一份终端预检结果，在沿场地 X 轴变化的合成地形中回放起飞、转场、分档观察、确认、返航和降落。输出包含各航段净空和各阶段的事件、时间与坐标。航段净空为零或负值，或存在地形缺测时，仿真在起飞前拒绝执行。可选 `--review P1=return` 注入确认事件，让演练从该航点原路回收。
+
+仿真采用匀速直线运动和虚拟时钟。仓库回归入口为 `python3 tools/patrol_preview_check.py`，覆盖平地、缓坡、带台阶的通行航线、地形侵入、地形缺测、操作提前返航和超时。

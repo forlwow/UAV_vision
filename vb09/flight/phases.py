@@ -21,6 +21,7 @@ from vb09.flight.ctx import _MAV_RESULT, check_abort, fcu_texts_since, request_a
 from vb09.flight.devices import KeyReader, _flush_stdin
 from vb09.flight.height_control import HeightFault
 from vb09.flight.log import timing_queue, timing_queue_lock
+from vb09.flight.terminal_output import log_progress
 
 
 @contextlib.contextmanager
@@ -160,16 +161,16 @@ def phase_takeoff():
                     if managed:
                         obs = F.height.observe()
                         agl = f"{obs.clearance_m:.2f}m" if obs.valid else obs.reason
-                        rospy.loginfo(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) agl={agl}"
-                                      + (f" v=({v.x:+.2f},{v.y:+.2f},{v.z:+.2f})" if v else ""))
+                        log_progress(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) agl={agl}"
+                                     + (f" v=({v.x:+.2f},{v.y:+.2f},{v.z:+.2f})" if v else ""))
                     elif v:
-                        rospy.loginfo(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) "
-                                      f"v=({v.x:+.2f},{v.y:+.2f},{v.z:+.2f}) "
-                                      f"err_z={target_z-zf:+.2f} "
-                                      f"reach_cnt={reach_count}")
+                        log_progress(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) "
+                                     f"v=({v.x:+.2f},{v.y:+.2f},{v.z:+.2f}) "
+                                     f"err_z={target_z-zf:+.2f} "
+                                     f"reach_cnt={reach_count}")
                     else:
-                        rospy.loginfo(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) "
-                                      f"reach_cnt={reach_count}")
+                        log_progress(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) "
+                                     f"reach_cnt={reach_count}")
                     t_log = rospy.Time.now()
             if managed:
                 decision = F.height.decision()
@@ -249,8 +250,7 @@ def phase_descend(z_from, yaw_hold, hold_x, hold_y):
             if (now - t_log).to_sec() >= 0.3:
                 zf = F.tele.z_filtered()
                 dz_real = (zf - F.INITIAL_Z) if zf is not None else float('nan')
-                rospy.loginfo(f"    target_dz={target_z-F.INITIAL_Z:+.2f}  "
-                              f"real_dz={dz_real:+.2f}")
+                log_progress(f"    target_dz={target_z-F.INITIAL_Z:+.2f}  real_dz={dz_real:+.2f}")
                 t_log = now
 
             if target_z <= z_target_final + 1e-3:

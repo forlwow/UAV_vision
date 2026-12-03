@@ -97,10 +97,11 @@ from vb09.monitor.common import (HERE, SCRIPT_NODE, STATUS_TOPIC, _abs_node, cle
                                  discover_scripts, fp, task_of_script)
 from vb09.monitor.fake import FAKE_CAM, start_fake_gate  # noqa: E402
 from vb09.monitor.launcher import (NAME_RE, _tilde, default_config, dry_run, launcher_status,  # noqa: E402
-                                   normalize_knobs, normalize_sets, regen_launcher, save_site, script_cmd,
+                                   normalize_config, regen_launcher, save_site, script_cmd,
                                    temp_launcher)
 from vb09.monitor.ros import start_ros  # noqa: E402
 from vb09.monitor.store import STORE, list_logs, read_log  # noqa: E402
+from vb09.profile import patrol  # noqa: E402
 
 # 网页 (2026-10-30 第 5 步: monitor.html 拆成 vb09/web/ 下的几个静态文件)。只服务这张白名单里的文件。
 WEB_DIR = os.path.join(HERE, "vb09", "web")
@@ -108,7 +109,7 @@ _JS = "application/javascript; charset=utf-8"
 WEB_FILES = {"monitor.css": "text/css; charset=utf-8", "core.js": _JS, "kinds/ring.js": _JS, "live.js": _JS,
              "views/monitor.js": _JS, "views/detail.js": _JS, "views/checks.js": _JS, "views/config.js": _JS,
              "views/help.js": _JS, "views/cam.js": _JS, "views/replay.js": _JS, "main.js": _JS,
-             "kinds/reddot.js": _JS}
+             "kinds/reddot.js": _JS, "views/patrol.js": _JS}
 
 
 def _select_cmd(body):
@@ -219,9 +220,14 @@ class Handler(BaseHTTPRequestHandler):
                     p = os.path.join(d, n + ".conf")
                     # ★2026-10-21 一个读不了的 (断开的软链接 / 刚被删 / 没权限) 不能让整个列表报错
                     try:
-                        items.append({"name": n, "mtime": os.path.getmtime(p)})
-                    except OSError as e:
-                        bad.append({"name": n, "error": "%s: %s" % (type(e).__name__, e.strerror or e)})
+                        item = {"name": n, "mtime": os.path.getmtime(p)}
+                        knobs, _, _, _ = fp.load_site(n, a.sites_dir)
+                        if patrol.enabled(knobs or {}):
+                            item["preview_only"] = True
+                        items.append(item)
+                    except (OSError, UnicodeError) as e:
+                        detail = getattr(e, "strerror", None) or e
+                        bad.append({"name": n, "error": "%s: %s" % (type(e).__name__, detail)})
                 return self._send(200, {"sites": items, "dir": d, "bad": bad,
                                         "script": os.path.basename(a.script or ""),
                                         "script_cmd": script_cmd(a),
@@ -263,8 +269,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body()
             if u.path == "/api/preview":
                 try:
-                    knobs = normalize_knobs(body.get("knobs") or {})
-                    sets = normalize_sets(body.get("sets"))
+                    knobs, sets = normalize_config(body)
                 except ValueError as e:
                     return self._send(200, {"ok": False, "errors": [str(e)]})
                 return self._send(200, dry_run(a, knobs, sets))

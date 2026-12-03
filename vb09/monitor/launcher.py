@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from datetime import datetime
 
 from vb09.monitor.common import _no_script_msg, fp, script_for
 from vb09.monitor.store import STORE
+from vb09.profile import patrol
 
 
 # =============================================================================
@@ -37,6 +39,9 @@ def normalize_knobs(raw):
         raise ValueError("knobs 必须是对象")
     out = {}
     for k, v in raw.items():
+        if k in patrol.KEYS:
+            out[k] = patrol.web_conf_field(k, v)
+            continue
         spec = fp.KNOB_INDEX.get(k)
         if spec is None:
             raise ValueError("未知旋钮 %r" % k)
@@ -79,6 +84,16 @@ def normalize_sets(raw):
     return out
 
 
+def normalize_config(body):
+    """预览、保存与生成启动脚本共用的档案输入。"""
+    knobs = normalize_knobs(body.get("knobs") or {})
+    if "patrol" in body:
+        if any(k in knobs for k in patrol.KEYS):
+            raise ValueError("巡逻参数在 patrol 和 knobs 中重复出现")
+        knobs.update(patrol.web_fields(body["patrol"]))
+    return knobs, normalize_sets(body.get("sets"))
+
+
 def dry_run(args, knobs, sets):
     """
     把旋钮 + set 写进临时档案, 跑 <飞行脚本> --dry-run --json。
@@ -102,6 +117,9 @@ def dry_run(args, knobs, sets):
             return {"ok": False, "errors": ["dry-run 没有输出 JSON (退出码 %d)"
                                             % p.returncode],
                     "stderr": (p.stderr or p.stdout)[-3000:]}
+        if res.get("ok") and patrol.enabled(knobs) and not (res.get("derived") or {}).get("patrol"):
+            res["ok"] = False
+            res["errors"] = ["当前校验脚本未返回巡逻航线，请检查脚本版本"]
         res["stderr"] = (p.stderr or "")[-2000:]
         res["exit_code"] = p.returncode
         res["script"] = os.path.basename(script)
@@ -155,10 +173,12 @@ def save_site(args, body):
     if armed:
         return 409, {"ok": False, "error": "飞机已解锁/在空中 —— 飞行中不写档案"}
     try:
-        knobs = normalize_knobs(body.get("knobs") or {})
-        sets = normalize_sets(body.get("sets"))
+        knobs, sets = normalize_config(body)
     except ValueError as e:
         return 400, {"ok": False, "error": str(e)}
+    preview_only = patrol.enabled(knobs)
+    if preview_only and body.get("launcher"):
+        return 422, {"ok": False, "error": patrol.PREVIEW_ONLY}
     res = dry_run(args, knobs, sets)
     if not res.get("ok"):
         return 422, {"ok": False, "error": "校验不通过, 不保存",
@@ -176,10 +196,14 @@ def save_site(args, body):
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(fp.format_conf(knobs, header=header, sets=sets))
     os.replace(tmp, path)
-    # set 已经在档案里了 → 启动命令只有 --site, 不会因为少复制一段而变成另一套配置
     script = script_for(args, knobs)[1]
-    cmd = script_cmd(args, "--site %s" % name, script)
     STORE.add_event("INFO", "已保存现场档案 %s" % name, "monitor")
+    if preview_only:
+        tail = "--sites-dir %s --site %s --dry-run" % (shlex.quote(os.path.abspath(d)), shlex.quote(name))
+        return 200, {"ok": True, "path": path, "preview_only": True,
+                     "dry_run_command": script_cmd(args, tail, script)}
+    # set 已经在档案里了 → 启动命令只有 --site, 不会因为少复制一段而变成另一套配置
+    cmd = script_cmd(args, "--site %s" % name, script)
     out = {"ok": True, "path": path, "command": cmd, "dry_run_command": cmd + " --dry-run"}
     if body.get("launcher"):
         out["launcher"] = write_launcher(args, name, script=script)
@@ -203,10 +227,11 @@ def temp_launcher(args, body):
     if _flying():
         return 409, {"ok": False, "error": "飞机已解锁/在空中 —— 飞行中不生成启动脚本"}
     try:
-        knobs = normalize_knobs(body.get("knobs") or {})
-        sets = normalize_sets(body.get("sets"))
+        knobs, sets = normalize_config(body)
     except ValueError as e:
         return 400, {"ok": False, "error": str(e)}
+    if patrol.enabled(knobs):
+        return 422, {"ok": False, "error": patrol.PREVIEW_ONLY}
     res = dry_run(args, knobs, sets)
     if not res.get("ok"):
         return 422, {"ok": False, "error": "校验不通过, 不生成",
@@ -260,7 +285,6 @@ def write_launcher(args, name, conf=None, temp=False, script=None):
     """按档案 name 生成启动脚本。调用方负责先校验档案 (dry-run 通过)。
     conf/temp: 临时配置 (不在档案目录里, 见 temp_launcher)。
     script: 用哪个飞行脚本 (按档案的任务选, 见 script_for); 不给 = 默认任务的脚本。"""
-    import shlex
     script = script or args.script
     conf = conf or os.path.join(os.path.expanduser(args.sites_dir), name + ".conf")
     path = os.path.expanduser(args.launcher)
@@ -335,6 +359,8 @@ def regen_launcher(args, body):
     knobs, sets, path, errs = fp.load_site(name, TEMP_DIR if temp else args.sites_dir)
     if errs:
         return 422, {"ok": False, "error": "档案读不懂", "errors": errs}
+    if patrol.enabled(knobs or {}):
+        return 422, {"ok": False, "error": patrol.PREVIEW_ONLY}
     res = dry_run(args, knobs or {}, sets or [])
     if not res.get("ok"):
         return 422, {"ok": False, "error": "校验不通过, 不生成", "errors": res.get("errors", [])}

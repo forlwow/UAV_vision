@@ -110,8 +110,9 @@ def sleep(d):
     _t.sleep(d.s if isinstance(d, Duration) else d)
 
 def _mk(level, pfx):
-    def f(msg, *a):
-        _log.log(level, msg)
+    def f(msg, *a, logger_name=None):
+        logger = _log.getChild(logger_name) if logger_name else _log
+        logger.log(level, msg)
         if PRINT[0]:
             print("%.2f %s %s" % (_t.time() % 1000, pfx, msg), flush=True)
     return f
