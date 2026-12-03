@@ -204,7 +204,8 @@ def phase_descend(z_from, yaw_hold, hold_x, hold_y):
     px, py = F.tele.xy()
     horiz_now = math.hypot(px - F.INITIAL_X, py - F.INITIAL_Y)
     horiz_lim = max(C.PHASE_ENVELOPE["descend"][0], horiz_now + C.ENVELOPE_MARGIN)
-    laser = F.height is not None and F.height.config.laser_landing
+    managed = F.height is not None and F.height.config.active
+    laser = managed and F.height.config.laser_landing
     if laser:
         F.height.prepare_stage((hold_x, hold_y, yaw_hold))
     set_phase("descend", horiz=horiz_lim)
@@ -235,10 +236,14 @@ def phase_descend(z_from, yaw_hold, hold_x, hold_y):
         while rospy.Time.now() < t_end:
             keys, _ = _poll_safety_keys(keys, "descend", allow_land=False)
             check_abort()
-            if F.height is not None:
-                F.height.decision()
             if F.takeover[0] is not None:
                 rospy.logwarn("[descend] 控制权被接管 — 停止下降, 不再切 AUTO.LAND")
+                return
+            if F.height is not None:
+                F.height.decision()
+            if managed and F.land_flag.is_set():
+                F.height.hold_for_handoff(F.land_reason[0] or "land_requested")
+                rospy.logwarn("[descend] LAND 请求，转入飞控降落")
                 return
             now = rospy.Time.now()
             dt = min((now - last).to_sec(), 0.1)
@@ -291,7 +296,7 @@ def laser_descend():
     raise HeightFault("laser_landing_timeout")
 
 
-def confirm_auto_land(set_mode):
+def confirm_auto_land(set_mode, *, poll_keys=None):
     """单次请求 AUTO.LAND，等待当前连接上的飞控状态确认。"""
     if F.landing_handoff[0] is not None:
         return F.landing_handoff[0] == "confirmed"
@@ -306,6 +311,10 @@ def confirm_auto_land(set_mode):
 
     if F.height is not None and F.height.config.active:
         F.height.hold_for_handoff("auto_land")
+    if poll_keys is not None:
+        poll_keys()
+    if F.abort_flag.is_set():
+        return finish("unconfirmed")
     if F.takeover[0] is not None:
         return finish("pilot_takeover")
     state, _ = F.tele.fcu_status()
@@ -333,6 +342,10 @@ def confirm_auto_land(set_mode):
     threading.Thread(target=send, daemon=True).start()
     end = time.monotonic() + 2.0
     while time.monotonic() < end and not F.abort_flag.is_set() and not rospy.is_shutdown():
+        if poll_keys is not None:
+            poll_keys()
+            if F.abort_flag.is_set():
+                break
         if F.takeover[0] is not None:
             return finish("pilot_takeover")
         if sent_at[0] is not None:
@@ -369,17 +382,21 @@ def phase_auto_land(set_mode):
     state, landed = F.tele.fcu_status()
     if state is not None and not state.armed and landed == ExtendedState.LANDED_STATE_ON_GROUND:
         return True
-    rospy.loginfo("[auto_land] 切 AUTO.LAND")
-    landing_start = time.monotonic()
-    if not confirm_auto_land(set_mode):
-        return False
 
-    tmo = auto_land_timeout()
-    rospy.loginfo(f"[auto_land] 等待 PX4 落地上锁 (最长 {tmo:.0f}s)")
-    t_end = time.monotonic() + tmo
     with _safety_keys("auto_land") as keys:
-        while time.monotonic() < t_end and not rospy.is_shutdown():
+        def poll_keys():
+            nonlocal keys
             keys, _ = _poll_safety_keys(keys, "auto_land", allow_land=False)
+
+        rospy.loginfo("[auto_land] 切 AUTO.LAND")
+        landing_start = time.monotonic()
+        if not confirm_auto_land(set_mode, poll_keys=poll_keys):
+            return False
+        tmo = auto_land_timeout()
+        rospy.loginfo(f"[auto_land] 等待 PX4 落地上锁 (最长 {tmo:.0f}s)")
+        t_end = time.monotonic() + tmo
+        while time.monotonic() < t_end and not rospy.is_shutdown():
+            poll_keys()
             if F.abort_flag.is_set():
                 return False
             if F.takeover[0] is not None:

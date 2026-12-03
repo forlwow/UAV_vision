@@ -6,8 +6,10 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -288,6 +290,24 @@ class FlightIntegrationTest(unittest.TestCase):
         self.assertFalse(msg.type_mask & PositionTarget.IGNORE_PZ)
         self.assertEqual((msg.position.z, msg.velocity.z), (3.0, .5))
 
+    def test_local_z_descent_requires_a_trusted_estimate_but_can_lose_range(self):
+        self.obs = observation(0, None)
+        self.control.publish(self.pub, self.sp, "descend", "", None, False, 3.5)
+        self.pub.publish.assert_called_once()
+        self.assertEqual(self.control.effective["pz"], 3.0)
+
+        for kwargs, reason in (({"valid": False}, "estimate_invalid"),
+                               ({"resets": 1}, "suspected_local_reset")):
+            with self.subTest(reason=reason):
+                controller = HeightControl(self.control.config, self.control.read_ground_clearance,
+                                           lambda _: estimate(**kwargs))
+                self.pub.reset_mock()
+                controller.publish(self.pub, self.sp, "descend", "", None, False, 3.5)
+                self.pub.publish.assert_not_called()
+                self.assertEqual(controller.effective["mode"], "WITHHELD")
+                with self.assertRaisesRegex(HeightFault, reason):
+                    controller.decision()
+
     def test_mission_restarts_with_fresh_target_and_no_old_climb(self):
         with patch("vb09.flight.height_control.time.monotonic", side_effect=[0, .1, .8, .9]):
             self.publish()
@@ -501,6 +521,41 @@ class LandingSafetyTest(unittest.TestCase):
             self.assertFalse(phases.confirm_auto_land(service))
         service.assert_called_once_with(custom_mode="AUTO.LAND")
         self.assertEqual(F.landing_handoff[0], "unconfirmed")
+
+    def test_land_request_interrupts_managed_local_descent(self):
+        C.derive()
+        control = Mock(config=HeightConfig(agl_mode="启用", agl_max_enable="启用"))
+        setpoint, land = Mock(), Event()
+
+        def sleep():
+            self.advance(.05)
+            land.set()
+
+        with patch.multiple(F, height=control, setpoint=setpoint, land_flag=land,
+                            land_reason=["VIO stale"], phase_ref=["gate"], envelope_dyn=[None]), \
+                patch.object(self.tele, "z_filtered", return_value=1.), \
+                patch.object(C, "DESCEND_TIMEOUT", .5), \
+                patch.object(rospy.Time, "now", side_effect=lambda: rospy.Time(self.now)), \
+                patch.object(rospy, "Rate", return_value=SimpleNamespace(sleep=sleep)), \
+                patch.object(phases, "_safety_keys", return_value=nullcontext()):
+            phases.phase_descend(1., 0., 0., 0.)
+
+        setpoint.set_zhold_mode.assert_called_once()
+        control.hold_for_handoff.assert_called_once_with("VIO stale")
+
+    def test_emergency_key_remains_available_during_mode_confirmation(self):
+        self.publish_state()
+        C.derive()
+        keys = Mock()
+        keys.poll.side_effect = [(None, set(), False, None), (None, {"x"}, False, None)]
+        service = Mock(return_value=SimpleNamespace(mode_sent=True))
+        with patch.multiple(F, abort_flag=Event(), abort_reason=[None]), \
+                patch.object(phases, "_safety_keys", return_value=nullcontext(keys)), \
+                patch.object(phases.threading, "Thread", side_effect=lambda target, **_: SimpleNamespace(start=target)):
+            self.assertFalse(phases.phase_auto_land(service))
+            self.assertEqual(F.abort_reason[0], "auto_land X 键")
+        self.assertLess(self.now - 10., .3)
+        service.assert_called_once_with(custom_mode="AUTO.LAND")
 
     def test_landing_mode_confirmation_alone_does_not_complete_flight(self):
         self.publish_state()

@@ -108,8 +108,7 @@ class HeightPolicy:
             self._takeoff_progress = None
 
         reset_guarded = (
-            (phase == "takeoff" and c.active)
-            or (phase == "descend" and c.laser_landing)
+            (phase in ("takeoff", "descend") and c.active)
             or (phase == "gate" and c.agl_mode == "启用" and (not stage[1] or self._holding is not None))
         )
         if reset_guarded and estimate.reset_count != self.reset_count:
@@ -117,8 +116,11 @@ class HeightPolicy:
 
         if phase == "takeoff" and c.active:
             self.decision = self._takeoff(now, obs, estimate, reference)
-        elif phase == "descend" and c.laser_landing:
-            self.decision = self._land(now, obs, estimate)
+        elif phase == "descend" and c.active:
+            if not estimate.valid:
+                return self.fault("estimate_invalid")
+            self.decision = (self._land(now, obs, estimate) if c.laser_landing
+                             else Decision("local_z", "local_z_descent"))
         elif phase == "gate" and c.agl_mode != "关闭":
             decision = self._cruise(now, obs, estimate, stage[1])
             self.decision = decision if c.agl_mode == "启用" else replace(
@@ -227,8 +229,6 @@ class HeightPolicy:
 
     def _land(self, now, obs, estimate):
         c = self.config
-        if not estimate.valid:
-            return self.fault("estimate_invalid")
         if self.decision.state == "land_handoff":
             return self.decision
         if not obs.valid:

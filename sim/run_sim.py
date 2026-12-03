@@ -28,9 +28,10 @@ from std_msgs.msg import String                   # noqa: E402
 
 G = 9.81
 scenario = sys.argv[1] if len(sys.argv) > 1 else "normal"
-HEIGHT_SCENARIOS = {"dock_height", "dock_height_blind", "dock_height_land_refused"}
-height_active = scenario in HEIGHT_SCENARIOS
+height_local = scenario in ("dock_height_local", "dock_height_local_estimate_loss")
+height_active = height_local or scenario in ("dock_height", "dock_height_blind", "dock_height_land_refused")
 height_blind = scenario == "dock_height_blind"
+height_local_estimate_loss = scenario == "dock_height_local_estimate_loss"
 extra = sys.argv[2:]
 random.seed(3)
 
@@ -79,8 +80,9 @@ with open(os.path.join(sites, "sim.conf"), "w") as f:
     if scenario.startswith("dock"):
         f.write("mode=停靠\ndock_hold=6\n")          # 停靠: 字符串旋钮只能写在档案里
     if height_active:
-        f.write("agl_mode=启用\nagl_min_enable=启用\nagl_max_enable=启用\n"
-                "agl_takeoff=激光辅助\nagl_landing=激光辅助\n")
+        f.write("agl_mode=启用\nagl_min_enable=启用\nagl_max_enable=启用\nagl_takeoff=激光辅助\n")
+        if not height_local:
+            f.write("agl_landing=激光辅助\n")
     if scenario in ("dock_vscan", "dock_reddot"):
         f.write("vscan=0.3\n")                      # 停靠后上下扫描 (2026-11-05)
     if RD:
@@ -370,6 +372,10 @@ def sim_loop():
                 est.attitude_status_flag = est.velocity_horiz_status_flag = est.velocity_vert_status_flag = True
                 est.pos_vert_abs_status_flag = est.pos_horiz_rel_status_flag = True
                 est.pos_horiz_abs_status_flag = est.const_pos_mode_status_flag = False
+                if height_local_estimate_loss and F.height is not None:
+                    frame = F.height.latest
+                    if frame is not None and frame["phase"] == "descend":
+                        est.pos_vert_abs_status_flag = False
                 rospy._pub("/mavros/estimator_status", est)
         if scenario == "lowbatt" and math.hypot(veh.v[0], veh.v[1]) > 2.0:
             b = BatteryState()
@@ -423,6 +429,7 @@ rospy.PRINT[0] = os.environ.get("SIM_QUIET") != "1"
 import stage14_mission as S                       # noqa: E402  (档案 setup 在 import 时)
 if height_active:
     from vb09.flight import runner
+    from vb09.flight.ctx import F
     from vb09.flight.ground_clearance_input import BootstrapInput, GroundClearanceInput
     from vb09.flight.height_config import TakeoffBootstrap
     from vb09.perception.ground_clearance import GroundClearanceObservation
@@ -524,18 +531,28 @@ with open(os.path.join(logs, d, "sim_config_msg.json"), "w") as f:      # 等价
     json.dump(config[-1] if config else None, f, ensure_ascii=False, indent=1, sort_keys=True)
 
 if height_active:
-    from vb09.flight.ctx import F
     with open(os.path.join(logs, d, "height_control.jsonl"), encoding="utf-8") as f:
         height_frames = [r for r in map(json.loads, f) if "decision" in r]
     states = {r["decision"]["state"] for r in height_frames}
     print("高度状态 %s · AUTO.LAND 请求次数 %d · 交接 %s" %
           (", ".join(sorted(states)), veh.land_requests, F.landing_handoff[0]))
-    assert {"laser_takeoff", "takeoff_reached", "laser_landing", "land_handoff"} <= states
+    assert {"laser_takeoff", "takeoff_reached"} <= states
+    if height_local:
+        assert any(r["decision"]["reason"] == "local_z_descent" and r["effective"].get("pz") is not None
+                   for r in height_frames)
+    else:
+        assert {"laser_landing", "land_handoff"} <= states
     assert ("takeoff_bootstrap" in states) == height_blind
     assert all(r["effective"].get("pz") is None for r in height_frames
                if r["decision"]["state"] in ("takeoff_bootstrap", "laser_takeoff", "laser_landing"))
     assert veh.land_requests == 1 and not veh.disarm_air
     if scenario == "dock_height_land_refused":
         assert rc != 0 and F.landing_handoff[0] == "unconfirmed"
+    elif height_local_estimate_loss:
+        fault = next(i for i, r in enumerate(height_frames)
+                     if r["phase"] == "descend" and r["decision"]["reason"] == "estimate_invalid")
+        assert height_frames[fault]["effective"]["mode"] == "WITHHELD"
+        assert all(r["effective"].get("pz") is None for r in height_frames[fault:])
+        assert rc != 0 and veh.mode == "AUTO.LAND" and F.landing_handoff[0] == "confirmed"
     else:
         assert rc == 0 and not veh.armed and F.landing_handoff[0] == "confirmed"
