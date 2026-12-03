@@ -19,7 +19,6 @@ if uav_window_exists "vins"; then
     exit 0
 fi
 
-ROS_ENV="$(uav_ros_env_snippet)"
-CMD="${ROS_ENV}; roslaunch vins stereo120.launch"
+CMD="roslaunch vins stereo120.launch"
 
 uav_launch_window "vins" "$HOME" "$CMD" || true

@@ -32,7 +32,6 @@ if [ ${#UAV_EXTRA_ARGS[@]} -gt 0 ]; then
     printf -v EXTRA ' %q' "${UAV_EXTRA_ARGS[@]}"
 fi
 
-ROS_ENV="$(uav_ros_env_snippet)"
-CMD="${ROS_ENV}; cd $(printf '%q' "$PROJ_DIR") && python3 flight_monitor.py${EXTRA}"
+CMD="python3 flight_monitor.py${EXTRA}"
 
 uav_launch_window "web" "$PROJ_DIR" "$CMD" || true

@@ -23,8 +23,11 @@ fi
 uav_prompt_var PROJ_DIR "项目路径" "$DEFAULT_PROJ_DIR"
 PROJ_DIR="$(uav_expand_path "$PROJ_DIR")"
 
-ROS_ENV="$(uav_ros_env_snippet)"
-KILL_CMD='if rosnode list 2>/dev/null | grep -Fxq "/geometric_controller"; then rosnode kill /geometric_controller && echo "[main] 已清理 /geometric_controller"; else echo "[main] 未发现 /geometric_controller（无需清理）"; fi'
-CMD="${ROS_ENV}; cd $(printf '%q' "$PROJ_DIR") 2>/dev/null || true; ${KILL_CMD}"
+uav_source_ros
+if command -v rosnode >/dev/null 2>&1 && rosnode list 2>/dev/null | grep -Fxq "/geometric_controller"; then
+    rosnode kill /geometric_controller && echo "[main] 已清理 /geometric_controller"
+else
+    echo "[main] 未发现 /geometric_controller（无需清理）"
+fi
 
-uav_launch_window "main" "$PROJ_DIR" "$CMD" || true
+uav_launch_window "main" "$PROJ_DIR" || true

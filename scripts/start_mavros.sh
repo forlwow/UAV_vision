@@ -23,7 +23,6 @@ fi
 uav_prompt_var GCS_IP "上位机 IP (QGC / 地面站)" "$DEFAULT_GCS_IP"
 FCU_URL="${FCU_URL:-$DEFAULT_FCU_URL}"
 
-ROS_ENV="$(uav_ros_env_snippet)"
-CMD="${ROS_ENV}; roslaunch mavros px4_visquad.launch fcu_url:=${FCU_URL} gcs_url:=udp://@${GCS_IP}:14550"
+CMD="roslaunch mavros px4_visquad.launch fcu_url:=${FCU_URL} gcs_url:=udp://@${GCS_IP}:14550"
 
 uav_launch_window "mavros" "$HOME" "$CMD" || true

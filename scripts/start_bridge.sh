@@ -37,13 +37,10 @@ if [ ${#UAV_EXTRA_ARGS[@]} -gt 0 ]; then
     printf -v EXTRA ' %q' "${UAV_EXTRA_ARGS[@]}"
 fi
 
-ROS_ENV="$(uav_ros_env_snippet)"
 RUN_CMD="python3 run_vision.py $(printf '%q' "$VISION_MODE") --gcs $(printf '%q' "$GCS_IP")"
 if [ "$VISION_MODE" = "gate_gcs" ] || [ "$VISION_MODE" = "gate" ]; then
     RUN_CMD+=" --target $(printf '%q' "$TARGET_KIND")"
 fi
 RUN_CMD+="${EXTRA}"
 
-CMD="${ROS_ENV}; cd $(printf '%q' "$PROJ_DIR") && ${RUN_CMD}"
-
-uav_launch_window "bridge" "$PROJ_DIR" "$CMD" || true
+uav_launch_window "bridge" "$PROJ_DIR" "$RUN_CMD" || true

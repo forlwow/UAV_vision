@@ -51,10 +51,13 @@ if uav_window_exists "tfmini_plus"; then
     exit 0
 fi
 
-ROS_ENV="$(uav_ros_env_snippet)"
-LOAD_CMD=""
+PROJ_ABS="$(cd -- "$PROJ_DIR" && pwd)" || PROJ_ABS="$PROJ_DIR"
+TFMINI_DISP="$(uav_display_path "$PROJ_ABS" "$TFMINI_CONFIG")"
+RUN_CMD="python3 tfmini_plus_node.py --config $(printf '%q' "$TFMINI_DISP")"
 if [ -n "$GC_CONFIG" ]; then
-    LOAD_CMD="rosparam load $(printf '%q' "$GC_CONFIG") /flight_ctrl/ground_clearance && "
+    GC_DISP="$(uav_display_path "$PROJ_ABS" "$GC_CONFIG")"
+    LOAD_CMD="rosparam load $(printf '%q' "$GC_DISP") /flight_ctrl/ground_clearance"
+    uav_launch_window "tfmini_plus" "$PROJ_DIR" "$LOAD_CMD" "$RUN_CMD" || true
+else
+    uav_launch_window "tfmini_plus" "$PROJ_DIR" "$RUN_CMD" || true
 fi
-CMD="${ROS_ENV}; cd $(printf '%q' "$PROJ_DIR") && ${LOAD_CMD}python3 tfmini_plus_node.py --config $(printf '%q' "$TFMINI_CONFIG")"
-uav_launch_window "tfmini_plus" "$PROJ_DIR" "$CMD" || true

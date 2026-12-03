@@ -138,14 +138,25 @@ uav_window_exists() {
     tmux list-windows -t "$UAV_SESSION" -F '#{window_name}' 2>/dev/null | grep -Fxq "$win"
 }
 
+# 若目标路径位于基准目录下，返回相对路径（用于让窗口命令更简洁）
+uav_display_path() {
+    local base="$1"
+    local target="$2"
+    base="${base%/}"
+    case "$target" in
+        "${base}/"*) echo "${target#"${base}/"}" ;;
+        *)           echo "$target" ;;
+    esac
+}
+
 # 在 session=uav 中创建窗口并发送命令：
 #   - 窗口已存在 → 打印提示，什么都不做，返回 1
-#   - 窗口不存在 → 新建常驻交互式 bash 窗口并 send-keys 执行命令，返回 0
-#   （进程退出或按 Ctrl+C 后仍停留在交互式 bash，按 ↑ + 回车即可手动重启）
+#   - 窗口不存在 → 用 --rcfile _tmux_bashrc.sh 启动常驻交互式 bash（自动加载 ROS 环境并切到 workdir）
+#     再逐条 send-keys 发送干净的业务命令，按 Ctrl+C 后 ↑ 只看到简洁命令本身，返回 0
 uav_launch_window() {
     local win="$1"
     local workdir="$2"
-    local cmd="$3"
+    shift 2
 
     uav_require_tmux
 
@@ -158,14 +169,29 @@ uav_launch_window() {
         workdir="$HOME"
     fi
 
-    if tmux has-session -t "$UAV_SESSION" 2>/dev/null; then
-        tmux new-window -d -t "$UAV_SESSION" -n "$win" -c "$workdir" bash
+    local common_dir rcfile shell_cmd
+    common_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    rcfile="${common_dir}/_tmux_bashrc.sh"
+    if [ -r "$rcfile" ]; then
+        shell_cmd="bash --rcfile $(printf '%q' "$rcfile")"
     else
-        tmux new-session -d -s "$UAV_SESSION" -n "$win" -c "$workdir" bash
+        shell_cmd="bash"
     fi
 
-    # 窗口退出后仍可手动操作；同时通过交互式 bash 启动命令，保留命令历史便于 ↑ 回车重启
-    tmux send-keys -t "${UAV_SESSION}:${win}" "$cmd" C-m
+    if tmux has-session -t "$UAV_SESSION" 2>/dev/null; then
+        tmux new-window -d -t "$UAV_SESSION" -n "$win" -c "$workdir" "$shell_cmd"
+    else
+        tmux new-session -d -s "$UAV_SESSION" -n "$win" -c "$workdir" "$shell_cmd"
+    fi
+
+    # 逐条发送干净命令，保留简洁命令历史便于 Ctrl+C 后 ↑ 回车重启
+    local cmd
+    for cmd in "$@"; do
+        if [ -n "$cmd" ]; then
+            tmux send-keys -t "${UAV_SESSION}:${win}" -l "$cmd"
+            tmux send-keys -t "${UAV_SESSION}:${win}" C-m
+        fi
+    done
     echo "[uav] 已启动窗口 '${win}'（session: ${UAV_SESSION}）"
     return 0
 }
