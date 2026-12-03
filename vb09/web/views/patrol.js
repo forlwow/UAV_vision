@@ -4,6 +4,8 @@ function createPatrolEditor(root, schema, onChange) {
   const get = s => root.querySelector(s);
   const toggle = get("[data-patrol-enable]");
   const fields = [...root.querySelectorAll("[data-plan]")];
+  const headingReference = get("[data-patrol-heading-reference]");
+  const siteHeadingFields = root.querySelectorAll("[data-patrol-site-heading]");
   const manual = get("[data-patrol-manual]");
   const canvas = get("canvas");
   const table = get("[data-patrol-points]");
@@ -19,7 +21,8 @@ function createPatrolEditor(root, schema, onChange) {
   let view = null, drag = null;
 
   const enabled = () => String(flag).toLowerCase() === "true";
-  const blankPlan = () => ({version: schema.version, site_yaw_enu_deg: null, waypoints: []});
+  const blankPlan = () => ({version: schema.version, heading_reference: "takeoff_heading", waypoints: []});
+  const usesTakeoffHeading = () => plan?.heading_reference === "takeoff_heading";
   const points = () => plan ? plan.waypoints : [];
   const finite = Number.isFinite;
   const round = value => Number(value.toFixed(3));
@@ -39,18 +42,24 @@ function createPatrolEditor(root, schema, onChange) {
     catch (e) { rawInput.value = raw; }
   }
   function visibility() {
+    const active = enabled();
     root.hidden = !supported && flag === undefined && raw === undefined;
-    toggle.checked = enabled();
-    toggle.disabled = !supported && !enabled();
-    get("[data-patrol-editor]").hidden = !enabled() || !plan;
-    get("[data-patrol-repair]").hidden = !enabled() || !!plan;
+    toggle.checked = active;
+    toggle.disabled = !supported && !active;
+    get("[data-patrol-editor]").hidden = !active || !plan;
+    get("[data-patrol-repair]").hidden = !active || !!plan;
     get("[data-patrol-note]").textContent = !supported ? "适用于红点停靠档案"
-      : enabled() && !plan ? "修正档案 JSON 后载入"
-      : !enabled() && raw !== undefined ? "航点已保留"
-      : enabled() ? "终端用 --dry-run 核对" : "";
+      : active && !plan ? "修正档案 JSON 后载入，取消勾选即可关闭巡逻"
+      : active ? "取消勾选即可关闭巡逻，已填航点会保留"
+      : raw !== undefined ? "巡逻已关闭，航点已保留" : "巡逻已关闭";
   }
   function showOptions() {
     if (!plan) return;
+    headingReference.value = plan.heading_reference ?? "site";
+    const relative = usesTakeoffHeading();
+    for (const field of siteHeadingFields) field.hidden = relative;
+    const direction = relative ? "预演开始时的机头方向" : "从起飞点指向你选的地面参考点";
+    get("#patrol-axes").textContent = `航点使用起飞点局部坐标系，起飞点 A 为 (0, 0)。X 轴正方向是${direction}，面向该方向时左侧为 Y 轴正方向。`;
     for (const el of fields) {
       const key = el.dataset.plan;
       el.value = plan[key] ?? "";
@@ -154,7 +163,7 @@ function createPatrolEditor(root, schema, onChange) {
     ctx.stroke();
     ctx.font = "12px " + css("--sans");
     ctx.fillStyle = C.muted;
-    ctx.fillText("X → B", w - 50, y - 5);
+    ctx.fillText("X", w - 16, y - 5);
     ctx.fillText("Y", x + 6, 15);
     ctx.beginPath();
     ctx.strokeStyle = C.muted;
@@ -274,6 +283,11 @@ function createPatrolEditor(root, schema, onChange) {
     setField(plan, input.dataset.plan, valueOf(input));
     commit();
   });
+  headingReference.addEventListener("change", () => {
+    plan.heading_reference = headingReference.value;
+    showOptions();
+    commit();
+  });
   manual.addEventListener("change", () => {
     if (manual.checked) plan.select_timeout_s = null;
     else delete plan.select_timeout_s;
@@ -283,7 +297,7 @@ function createPatrolEditor(root, schema, onChange) {
   get("[data-patrol-bearing]").addEventListener("click", () => {
     const east = valueOf(get("[data-patrol-east]")), north = valueOf(get("[data-patrol-north]"));
     if (!finite(east) || !finite(north) || Math.hypot(east, north) === 0) {
-      bearingError.textContent = "填写 B 相对 A 的东、北偏移";
+      bearingError.textContent = "填写地面参考点相对起飞点的东、北偏移，参考点须与起飞点分开";
       return;
     }
     bearingError.textContent = "";

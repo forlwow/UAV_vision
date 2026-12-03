@@ -241,22 +241,36 @@
     <ul id="pv-err" class="msgs e"></ul>
     <ul id="pv-warn" class="msgs w"></ul>
     <div id="cfg-patrol" hidden>
-      <label class="patrol-toggle"><input type="checkbox" data-patrol-enable> 巡逻航线预览</label>
-      <span class="small muted" data-patrol-note></span>
+      <label class="patrol-toggle"><input type="checkbox" data-patrol-enable aria-describedby="patrol-note"> 启用巡逻（仅离线预览）</label>
+      <span class="small muted" id="patrol-note" data-patrol-note></span>
       <div data-patrol-editor hidden>
         <div class="patrol-options">
-          <label>A→B 朝向（ENU °）<input data-plan="site_yaw_enu_deg" type="number" step="any" placeholder="东 0°，北 90°"></label>
+          <label>航点坐标系
+            <select data-patrol-heading-reference aria-describedby="patrol-axes">
+              <option value="takeoff_heading">按预演开始时的机头方向</option>
+              <option value="site">按起飞点指向地面参考点的方向</option>
+            </select>
+          </label>
+        </div>
+        <p class="small muted" id="patrol-axes"></p>
+        <div class="patrol-options">
+          <label data-patrol-site-heading hidden>起飞点指向参考点的角度（ENU °）<input data-plan="site_yaw_enu_deg" type="number" step="any" placeholder="东 0°，北 90°" aria-describedby="patrol-axes"></label>
           <label>速度上限（m/s）<input data-plan="speed_mps" type="number" step="any"></label>
           <label>扫描步长<select data-plan="scan_step_deg"><option value="">全局默认</option><option value="45">45°</option><option value="90">90°</option></select></label>
           <label>停留（s）<input data-plan="dwell_s" type="number" step="any"></label>
         </div>
-        <details>
-          <summary>场地基准与观察参数</summary>
+        <details data-patrol-site-heading hidden>
+          <summary>用地面参考点计算方向</summary>
           <div class="patrol-options">
-            <label>B 东向偏移（m）<input data-patrol-east type="number" step="any"></label>
-            <label>B 北向偏移（m）<input data-patrol-north type="number" step="any"></label>
-            <div><button type="button" class="btn sm" data-patrol-bearing>计算 A→B 朝向</button></div>
+            <label>参考点相对起飞点的东向偏移（m）<input data-patrol-east type="number" step="any" placeholder="向东为正"></label>
+            <label>参考点相对起飞点的北向偏移（m）<input data-patrol-north type="number" step="any" placeholder="向北为正"></label>
+            <div><button type="button" class="btn sm" data-patrol-bearing>计算朝向</button></div>
             <span class="small bad" data-patrol-bearing-error role="status"></span>
+          </div>
+        </details>
+        <details>
+          <summary>观察参数</summary>
+          <div class="patrol-options">
             <label>偏航速率（°/s）<input data-plan="turn_rate_deg_s" type="number" step="any" placeholder="按档案偏航上限"></label>
             <label>待选超时（s）<input data-plan="select_timeout_s" type="number" step="any"></label>
             <label class="patrol-toggle"><input data-patrol-manual type="checkbox"> 人工结束待选</label>
@@ -273,7 +287,7 @@
         <div class="cv patrol-map"><canvas aria-label="巡逻观察航点俯视图"></canvas></div>
         <div class="patrol-key small"><span>去程</span><span>原路回程</span><span>水平范围</span></div>
         <div class="patrol-table">
-          <table><thead><tr><th>航点</th><th>X（m）</th><th>Y（m）</th><th>高度（m）</th><th title="相对场地 X 轴，空着按到达朝向">观察朝向（°）</th><th>步长</th><th>停留（s）</th><th>顺序</th></tr></thead>
+          <table><thead><tr><th>航点</th><th>X（m）</th><th>Y（m）</th><th>高度（m）</th><th title="以所选坐标系的 X 轴正方向为 0°，留空时沿到达方向">观察朝向（°）</th><th>步长</th><th>停留（s）</th><th>顺序</th></tr></thead>
           <tbody data-patrol-points></tbody></table>
         </div>
         <button type="button" class="btn sm" data-patrol-add>添加航点</button>

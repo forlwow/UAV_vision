@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""巡逻档案校验和离线航线预览。坐标以 A 为原点，X 指向 B，Z 为相对高度。"""
+"""巡逻档案校验和离线航线预览。坐标以 A 为原点，Z 为相对高度。"""
 
 import json
 import math
@@ -123,11 +123,16 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
         raw = json.loads(text, object_pairs_hook=_unique_keys)
     except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("patrol_plan 需要单行 JSON 对象") from exc
-    _object(raw, {"version", "site_yaw_enu_deg", "speed_mps", "scan_step_deg", "dwell_s",
+    _object(raw, {"version", "heading_reference", "site_yaw_enu_deg", "speed_mps", "scan_step_deg", "dwell_s",
                   "turn_rate_deg_s", "select_timeout_s", "waypoints"}, "patrol_plan")
     if type(raw.get("version")) is not int or raw["version"] != SCHEMA["version"]:
         raise ValueError("patrol_plan.version 必须为 1")
-    yaw = _number(raw.get("site_yaw_enu_deg"), "patrol_plan.site_yaw_enu_deg")
+    heading_reference = raw.get("heading_reference", "site")
+    if heading_reference not in ("site", "takeoff_heading"):
+        raise ValueError("patrol_plan.heading_reference 需要 site（起飞点指向地面参考点）或 takeoff_heading（预演开始时的机头方向）")
+    yaw = None
+    if heading_reference == "site":
+        yaw = _number(raw.get("site_yaw_enu_deg"), "起飞点指向地面参考点的角度（ENU °，patrol_plan.site_yaw_enu_deg）") % 360
     defaults = SCHEMA["defaults"]
     speed = _number(raw.get("speed_mps", defaults["speed_mps"]), "patrol_plan.speed_mps")
     if not 0 < speed <= speed_limit:
@@ -181,7 +186,7 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
         raise ValueError("patrol_plan 的速度或偏航速率过小，无法计算路线耗时")
     return {
         "version": SCHEMA["version"], "preview_only": True, "terrain_clearance_checked": False,
-        "site_yaw_enu_deg": yaw % 360,
+        "heading_reference": heading_reference, "site_yaw_enu_deg": yaw,
         "speed_mps": speed, "turn_rate_deg_s": rate, "select_timeout_s": timeout, **scan,
         "waypoints": points, "outbound": outbound, "return_route": list(reversed(outbound)),
         "xy_limit_m": radius, "height_range_m": [z_min, z_max], "distance_m": distance,
@@ -193,8 +198,11 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
 def summary_lines(route):
     outbound = " → ".join(point["id"] for point in route["outbound"])
     inbound = " → ".join(point["id"] for point in route["return_route"])
+    heading = ("预演开始时的机头方向" if route["heading_reference"] == "takeoff_heading"
+               else f"从起飞点指向所选地面参考点（ENU {route['site_yaw_enu_deg']:g}°）")
     return [
         f"巡逻路线仅供离线预览，去程 {outbound}，回程 {inbound}",
+        f"航点使用起飞点局部坐标系。X 轴正方向是{heading}，面向该方向时左侧为 Y 轴正方向。",
         f"总航程 {route['distance_m']:.2f} m，最大半径 {route['max_radius_m']:.2f} m，"
         f"巡航约 {route['transit_s']:.1f} s，观察约 {route['observation_s']:.1f} s",
         "航点高度以起飞点为基准，离地净空待评估",

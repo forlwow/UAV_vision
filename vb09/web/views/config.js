@@ -326,7 +326,7 @@ function renderPreview(r) {
   const v = $("#pv-verdict");
   v.className = "verdict " + (lastPreviewOk ? "ok" : "bad");
   if (offline) v.textContent = lastPreviewOk ? "✓ 航点与边界校验通过，可保存预览档案" : "✗ 航线校验未通过";
-  else v.textContent = r.ok ? "✓ 校验通过 —— 这套配置可以起飞" : "✗ 拒绝起飞 —— 下面的问题必须先解决";
+  else v.textContent = r.ok ? "✓ 档案静态校验通过" : "✗ 档案静态校验未通过";
   $("#pv-err").innerHTML = (r.errors || []).map(e => `<li>${esc(e)}</li>`).join("");
   $("#pv-warn").innerHTML = (r.warnings || []).map(e => `<li>${esc(e)}</li>`).join("");
   if (!r.ok && r.stderr) $("#pv-err").innerHTML += `<li><pre class="small">${esc(r.stderr)}</pre></li>`;

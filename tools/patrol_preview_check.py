@@ -88,6 +88,8 @@ class PatrolPreviewTest(unittest.TestCase):
         _, preview = self.request("/api/preview", body)
         self.assertTrue(preview["ok"], preview)
         route = preview["derived"]["patrol"]
+        self.assertEqual(route["heading_reference"], "site")
+        self.assertEqual(route["site_yaw_enu_deg"], 90)
         self.assertEqual([p["id"] for p in route["outbound"]], ["A", "P#1", "P2"])
         self.assertEqual(route["return_route"], route["outbound"][::-1])
         self.assertEqual(route["distance_m"], 11)
@@ -111,6 +113,26 @@ class PatrolPreviewTest(unittest.TestCase):
         rc, from_terminal = self.terminal("route", "--dry-run")
         self.assertEqual(rc, 0)
         self.assertEqual(from_terminal["derived"]["patrol"], route)
+
+    def test_takeoff_heading_preview_and_rehearsal_need_no_enu_bearing(self):
+        plan = dict(PLAN, heading_reference="takeoff_heading")
+        del plan["site_yaw_enu_deg"]
+        body = {"name": "relative_route", "knobs": KNOBS, "patrol": {"enabled": True, "plan": plan}}
+        _, preview = self.request("/api/preview", body)
+        self.assertTrue(preview["ok"], preview)
+        route = preview["derived"]["patrol"]
+        self.assertEqual(route["heading_reference"], "takeoff_heading")
+        self.assertIsNone(route["site_yaw_enu_deg"])
+        self.assertEqual(route["distance_m"], 11)
+
+        self.assertEqual(self.request("/api/save", dict(body, launcher=True))[0], 422)
+        code, saved = self.request("/api/save", body)
+        self.assertEqual(code, 200, saved)
+        self.assertTrue(saved["preview_only"])
+        _, site = self.request("/api/site?name=relative_route")
+        self.assertEqual(json.loads(site["knobs"]["patrol_plan"]), plan)
+        self.assertEqual(load_route("relative_route", self.sites), route)
+        self.assertEqual(rehearse(route, TERRAINS["flat"])["result"], "landed")
 
     def test_multileg_profiles_preserve_waypoint_heights(self):
         # 构造相对起飞点的高度剖面，分别检查水平折线和有升降的连续航段。
@@ -152,6 +174,19 @@ class PatrolPreviewTest(unittest.TestCase):
                 })
                 self.assertFalse(result["ok"])
                 self.assertIn("waypoints[2]", " ".join(result["errors"]))
+
+    def test_enabled_draft_requires_bearing_and_waypoint(self):
+        plan = {"version": 1, "site_yaw_enu_deg": None, "waypoints": []}
+        body = {"knobs": KNOBS, "patrol": {"enabled": True, "plan": plan}}
+        _, result = self.request("/api/preview", body)
+        self.assertFalse(result["ok"])
+        self.assertIn("起飞点指向地面参考点的角度", " ".join(result["errors"]))
+        self.assertIn("patrol_plan.site_yaw_enu_deg", " ".join(result["errors"]))
+
+        plan["site_yaw_enu_deg"] = 0
+        _, result = self.request("/api/preview", body)
+        self.assertFalse(result["ok"])
+        self.assertIn("至少一个航点", " ".join(result["errors"]))
 
     def save_rehearsal(self, name, coords, **fields):
         waypoints = [dict(id=f"P{i + 1}", x_m=x, y_m=y, z_m=z,
