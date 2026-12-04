@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """按预先校验的航线从 A 出发、定点观察、原路回收。"""
+from collections import deque
 import math
 
 import rospy
@@ -15,6 +16,9 @@ XY_TOL = 0.25
 Z_TOL = 0.15
 STILL_SPEED = 0.15
 STILL_S = 0.5
+YAW_RATE_WINDOW_S = 0.25
+YAW_STILL_RATE_DEG = 8.0
+UNSETTLE_GRACE_S = 0.20
 
 
 def _land(reason):
@@ -24,12 +28,7 @@ def _land(reason):
 
 def navigation_estimate(now):
     """巡逻使用现有 VINS + PX4 局部位置链，姿态和速度也必须有效。"""
-    est = F.tele.height_estimate(now)
-    _, vins_time = F.tele.snap_vins()
-    if (not est.valid or vins_time is None
-            or not 0 <= (now - vins_time).to_sec() <= C.VISION_LOST_LAND_S):
-        return None
-    return est
+    return F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
 
 
 def settled(est, point):
@@ -40,10 +39,11 @@ def settled(est, point):
 class PatrolObserve(Step):
     name = "patrol"
 
-    def __init__(self, route, reset_count, heading):
+    def __init__(self, route, reset_count, heading, takeoff_z=None):
         self.route = route
         self.reset_count = reset_count
         self.heading = heading
+        self.takeoff_z = takeoff_z
         self.max_speed = route["speed_mps"]
         self.yaw_rate = math.radians(route["turn_rate_deg_s"])
 
@@ -71,7 +71,7 @@ class PatrolObserve(Step):
         leash = min(C.GATE_REPO_LEASH, 0.5)
         # 无速度前馈，实际航速也受位置环增益及领先量约束。
         end = rospy.Time.now().to_sec() + length / min(speed, 0.5 * leash) + C.GATE_REPO_TIMEOUT
-        progress, still_since = 0.0, None
+        progress, settle_s, unsteady_since = 0.0, 0.0, None
         while True:
             now, dt, est = self._tick(ctx)
             offset = vsub(est.position, start)
@@ -82,11 +82,16 @@ class PatrolObserve(Step):
             progress = min(length, progress + speed * dt, actual + leash)
             ctx.hold(vadd(start, vmul(unit, progress)))
             if progress == length and settled(est, goal):
-                still_since = now if still_since is None else still_since
-                if now - still_since >= STILL_S:
+                unsteady_since = None
+                settle_s += dt
+                if settle_s >= STILL_S:
                     return
-            else:
-                still_since = None
+            elif settle_s > 0.0:
+                if unsteady_since is None:
+                    unsteady_since = now
+                if now - unsteady_since > UNSETTLE_GRACE_S:
+                    settle_s = 0.0
+                    unsteady_since = None
             if now >= end:
                 _land(f"巡逻航点 {waypoint_id} 到位超时")
             if now - ctx.t_log >= 1.0:
@@ -95,7 +100,10 @@ class PatrolObserve(Step):
 
     def _look(self, ctx, goal, yaw, dwell_s):
         end = rospy.Time.now().to_sec() + abs(wrap_pi(yaw - ctx.yaw_sp)) / self.yaw_rate + C.GATE_REPO_TIMEOUT + dwell_s
-        still_since, previous_yaw, previous_t = None, None, None
+        yaw_tol = math.radians(C.GATE_YAW_TOL_DEG)
+        yaw_rate_max = math.radians(YAW_STILL_RATE_DEG)
+        yaw_hist = deque()
+        settle_s, dwell_done, began, unsteady_since = 0.0, 0.0, None, None
         stamps, tracks = set(), set()
         while True:
             now, dt, est = self._tick(ctx)
@@ -104,24 +112,35 @@ class PatrolObserve(Step):
             ctx.hold(goal)
             if vnorm(vsub(est.position, goal)) > 0.5:
                 _land("巡逻扫视期间悬停漂移")
-            yaw_speed = math.inf
-            if previous_t is not None and now > previous_t:
-                yaw_speed = abs(wrap_pi(est.yaw - previous_yaw)) / (now - previous_t)
-            previous_yaw, previous_t = est.yaw, now
-            if (settled(est, goal) and abs(wrap_pi(yaw - ctx.yaw_sp)) < 1e-6
-                    and abs(wrap_pi(yaw - est.yaw)) <= math.radians(C.GATE_YAW_TOL_DEG)
-                    and yaw_speed <= math.radians(C.GATE_YAW_TOL_DEG)):
-                if still_since is None:
-                    still_since = now
-                began = still_since + STILL_S
-                if now >= began:
-                    self._observe(ctx, now, began, stamps, tracks)
-                if now >= began + dwell_s:
-                    return len(stamps), sorted(tracks)
+            yaw_hist.append((now, est.yaw))
+            while len(yaw_hist) > 2 and now - yaw_hist[1][0] >= YAW_RATE_WINDOW_S:
+                yaw_hist.popleft()
+            yaw_span_t = now - yaw_hist[0][0]
+            if len(yaw_hist) >= 2 and yaw_span_t >= 0.5 * YAW_RATE_WINDOW_S:
+                yaw_speed = abs(wrap_pi(est.yaw - yaw_hist[0][1])) / yaw_span_t
             else:
-                still_since = None
-                stamps.clear()
-                tracks.clear()
+                yaw_speed = math.inf
+            steady = (settled(est, goal) and abs(wrap_pi(yaw - ctx.yaw_sp)) < 1e-6
+                      and abs(wrap_pi(yaw - est.yaw)) <= yaw_tol
+                      and yaw_speed <= yaw_rate_max)
+            if steady:
+                unsteady_since = None
+                if began is None:
+                    settle_s += dt
+                    if settle_s >= STILL_S:
+                        began = now
+                if began is not None:
+                    dwell_done += dt
+                    self._observe(ctx, now, began, stamps, tracks)
+                    if dwell_done >= dwell_s:
+                        return len(stamps), sorted(tracks)
+            elif settle_s > 0.0 or began is not None:
+                if unsteady_since is None:
+                    unsteady_since = now
+                if now - unsteady_since > UNSETTLE_GRACE_S:
+                    settle_s, dwell_done, began, unsteady_since = 0.0, 0.0, None, None
+                    stamps.clear()
+                    tracks.clear()
             if now >= end:
                 _land("巡逻扫视到位超时")
 
@@ -129,10 +148,10 @@ class PatrolObserve(Step):
     def _observe(ctx, now, began, stamps, tracks):
         st, age = ctx.gate_in.latest()
         if (not isinstance(st, dict) or st.get("sim") or st.get("ver_bad")
-                or st.get("pose") != "ok" or not 0 <= age <= C.GATE_STATUS_MAX_AGE):
+                or st.get("pose") != "ok" or not -0.05 <= age <= C.GATE_STATUS_MAX_AGE):
             return
         stamp = st.get("t")
-        if type(stamp) not in (int, float) or not began <= stamp <= now or stamp in stamps:
+        if type(stamp) not in (int, float) or not began <= stamp <= now + 0.05 or stamp in stamps:
             return
         stamps.add(stamp)
         for cand in st.get("cands") or ():
@@ -166,15 +185,24 @@ class PatrolObserve(Step):
         ox, oy, oz = ctx.origin
         cosine, sine = math.cos(self.heading), math.sin(self.heading)
         points = self.route["outbound"]
+        # 激光起飞后 z_top 与 INITIAL_Z + TAKEOFF_HEIGHT 可能因气压计漂移存在偏差，
+        # 以实际起飞悬停高度对齐 A 点，同时保持各航点相对 A 的高差不变。
+        z_ground = oz if self.takeoff_z is None else self.takeoff_z - points[0]["z_m"]
         world = [
             (ox + p["x_m"] * cosine - p["y_m"] * sine,
              oy + p["x_m"] * sine + p["y_m"] * cosine,
-             oz + p["z_m"])
+             z_ground + p["z_m"])
             for p in points
         ]
+        if any(w[2] >= oz + C.MAX_HEIGHT for w in world):
+            raise StepFail("起飞高度基准漂移导致巡逻航点超出局部安全硬顶，请降落检查", retry=False)
         _, _, est = self._tick(ctx)
         if not settled(est, world[0]):
-            raise StepFail("请在起飞点 A 的起飞高度悬停，稳住后再按 T 开始巡逻")
+            d = vsub(est.position, world[0])
+            raise StepFail(
+                f"请在起飞点 A 的起飞高度悬停，稳住后再按 T 开始巡逻"
+                f"（偏离水平 {math.hypot(*d[:2]):.2f}m，高度 {d[2]:+.2f}m，速度 {vnorm(est.velocity):.2f}m/s）"
+            )
         for i in range(1, len(world)):
             start, goal, point = world[i - 1], world[i], points[i]
             self._leg(ctx, start, goal, point["id"])

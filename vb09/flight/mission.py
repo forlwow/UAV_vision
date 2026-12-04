@@ -681,7 +681,7 @@ def phase_gate(z_hold):
     route = live_route(F.site_report)
     if route is not None:
         from vb09.flight.steps.patrol import PatrolObserve
-        step = PatrolObserve(route, F.site_report["patrol_reset_count"], F.INITIAL_YAW)
+        step = PatrolObserve(route, F.site_report["patrol_reset_count"], F.INITIAL_YAW, z_hold)
         return run_mission(z_hold, [step], patrol=route)
     from vb09.flight.modes import steps_for
     steps = steps_for(C.MISSION_MODE, F.gate_in.tracked)

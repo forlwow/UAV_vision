@@ -15,7 +15,6 @@ from vb09.flight import config as C
 from vb09.flight.ctx import F
 from vb09.flight.ctx import _f, allowed_modes, get_envelope, request_abort, request_land, telem_put, tilt_limit
 from vb09.flight.devices import tilt_deg_from_quat
-from vb09.flight.steps.patrol import navigation_estimate
 from vb09.profile.patrol import live_route
 
 
@@ -139,7 +138,7 @@ def safety_monitor():
         # ---------- LAND ----------
         if (patrol is not None and state is not None and state.armed
                 and F.phase_ref[0] in ("arm", "takeoff", "gate")):
-            est = navigation_estimate(now)
+            est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
             if est is None or est.reset_count != F.site_report["patrol_reset_count"]:
                 request_land("巡逻定位失效或局部坐标重置")
         if pose_time is not None:

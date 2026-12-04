@@ -45,7 +45,6 @@ from vb09.flight.mission import phase_gate
 from vb09.flight.phases import arm_with_confirm, cleanup_decision, confirm_auto_land, disarm_on_ground, emergency_land, force_disarm_with_timeout, phase_auto_land, phase_descend, phase_handover, phase_takeoff, pose_cb, restore_ground_mode, single_instance_guard
 from vb09.flight.preflight import preflight, print_config_summary
 from vb09.flight.safety import safety_monitor
-from vb09.flight.steps.patrol import navigation_estimate
 from vb09.flight.terminal_output import configure_terminal_output
 from vb09.profile.patrol import live_route
 
@@ -191,7 +190,7 @@ def main():
         set_phase("arm")
         if patrol is not None:
             def verify_patrol_arm():
-                est = navigation_estimate(rospy.Time.now())
+                est = F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S)
                 if est is None or est.reset_count != F.site_report["patrol_reset_count"]:
                     raise RuntimeError("巡逻解锁前定位失效或局部坐标重置")
 
