@@ -28,6 +28,7 @@ from std_msgs.msg import String                   # noqa: E402
 
 G = 9.81
 scenario = sys.argv[1] if len(sys.argv) > 1 else "normal"
+patrol = scenario in ("patrol", "patrol_nav_loss", "patrol_land")
 height_local = scenario in ("dock_height_local", "dock_height_local_estimate_loss")
 height_active = height_local or scenario in ("dock_height", "dock_height_blind", "dock_height_land_refused")
 height_blind = scenario == "dock_height_blind"
@@ -46,7 +47,7 @@ def dot(a, b):
 
 
 # ---------------- 场景 ----------------
-RD = scenario in ("dock_reddot", "dash_reddot", "dock_reddot_side")      # 红点 (跟踪类目标, 飞行走 MODES_TRACKED)
+RD = patrol or scenario in ("dock_reddot", "dash_reddot", "dock_reddot_side")      # 红点 (跟踪类目标, 飞行走 MODES_TRACKED)
 C = [9.0, 0.4, 1.35] if RD else [5.0, 0.4, 1.35]    # 环心 (红点场景: 9 m 外发现 → 抵近)
 N = unit([-1.0, -0.15, 0.0])               # 法向 (指向进近侧)
 # 红点卡片再转这么多度: dock_reddot_side 固定 35° (水平范围 6.5 m, 法线上的停靠点放不下); 手动测试用 SIM_DOT_YAW
@@ -77,7 +78,7 @@ with open(os.path.join(sites, "sim.conf"), "w") as f:
             % {"dash_reddot": 14, "dock_reddot_side": 6.5}.get(scenario, 10) +
             "dash_v=2.5\nd_back=%.2f\nd_rear=2.0\nd_side=2.0\nl_f=%.2f\nl_r=%.2f\nw_half=0.25\n"
             % (D_BACK, L_F, L_R))
-    if scenario.startswith("dock"):
+    if scenario.startswith("dock") or patrol:
         f.write("mode=停靠\ndock_hold=6\n")          # 停靠: 字符串旋钮只能写在档案里
     if height_active:
         f.write("agl_mode=启用\nagl_min_enable=启用\nagl_max_enable=启用\nagl_takeoff=激光辅助\n")
@@ -85,10 +86,15 @@ with open(os.path.join(sites, "sim.conf"), "w") as f:
             f.write("agl_landing=激光辅助\n")
     if scenario in ("dock_vscan", "dock_reddot"):
         f.write("vscan=0.3\n")                      # 停靠后上下扫描 (2026-11-05)
+    if patrol:
+        plan = dict(version=1, heading_reference="takeoff_heading", speed_mps=0.5, scan_step_deg=90,
+                    waypoints=[dict(id="P1", x_m=1.2, y_m=0.4, z_m=1.5, scan_step_deg=45),
+                               dict(id="P2", x_m=1.9, y_m=-0.3, z_m=1.7)])
+        f.write("patrol_enabled=true\npatrol_plan=" + json.dumps(plan) + "\n")
     if RD:
         f.write("target=红点\n")                    # 飞行侧用红点判定 (reddot/judge.py) → MODES_TRACKED
 os.environ["HOME"] = tempfile.mkdtemp()
-sets = ["--set", "GATE_CONFIRM_DASH=False"]
+sets = ["--patrol-live"] if patrol else ["--set", "GATE_CONFIRM_DASH=False"]
 if scenario == "shadow":
     sets += ["--set", "GATE_SHADOW=True"]
 if scenario == "virtual":
@@ -210,6 +216,8 @@ class Vehicle(object):
 
 
 veh = Vehicle()
+if patrol:
+    veh.yaw = math.radians(25.0)  # 检查非零起飞机头朝向下的路线旋转
 rospy.Subscriber("/mavros/setpoint_raw/local", None, veh.on_sp)
 
 
@@ -296,7 +304,7 @@ def reddot_status(st, p, dist, rel):
     cov = [[sd_lat ** 2 * ((1.0 if i == j else 0.0) - u[i] * u[j]) + sd_al ** 2 * u[i] * u[j] for j in range(3)]
            for i in range(3)]
     aim = est(AIM)
-    cands = [{"id": 1, "aim": aim, "score": 0.93, "hits": 50, "n_st": 50, "D": 0.15, "D_trk": 0.15, "uv": [480, 270]},
+    cands = [{"id": 1, "aim": aim, "score": 0.93, "hits": 50, "n_st": 50, "age": 0.0, "D": 0.15, "D_trk": 0.15, "uv": [480, 270]},
              # 假候选 (flight_0051–0053 那种): 分数不低, 但没双目、命中少、在 3 m 高 —— 不该算竞争者
              {"id": 3, "aim": [C[0] + 2.0, C[1] + 1.0, 3.0], "score": 0.84, "hits": 9, "n_st": 0, "D": 0.15,
               "D_trk": None, "uv": [700, 60]}]
@@ -333,6 +341,7 @@ def sim_loop():
     nxt = time.time()
     k = 0
     det_q = []
+    vins_lost = False
     while not rospy.is_shutdown():
         veh.step(dt)
         now = time.time()
@@ -351,11 +360,12 @@ def sim_loop():
              m.pose.orientation.w) = q
             rospy._pub("/mavros/local_position/pose", m)
             t = TwistStamped()
-            if height_active:
+            if height_active or patrol:
                 t.header.stamp = m.header.stamp
             t.twist.linear.x, t.twist.linear.y, t.twist.linear.z = veh.v
             rospy._pub("/mavros/local_position/velocity_local", t)
-        if k % 20 == 0:                                  # 10Hz vins
+        vins_lost = scenario == "patrol_nav_loss" and (veh.p[0] > 0.35 or vins_lost)
+        if k % 20 == 0 and not vins_lost:                  # 10Hz vins
             o = Odometry()
             o.header.stamp = rospy.Time(now)
             o.pose.pose.position.x, o.pose.pose.position.y, o.pose.pose.position.z = veh.p
@@ -367,7 +377,7 @@ def sim_loop():
             e = ExtendedState()
             e.landed_state = 1 if veh.p[2] < 0.05 else 2
             rospy._pub("/mavros/extended_state", e)
-            if height_active:
+            if height_active or patrol:
                 est = EstimatorStatus()
                 est.attitude_status_flag = est.velocity_horiz_status_flag = est.velocity_vert_status_flag = True
                 est.pos_vert_abs_status_flag = est.pos_horiz_rel_status_flag = True
@@ -556,3 +566,35 @@ if height_active:
         assert rc != 0 and veh.mode == "AUTO.LAND" and F.landing_handoff[0] == "confirmed"
     else:
         assert rc == 0 and not veh.armed and F.landing_handoff[0] == "confirmed"
+
+
+if patrol:
+    progress = [t["patrol"] for t in telem if t.get("patrol")]
+    assert any(p["state"] == "waiting" for p in progress), "没有进入终端待命"
+    assert any(p["state"] == "patrol_transit" for p in progress), "没有收到终端 T 或没有开始巡航"
+    assert not any((t.get("gate") or {}).get("plan") for t in telem), "巡逻进入了其他任务步骤"
+    assert veh.land_requests == 1 and not veh.armed and not veh.disarm_air
+    if scenario == "patrol":
+        scans = {(p.get("waypoint_id"), p.get("sector_index")) for p in progress if p["state"] == "patrol_scan"}
+        returns = list(dict.fromkeys(p["waypoint_id"] for p in progress if p["state"] == "patrol_return"))
+        assert scans == ({("P1", sector) for sector in range(1, 9)}
+                         | {("P2", sector) for sector in range(1, 5)})
+        at_p1 = next(t for t in telem if (t.get("patrol") or {}).get("state") == "patrol_scan")
+        expected_p1 = complex(1.2, 0.4) * complex(math.cos(math.radians(25)), math.sin(math.radians(25)))
+        sp = at_p1["setpoint"]
+        assert abs(complex(sp["px"], sp["py"]) - expected_p1) < 0.02
+        assert any((p.get("last_observation") or {}).get("frames", 0) > 0 for p in progress)
+        observations = {tuple(p["last_observation"]["track_ids"])
+                        for p in progress if p.get("last_observation")}
+        assert (1,) in observations and all(3 not in ids for ids in observations)
+        assert returns == ["P1", "A"]
+        assert progress[-1]["state"] == "complete" and math.hypot(*veh.p[:2]) < 0.25
+    else:
+        assert progress[-1]["state"] == "aborted"
+        if scenario == "patrol_nav_loss":
+            assert "VINS" in progress[-1]["reason"] or "巡逻定位失效" in progress[-1]["reason"]
+        else:
+            assert "L 键" in progress[-1]["reason"]
+        assert not any(t.get("phase") == "descend" for t in telem)
+        assert not any(p["state"] == "patrol_return" for p in progress)
+    print("巡逻结果", progress[-1], "降落 XY", [round(x, 2) for x in veh.p[:2]])

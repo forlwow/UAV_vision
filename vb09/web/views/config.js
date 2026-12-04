@@ -325,7 +325,7 @@ function renderPreview(r) {
   $("#pv-time").textContent = new Date().toLocaleTimeString();
   const v = $("#pv-verdict");
   v.className = "verdict " + (lastPreviewOk ? "ok" : "bad");
-  if (offline) v.textContent = lastPreviewOk ? "✓ 航点与边界校验通过，可保存预览档案" : "✗ 航线校验未通过";
+  if (offline) v.textContent = lastPreviewOk ? "✓ 航点与边界校验通过，可保存巡逻档案" : "✗ 航线校验未通过";
   else v.textContent = r.ok ? "✓ 档案静态校验通过" : "✗ 档案静态校验未通过";
   $("#pv-err").innerHTML = (r.errors || []).map(e => `<li>${esc(e)}</li>`).join("");
   $("#pv-warn").innerHTML = (r.warnings || []).map(e => `<li>${esc(e)}</li>`).join("");
@@ -522,7 +522,8 @@ async function save(withLauncher) {
   msg.textContent = "✓ 已保存 " + r.path + (r.launcher ? "，并生成启动脚本 " + r.launcher.command : "");
   $("#sv-cmds").innerHTML = r.launcher
     ? cmdRow("起飞：笔记本新开普通 SSH 窗口（tmux / VSCode 终端会被拒绝），登录飞机后直接运行", r.launcher.command)
-    : r.preview_only ? cmdRow("终端预览", r.dry_run_command)
+    : r.preview_only ? cmdRow("终端预览", r.dry_run_command) +
+      (r.patrol_check_command ? cmdRow("终端实飞档案检查", r.patrol_check_command) : "")
     : cmdRow("1. 先核对（哪里都能跑）", r.dry_run_command) +
       cmdRow("2. 起飞 —— 必须在笔记本新开的普通 SSH 窗口里（tmux / VSCode 终端会被拒绝）", r.command);
   if (r.launcher) pollLauncher(true);

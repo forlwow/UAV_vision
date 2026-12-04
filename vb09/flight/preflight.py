@@ -20,6 +20,7 @@ from vb09.flight.ctx import F
 from vb09.flight.ctx import _f, cells_from_voltage, telem_put
 from vb09.flight.devices import _flush_stdin, tilt_deg_from_quat, yaw_from_quat
 from vb09.flight.height_control import HeightFault, PX4_HEIGHT_PARAMS
+from vb09.profile.patrol import live_route
 
 
 # =============================================================================
@@ -246,7 +247,7 @@ def preflight_plan(st, age):
 
 
 def preflight(param_get, set_mode, param_pull=None):
-    pass
+    patrol = live_route(F.site_report)
     rospy.loginfo("=" * 64)
     rospy.loginfo("Preflight")
     rospy.loginfo("=" * 64)
@@ -326,6 +327,10 @@ def preflight(param_get, set_mode, param_pull=None):
     while rospy.Time.now() < t_end and F.tele.vins_odom is None:
         rospy.sleep(0.1)
     if F.tele.vins_odom is None:
+        if patrol is not None:
+            rospy.logerr("    NO vins_estimator/odometry. 巡逻需要新鲜 VINS 里程计，拒绝起飞。")
+            rospy.logerr("    检查: rostopic list | grep vins")
+            return False
         rospy.logwarn("    NO vins_estimator/odometry. 诊断日志不完整，飞行可继续。")
         rospy.logwarn("    检查: rostopic list | grep vins")
     else:
@@ -352,7 +357,16 @@ def preflight(param_get, set_mode, param_pull=None):
     while rospy.Time.now() < t_end and F.gate_in.n_msgs == 0:
         rospy.sleep(0.1)
     st, age = F.gate_in.latest()
-    if st is None:
+    if patrol is not None:
+        rospy.loginfo("    巡逻只记录定点观察，起飞不依赖当前红点估计")
+        if st is None:
+            rospy.logwarn("    ★ 还没收到 /gate/status —— 扫视时可能记录不到红点 (地面 gcs_gate.py 在跑吗?)")
+        elif st.get("ver_bad"):
+            rospy.logwarn(f"    ★ 地面与飞机版本不符 ({st.get('ver_bad')}) —— 巡逻扫视将跳过这些观测")
+        elif st.get("sim"):
+            rospy.logwarn("    ★ /gate/status 标了 sim=true（如 gcs_gate --mode 1）—— 巡逻扫视不会记录 sim 帧；"
+                          "要记录真实红点观测请用 --mode 2 或 run_vision.py gate --drive")
+    elif st is None:
         rospy.logwarn("    还没收到 /gate/status —— 起飞后再找环 (地面 gcs_gate.py 在跑吗?)")
     else:
         rospy.loginfo(f"    /gate/status: 阶段 {st.get('stage')}  距离 {st.get('dist')}  "
@@ -444,8 +458,11 @@ def preflight(param_get, set_mode, param_pull=None):
                      f"脚本的停桨线 {C.MAX_TILT_DEG:.0f}° —— QGC 里改到 ≤ {lim:.0f}°, 拒绝起飞")
         return False
     vmax = float(vals["MPC_XY_VEL_MAX"])
-    v_need = C.DASH_V
-    if vmax < 1.1 * v_need:
+    v_need = patrol["speed_mps"] if patrol is not None else C.DASH_V
+    if patrol is not None and (not math.isfinite(vmax) or vmax < 1.1 * v_need):
+        rospy.logerr(f"    PX4 水平限速 {vmax:.2f} m/s 不满足巡航速度 {v_need:.2f} m/s 的预检余量")
+        return False
+    if patrol is None and vmax < 1.1 * v_need:
         rospy.logerr(f"    MPC_XY_VEL_MAX={vmax:.2f} < 1.1×冲刺速度 {1.1 * v_need:.2f}: "
                      f"PX4 会把速度削掉 —— 改参数或降 dash_v, 拒绝起飞")
         return False
@@ -466,9 +483,18 @@ def preflight(param_get, set_mode, param_pull=None):
             return False
 
     # origin 重取一次 (静态检查期间可能微动)
-    p0 = F.tele.pose.pose.position
-    F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z = p0.x, p0.y, p0.z
-    F.INITIAL_YAW = yaw_from_quat(F.tele.pose.pose.orientation)
+    if patrol is not None:
+        est = F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S)
+        if est is None:
+            rospy.logerr("    巡逻需要新鲜的 VINS、PX4 局部位置、速度和有效的 EKF 状态")
+            return False
+        F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z = est.position
+        F.INITIAL_YAW = est.yaw
+        F.site_report["patrol_reset_count"] = est.reset_count
+    else:
+        p0 = F.tele.pose.pose.position
+        F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z = p0.x, p0.y, p0.z
+        F.INITIAL_YAW = yaw_from_quat(F.tele.pose.pose.orientation)
     rospy.loginfo(f"Origin ({F.INITIAL_X:+.3f}, {F.INITIAL_Y:+.3f}, {F.INITIAL_Z:+.3f})  "
                   f"yaw={math.degrees(F.INITIAL_YAW):+.1f}deg")
     return True

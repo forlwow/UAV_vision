@@ -50,7 +50,7 @@ function createPatrolEditor(root, schema, onChange) {
     get("[data-patrol-repair]").hidden = !active || !!plan;
     get("[data-patrol-note]").textContent = !supported ? "适用于红点停靠档案"
       : active && !plan ? "修正档案 JSON 后载入，取消勾选即可关闭巡逻"
-      : active ? "取消勾选即可关闭巡逻，已填航点会保留"
+      : active ? "网页配置航线，真飞在 SSH 终端启动。取消勾选时保留航点"
       : raw !== undefined ? "巡逻已关闭，航点已保留" : "巡逻已关闭";
   }
   function showOptions() {
@@ -58,7 +58,7 @@ function createPatrolEditor(root, schema, onChange) {
     headingReference.value = plan.heading_reference ?? "site";
     const relative = usesTakeoffHeading();
     for (const field of siteHeadingFields) field.hidden = relative;
-    const direction = relative ? "预演开始时的机头方向" : "从起飞点指向你选的地面参考点";
+    const direction = relative ? "起飞点静置时的机头方向" : "从起飞点指向你选的地面参考点";
     get("#patrol-axes").textContent = `航点使用起飞点局部坐标系，起飞点 A 为 (0, 0)。X 轴正方向是${direction}，面向该方向时左侧为 Y 轴正方向。`;
     for (const el of fields) {
       const key = el.dataset.plan;

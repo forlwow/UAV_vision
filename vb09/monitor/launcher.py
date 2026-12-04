@@ -178,7 +178,7 @@ def save_site(args, body):
         return 400, {"ok": False, "error": str(e)}
     preview_only = patrol.enabled(knobs)
     if preview_only and body.get("launcher"):
-        return 422, {"ok": False, "error": patrol.PREVIEW_ONLY}
+        return 422, {"ok": False, "error": patrol.TERMINAL_ONLY}
     res = dry_run(args, knobs, sets)
     if not res.get("ok"):
         return 422, {"ok": False, "error": "校验不通过, 不保存",
@@ -199,9 +199,10 @@ def save_site(args, body):
     script = script_for(args, knobs)[1]
     STORE.add_event("INFO", "已保存现场档案 %s" % name, "monitor")
     if preview_only:
-        tail = "--sites-dir %s --site %s --dry-run" % (shlex.quote(os.path.abspath(d)), shlex.quote(name))
+        tail = "--sites-dir %s --site %s" % (shlex.quote(os.path.abspath(d)), shlex.quote(name))
         return 200, {"ok": True, "path": path, "preview_only": True,
-                     "dry_run_command": script_cmd(args, tail, script)}
+                     "dry_run_command": script_cmd(args, tail + " --dry-run", script),
+                     "patrol_check_command": script_cmd(args, tail + " --patrol-live --dry-run", script)}
     # set 已经在档案里了 → 启动命令只有 --site, 不会因为少复制一段而变成另一套配置
     cmd = script_cmd(args, "--site %s" % name, script)
     out = {"ok": True, "path": path, "command": cmd, "dry_run_command": cmd + " --dry-run"}
@@ -231,7 +232,7 @@ def temp_launcher(args, body):
     except ValueError as e:
         return 400, {"ok": False, "error": str(e)}
     if patrol.enabled(knobs):
-        return 422, {"ok": False, "error": patrol.PREVIEW_ONLY}
+        return 422, {"ok": False, "error": patrol.TERMINAL_ONLY}
     res = dry_run(args, knobs, sets)
     if not res.get("ok"):
         return 422, {"ok": False, "error": "校验不通过, 不生成",
@@ -360,7 +361,7 @@ def regen_launcher(args, body):
     if errs:
         return 422, {"ok": False, "error": "档案读不懂", "errors": errs}
     if patrol.enabled(knobs or {}):
-        return 422, {"ok": False, "error": patrol.PREVIEW_ONLY}
+        return 422, {"ok": False, "error": patrol.TERMINAL_ONLY}
     res = dry_run(args, knobs or {}, sets or [])
     if not res.get("ok"):
         return 422, {"ok": False, "error": "校验不通过, 不生成", "errors": res.get("errors", [])}

@@ -33,6 +33,8 @@ function renderDot(t) {
   if (!dotActive()) { box.hidden = true; DOT.html = ""; return; }
   box.hidden = false;
   const s = S.gate, tg = (t && t.gate) || {}, tk = tg.track || {};
+  const observing = Boolean(t?.patrol);
+  if (observing) DOT.pick = false;
   const sel = s.sel || {};
   const cands = Array.isArray(s.cands) ? s.cands : [];
   const rows = cands.map((c, i) => {
@@ -40,12 +42,12 @@ function renderDot(t) {
     const D = nz(c.D_trk) ? fx(c.D_trk * 100, 1) : nz(c.D) ? "~" + fx(c.D * 100, 0) : "—";
     return `<tr class="${on ? "on" : ""}"><td>${i + 1}</td><td>${c.id}</td><td>${fx(c.score, 2)}</td><td>${c.hits ?? "—"}</td>` +
            `<td>${D}</td><td>${fx(c.Z_st, 2)}</td><td>${fx(c.sd_cm, 1)}</td><td>${fx(c.age, 1)}</td>` +
-           `<td><button class="btn sm" data-trk="${c.id}" ${on ? "disabled" : ""}>${on ? "已选" : "选"}</button></td></tr>`;
+           `<td><button class="btn sm" data-trk="${c.id}" ${on || observing ? "disabled" : ""}>${on ? "已选" : "选"}</button></td></tr>`;
   }).join("");
   const sg = Array.isArray(tk.sig) ? `σ 横 ${fx(tk.sig[0], 1)} / 竖 ${fx(tk.sig[1], 1)} / 深 ${fx(tk.sig[2], 1)} cm` :
              Array.isArray(s.aim_sd_cm) ? `σ ${s.aim_sd_cm.map(v => fx(v, 1)).join(" / ")} cm (xyz)` : "";
   const parts = [
-    `选点: <b>${DOT_SEL[sel.state] || sel.state || "—"}</b>` + (nz(sel.trk_id) ? ` (轨迹 ${sel.trk_id})` : ""),
+    observing ? "定点观察" : `选点: <b>${DOT_SEL[sel.state] || sel.state || "—"}</b>` + (nz(sel.trk_id) ? ` (轨迹 ${sel.trk_id})` : ""),
     tk.step ? `步骤: <b>${DOT_STEP[tk.step] || tk.step}</b>` + (nz(tk.rounds) && tk.rounds > 0 ? ` · 换视角 ${tk.rounds} 轮` : "") : "",
     tk.step === "approach" && nz(tk.dist_cmd) ? `停在 ${fx(tk.dist_cmd, 2)} m (方向按${tk.dir_src || "?"})` : "",
     sg,
@@ -58,8 +60,8 @@ function renderDot(t) {
   const html =
     `<div class="dot-h"><b>红点</b><span class="small muted">${parts.join("  ·  ")}</span>` +
     `<span class="r"><button class="btn sm ${DOT.pick ? "on" : ""}" id="dot-pick" ` +
-    `title="按下后点识别画面上的红点 (远处置信度低、自动选不出来时用)">${DOT.pick ? "点画面…(Esc 取消)" : "画面点选"}</button>` +
-    `<button class="btn sm" id="dot-none" title="取消选点: 回到发布分数最高的">取消选点</button></span></div>` + why + msg +
+    `${observing ? "disabled" : ""} title="按下后点识别画面上的红点 (远处置信度低、自动选不出来时用)">${DOT.pick ? "点画面…(Esc 取消)" : "画面点选"}</button>` +
+    `<button class="btn sm" id="dot-none" ${observing ? "disabled" : ""} title="取消选点: 回到发布分数最高的">取消选点</button></span></div>` + why + msg +
     (rows ? `<table class="dot-tbl"><tr><th>#</th><th>轨迹</th><th>分数</th><th>命中</th><th>直径 cm</th><th>Z m</th>` +
             `<th>σ cm</th><th>旧 s</th><th></th></tr>${rows}</table>`
           : `<div class="small muted">没有候选</div>`);
