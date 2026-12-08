@@ -7,7 +7,7 @@ geom3d (双目 3D、单目椭圆位姿) / fusion (估计器, 只依赖 numpy) / 
 locate (飞机侧附加字段); 网络序列化在 wire.py; 插件适配器 (registry 用) 在 plugin.py。代码原样, 下面是原来的说明。
 
 任务: 识别比赛环（外径 1.6m / 内径 1.2m，左红格右蓝格，上下渐变色带）及其中间纸上的红点(11cm)，
-      输出红点在世界系下的位置，供最终冲撞。不依赖 ROS；双目校正用 vb09/perception/stereo_rig.StereoRig。
+      输出红点在世界系下的位置，供末端精准接触（precision_contact）。不依赖 ROS；双目校正用 vb09/perception/stereo_rig.StereoRig。
 
 整体思路
 --------
