@@ -406,6 +406,13 @@ class FlightIntegrationTest(unittest.TestCase):
         with self.assertRaisesRegex(HeightFault, "期望的 GPS 不一致"):
             configured.preflight(settings)
 
+    def test_preflight_keeps_existing_profile_rejection(self):
+        source = GroundClearanceInput(lambda: self.obs, (.12, 4.0))
+        cfg = HeightConfig(agl_takeoff="激光辅助", agl_vz_max=.20)
+        control = HeightControl(cfg, source, lambda _: self.estimate)
+        with self.assertRaisesRegex(HeightFault, "起飞超时预检上限"):
+            control.preflight(PX4_SETTINGS)
+
     def test_preflight_checks_recovery_targets_against_calibrated_range(self):
         settings = PX4_SETTINGS
         cases = (
@@ -653,6 +660,44 @@ class LandingSafetyTest(unittest.TestCase):
 
 
 class WebProfileTest(unittest.TestCase):
+    def test_preview_returns_effective_wait_and_climb_budgets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = str(ROOT / "stage14_mission.py")
+            args = SimpleNamespace(sites_dir=tmp, script=script, scripts={"gate": script}, task="gate")
+            base = {"mode": "影子", "d_back": 4.0, "agl_takeoff": "激光辅助", "agl_takeoff_max_m": 3.5}
+            cases = (
+                (base, [], 10, 11),
+                (dict(base, takeoff_h=1.5), [], 10, 11),
+                (dict(base, takeoff_h=3.0), [], 10, 18),
+                (base, ["TAKEOFF_HEIGHT=3.0"], 10, 18),
+                (dict(base, takeoff_h=1.5), ["TAKEOFF_TIMEOUT=10.5", "TAKEOFF_CLIMB_PAD_S=4"], 10.5, 12),
+            )
+            for knobs, sets, wait_s, climb_s in cases:
+                with self.subTest(knobs=knobs, sets=sets):
+                    preview = launcher.dry_run(args, knobs, sets)
+                    self.assertTrue(preview["ok"], preview["errors"])
+                    effective = preview["derived"]["timeouts"]
+                    self.assertEqual(effective["TAKEOFF_TIMEOUT"], wait_s)
+                    self.assertEqual(effective["TAKEOFF_CLIMB_TIMEOUT"], climb_s)
+
+            legacy = launcher.dry_run(args, dict(base, takeoff_h=3.0, agl_takeoff="局部 Z"), [])
+            self.assertTrue(legacy["ok"], legacy["errors"])
+            self.assertEqual(legacy["derived"]["timeouts"]["TAKEOFF_TIMEOUT"], 11)
+            self.assertNotIn("TAKEOFF_CLIMB_TIMEOUT", legacy["derived"]["timeouts"])
+
+    def test_preview_reports_invalid_climb_settings_without_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = str(ROOT / "stage14_mission.py")
+            args = SimpleNamespace(sites_dir=tmp, script=script, scripts={"gate": script}, task="gate")
+            for key, value in (("TAKEOFF_CLIMB_MPS", "0"), ("TAKEOFF_CLIMB_MPS", "-0.2"),
+                               ("TAKEOFF_CLIMB_MPS", "nan"), ("TAKEOFF_CLIMB_MPS", "1e-309"),
+                               ("TAKEOFF_CLIMB_PAD_S", "-1"), ("TAKEOFF_CLIMB_PAD_S", "inf")):
+                with self.subTest(key=key, value=value):
+                    preview = launcher.dry_run(args, {}, [f"{key}={value}"])
+                    self.assertFalse(preview["ok"], preview)
+                    self.assertEqual(preview["exit_code"], 1)
+                    self.assertIn(key, " ".join(preview["errors"]))
+
     def test_preview_and_save_share_constraints_and_can_reload(self):
         declared = {k["key"]: k for k in schema_json()["knobs"]}
         self.assertEqual(declared["agl_min_enable"]["default"], "关闭")
@@ -670,6 +715,9 @@ class WebProfileTest(unittest.TestCase):
             preview_slow = launcher.dry_run(args, slow_takeoff, [])
             self.assertFalse(preview_slow["ok"], preview_slow)
             self.assertTrue(any("起飞超时" in e for e in preview_slow["errors"]), preview_slow)
+            preview_at_old_limit = launcher.dry_run(args, dict(slow_takeoff, agl_vz_max=0.20), [])
+            self.assertFalse(preview_at_old_limit["ok"], preview_at_old_limit)
+            self.assertTrue(any("起飞超时预检上限" in e for e in preview_at_old_limit["errors"]))
 
             good = launcher.dry_run(args, base, [])
             self.assertTrue(good["ok"], good)
@@ -683,6 +731,34 @@ class WebProfileTest(unittest.TestCase):
             legacy = launcher.dry_run(args, {"mode": "停靠"}, [])
             self.assertTrue(legacy["ok"], legacy)
             self.assertNotIn("height_protection", legacy["derived"])
+
+
+class TakeoffClimbBudgetTest(unittest.TestCase):
+    """离地后爬升段的预算按可达爬升率推导，等待离地段仍用固定 TAKEOFF_TIMEOUT。
+
+    2026-12-03 实测（flight_0019，tk=1.5 m，10 cm 装配）：5.6 s 推力爬升 + 离地，
+    之后 0.26 m/s 爬 1.35 m，11.2 s 到位；推重比更差的装机离地后只有约 0.20 m/s。
+    """
+
+    def test_budget_covers_conservative_climb(self):
+        for height in (1.0, 1.5, 2.0):
+            with self.subTest(height=height):
+                self.assertGreaterEqual(C.takeoff_climb_budget_for(height),
+                                        height / C.TAKEOFF_CLIMB_MPS)
+
+    def test_budget_never_shorter_than_liftoff_budget(self):
+        for height in (0.0, 0.5, 1.0):
+            with self.subTest(height=height):
+                self.assertGreaterEqual(C.takeoff_climb_budget_for(height), C.TAKEOFF_TIMEOUT)
+
+    def test_budget_grows_with_height(self):
+        values = [C.takeoff_climb_budget_for(h) for h in (0.5, 1.5, 2.5)]
+        self.assertEqual(values, sorted(values))
+
+    def test_policy_falls_back_to_single_budget(self):
+        # 只给 takeoff_timeout 时，爬升段仍用同一个值（老调用方行为不变）
+        policy = HeightPolicy(HeightConfig(agl_mode="启用"), 1.5, 0.2, 0.5, 10.0)
+        self.assertIsNone(policy.takeoff_climb_timeout)
 
 
 if __name__ == "__main__":

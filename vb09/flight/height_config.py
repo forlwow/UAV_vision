@@ -67,6 +67,10 @@ class HeightConfig:
     def active(self):
         return self.agl_mode == "启用" or self.laser_takeoff or self.laser_landing
 
+    def takeoff_fits_preflight(self, height_m, reach_s, preflight_limit_s):
+        """保留档案端已有的起飞预检上限，运行时使用同一判定。"""
+        return height_m / self.agl_vz_max + reach_s + 2.0 < preflight_limit_s
+
     def recovery(self):
         """返回恢复边界和修正目标，每对数值按下限、上限排列。"""
         low, high = self.lower, self.upper

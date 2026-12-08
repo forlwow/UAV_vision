@@ -97,6 +97,7 @@ import re
 import sys
 from dataclasses import asdict
 
+from vb09.flight.config import takeoff_climb_budget_for
 from vb09.flight.height_config import HEIGHT_KNOBS, HeightConfig
 from vb09.profile import gate as _g, patrol as _patrol
 
@@ -249,7 +250,7 @@ POSITIVE_PARAMS = (
     "SP_PUB_HZ", "MONITOR_HZ", "LOG_HZ", "TIMING_LOG_HZ",
     "EKF_LOG_HZ", "PHASE_LOOP_HZ", "STATUS_HZ", "TELEMETRY_HZ",
     "TELEOP_XY_SPEED", "TELEOP_Z_SPEED", "DESCEND_SPEED", "TELEOP_XY_MAX",
-    "MAX_HEIGHT", "TAKEOFF_TIMEOUT",
+    "MAX_HEIGHT", "TAKEOFF_TIMEOUT", "TAKEOFF_CLIMB_MPS",
     "DESCEND_TIMEOUT", "AUTO_LAND_TIMEOUT", "AUTO_LAND_SPEED_EST",
     # ★ 2026-11-08 跟踪类目标的抵近 / 选点
     "DOT_SEL_SCORE", "DOT_SEL_HITS", "DOT_SEL_RATIO", "DOT_RIVAL_HITS_REL", "GATE_SELECT_TIMEOUT", "GATE_APPR_TURN_DPS", "GATE_APPR_LOST_S",
@@ -709,6 +710,9 @@ def setup(argv, g, default_sites_dir=None):
         report["applied"].append((k, val))
     # 派生量区要拿这些做除数 → 必须在派生量之前拦住 0 / 负数
     report["errors"] += check_positive(g)
+    climb_pad_s = g.get("TAKEOFF_CLIMB_PAD_S")
+    if climb_pad_s is not None and not (math.isfinite(climb_pad_s) and climb_pad_s >= 0):
+        report["errors"].append("TAKEOFF_CLIMB_PAD_S 必须是有限非负数")
     if report["errors"]:
         _die(report, g)
     return report
@@ -732,9 +736,9 @@ def _check_safety(g, E, rules=None):
             E.append("安全项 %s=%s 不满足 %s [%s]：%s" % (p, _fmt(v), lim_s, kind, why))
 
 
-def check_effective(g):
+def check_effective(g, *, protected_takeoff=False):
     """返回 (errors, warnings)。g = 飞行脚本的全局（含派生量）。"""
-    return _g._check_gate(g)
+    return _g._check_gate(g, protected_takeoff=protected_takeoff)
 
 
 def derived_snapshot(g):
@@ -762,22 +766,28 @@ def finalize(report, g):
       dry-run → 打印(文本或 JSON)后 exit 0
     否则把警告并进 report，返回给启动摘要用。
     """
+    height = HeightConfig.from_knobs(report["knobs"])
     try:
-        e, w = check_effective(g)
+        e, w = check_effective(g, protected_takeoff=height.active)
     except Exception as ex:          # 校验自己出错 = 无法证明安全 = 拒绝起飞
         e, w = ["校验过程出错 (%s: %s) —— 两个文件版本不配套, 或参数值异常"
                 % (type(ex).__name__, ex)], []
     report["errors"] += e
-    height = HeightConfig.from_knobs(report["knobs"])
     report["errors"].extend(height.errors())
+    climb_budget = None
     if height.active:
         if height.agl_takeoff_max_m <= g["TAKEOFF_HEIGHT"] + height.agl_margin_m:
             report["errors"].append("起飞净空上限须高于起飞高度与制动余量之和，并预留装机离地高度")
         if g["TAKEOFF_HEIGHT"] + height.agl_margin_m >= g["MAX_HEIGHT"]:
             report["errors"].append("受保护起飞目标高度与制动余量之和不得达到全局安全硬顶 MAX_HEIGHT")
         reach_s = g.get("TAKEOFF_REACH_S", 0.5)
-        if g["TAKEOFF_HEIGHT"] / height.agl_vz_max + reach_s + 2.0 >= g["TAKEOFF_TIMEOUT"]:
-            report["errors"].append("受保护起飞限速无法在起飞超时 TAKEOFF_TIMEOUT 内到位")
+        if not height.takeoff_fits_preflight(g["TAKEOFF_HEIGHT"], reach_s, g["TAKEOFF_TIMEOUT"]):
+            report["errors"].append("受保护起飞限速无法在起飞超时预检上限内到位")
+    # HeightControl 在未启用保护时也会构造策略，所有模式都须能计算预算。
+    try:
+        climb_budget = takeoff_climb_budget_for(g["TAKEOFF_HEIGHT"], params=g)
+    except (OverflowError, ValueError):
+        report["errors"].append("无法计算起飞爬升预算，请检查 TAKEOFF_CLIMB_MPS 和 TAKEOFF_CLIMB_PAD_S")
     if height.laser_landing and g["MAX_HEIGHT"] / height.agl_vz_max + 2.0 >= g["DESCEND_TIMEOUT"]:
         report["errors"].append("激光降落限速无法在下降超时 DESCEND_TIMEOUT 内覆盖最大高度")
     for x in w:
@@ -785,6 +795,8 @@ def finalize(report, g):
             report["warnings"].append(x)
     try:
         report["derived"] = derived_snapshot(g)
+        if height.active and climb_budget is not None:
+            report["derived"]["timeouts"]["TAKEOFF_CLIMB_TIMEOUT"] = climb_budget
         if any(k["key"] in report["knobs"] for k in HEIGHT_KNOBS):
             report["derived"]["height_protection"] = asdict(height)
     except Exception as ex:

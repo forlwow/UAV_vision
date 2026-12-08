@@ -179,8 +179,11 @@ def _build_gate_overrides(knobs, view):
     tk = knobs.get("takeoff_h")
     if tk is not None:
         ov["TAKEOFF_HEIGHT"] = tk
-        ov["TAKEOFF_TIMEOUT"] = max(10.0, math.ceil(tk / 0.5) + 5.0)
-        rep.append("起飞高度 %.2f m (超时 %.0f s)" % (tk, ov["TAKEOFF_TIMEOUT"]))
+        if _c.HeightConfig.from_knobs(knobs).active:
+            rep.append("起飞高度 %.2f m" % tk)
+        else:
+            ov["TAKEOFF_TIMEOUT"] = max(10.0, math.ceil(tk / 0.5) + 5.0)
+            rep.append("起飞高度 %.2f m (超时 %.0f s)" % (tk, ov["TAKEOFF_TIMEOUT"]))
 
     zlo, zhi = knobs.get("z_low"), knobs.get("z_high")
     if zlo is not None and zhi is not None:
@@ -441,7 +444,7 @@ def target_support(kind):
     return {k: (v if isinstance(v, tuple) else (v, "")) for k, v in m.items()}
 
 
-def _check_gate(g):
+def _check_gate(g, *, protected_takeoff=False):
     """穿环 (stage12)。场地/机体在起飞后按环的实际位置再算一次 (stage12 的 PLAN 段),
     这里只查"正对进入"时就放不下的情况, 和与飞控/安全线的配合。"""
     E, W = [], []
@@ -458,7 +461,7 @@ def _check_gate(g):
         E.append("起飞高度 %.2f < 0.5：离地判定不可靠" % tk)
     if tk > top - 0.5 + 1e-9:
         E.append("起飞高度 %.2f 离安全硬顶 %.2f 太近(<0.5m)" % (tk, top))
-    if g["TAKEOFF_TIMEOUT"] < tk / 0.5 + 3.0:
+    if not protected_takeoff and g["TAKEOFF_TIMEOUT"] < tk / 0.5 + 3.0:
         W.append("起飞超时 %.0fs 偏短(升 %.1fm 按 0.5m/s 估要 %.0fs)"
                  % (g["TAKEOFF_TIMEOUT"], tk, tk / 0.5))
     if zlo < 0.5 - 1e-9:
@@ -665,6 +668,10 @@ def _gate_lines(g, d):
         hi_s = "%.2f m" % hc["agl_max_m"] if hc.get("agl_max_enable") == "启用" else "关"
         L.append("离地保护      模式 %s  下限 %s  上限 %s  起飞 %s  降落 %s"
                  % (hc.get("agl_mode"), lo_s, hi_s, hc.get("agl_takeoff"), hc.get("agl_landing")))
+    timeouts = d["timeouts"]
+    if "TAKEOFF_CLIMB_TIMEOUT" in timeouts:
+        L.append("起飞超时      等待离地 %.1f s  爬升 %.1f s"
+                 % (timeouts["TAKEOFF_TIMEOUT"], timeouts["TAKEOFF_CLIMB_TIMEOUT"]))
     return L
 
 

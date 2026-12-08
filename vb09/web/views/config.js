@@ -389,10 +389,12 @@ const PREVIEWS = {
   dock: {rows: (d, row) => dockEnvRows(d, row), marks: d => dockMarks(d)},
 };
 function takeoffTimeoutText(d) {
-  const timeout = fx(d.timeouts?.TAKEOFF_TIMEOUT, 0);
+  const t = d.timeouts || {};
+  const timeout = fx(t.TAKEOFF_TIMEOUT, 1);
   const hc = d.height_protection;
   const active = hc && (hc.agl_mode === "启用" || hc.agl_takeoff === "激光辅助" || hc.agl_landing === "激光辅助");
-  return active ? `等待离地 ${timeout} s · 爬升 ${timeout} s` : `起飞 ${timeout} s`;
+  const climb = fx(t.TAKEOFF_CLIMB_TIMEOUT ?? t.TAKEOFF_TIMEOUT, 1);
+  return active ? `等待离地 ${timeout} s · 爬升 ${climb} s` : `起飞 ${timeout} s`;
 }
 function dockEnvRows(d, row) {
   const k = d.dock || {}, pe = d.phase_envelope || {}, sf = d.safety || {}, t = d.timeouts || {};
