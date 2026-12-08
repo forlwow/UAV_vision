@@ -164,13 +164,13 @@ GATE_SLOW_POLICY     = 1       # 场地放不下 DASH_V 时 (档案 allow_slow):
 M_BACK               = 0.3     # m，刹停后机头离环后墙至少多远 (档案 back_margin)
 AIM_MARGIN           = 0.10    # m，机身截面 (2·W_HALF × 2·H_HALF) 四角离内圈至少留这么多
 H_HALF               = 0.11    # m，机身半高 (含护桨; 2026-10-19 实测高 22cm)。机身扁, 上下比左右能多偏
-# ---- 撞击点 (2026-10-19): 让针尖打红点/环心, 而不是机体中心 ----
-#   机体中心 = 飞控位姿的原点 (mavros local_position)。站在机尾往机头看, 卷尺量针尖相对它的偏移。
-#   例: 针在摄像头右上方, 针尖在机体中心右 6cm、上 8cm → NEEDLE_RIGHT=0.06  NEEDLE_UP=0.08
-NEEDLE_RIGHT         = 0.0     # m，针尖在机体中心右边多少 (右为正)
-NEEDLE_UP            = 0.0     # m，针尖比机体中心高多少 (上为正)
-# 看纸上破洞的经验修正 (也能临时吃掉相机外参的偏差): 洞要往右挪 → 加正的 RIGHT, 往上挪 → 加正的 UP
-#   例: 洞在红点左下 (左 4cm、下 10cm) → AIM_TRIM_RIGHT=+0.04  AIM_TRIM_UP=+0.10
+# ---- 接触点 (precision_contact, 2026-10-19): 让末端探针对准红点/环心, 而不是机体中心 ----
+#   机体中心 = 飞控位姿的原点 (mavros local_position)。站在机尾往机头看, 卷尺量末端参考点相对它的偏移。
+#   例: 探针在摄像头右上方, 末端在机体中心右 6cm、上 8cm → NEEDLE_RIGHT=0.06  NEEDLE_UP=0.08
+NEEDLE_RIGHT         = 0.0     # m，末端参考点在机体中心右边多少 (右为正)
+NEEDLE_UP            = 0.0     # m，末端参考点比机体中心高多少 (上为正)
+# 实测接触落点偏差的经验修正 (也能临时吃掉相机外参的偏差): 落点要往右挪 → 加正的 RIGHT, 往上挪 → 加正的 UP
+#   例: 落点在红点左下 (左 4cm、下 10cm) → AIM_TRIM_RIGHT=+0.04  AIM_TRIM_UP=+0.10
 AIM_TRIM_RIGHT       = 0.0     # m
 AIM_TRIM_UP          = 0.0     # m
 REPO_X_MAX           = -1.5    # m，摆位时飞机必须在环前方至少这么远 (环系 x ≤ 此值)

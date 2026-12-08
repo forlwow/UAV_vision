@@ -435,19 +435,19 @@ def plan_dash(aim, c, n, p_now, origin, p, virtual_offset=0.0):
         P.errors.append("算不出进入方向 (飞机正在瞄点正上/正下方?)")
         return P
     P.dir = d
-    # ---- 撞击点: 让针尖 (不是机体中心) 打到 aim  (2026-10-19)
-    #   针尖在机体中心 右 NEEDLE_RIGHT / 上 NEEDLE_UP; 冲刺时机头 = 进入方向, 所以机体右 = 靶面右。
-    #   AIM_TRIM_* 是看纸上破洞的经验修正: 洞要往右挪 x → AIM_TRIM_RIGHT += x (上同)。
+    # ---- 接触点 (precision_contact): 让末端探针 (不是机体中心) 对准 aim  (2026-10-19)
+    #   末端探针在机体中心 右 NEEDLE_RIGHT / 上 NEEDLE_UP; 冲刺时机头 = 进入方向, 所以机体右 = 靶面右。
+    #   AIM_TRIM_* 是实测接触落点偏差的经验修正: 落点要往右挪 x → AIM_TRIM_RIGHT += x (上同)。
     right, up, _ = entry_axes(d)
     off_r = p.NEEDLE_RIGHT - p.AIM_TRIM_RIGHT
     off_u = p.NEEDLE_UP - p.AIM_TRIM_UP
     if abs(off_r) > 1e-9 or abs(off_u) > 1e-9:
         aim = vsub(aim, vadd(vmul(right, off_r), vmul(up, off_u)))
-        P.notes.append("撞击点: 机体中心瞄在目标 右 %+.0f / 上 %+.0f cm (针尖 右 %+.0f 上 %+.0f, "
+        P.notes.append("接触点: 机体中心瞄在目标 右 %+.0f / 上 %+.0f cm (末端偏移 右 %+.0f 上 %+.0f, "
                        "经验修正 右 %+.0f 上 %+.0f)"
                        % (-off_r * 100 + 0.0, -off_u * 100 + 0.0, p.NEEDLE_RIGHT * 100, p.NEEDLE_UP * 100,
                           p.AIM_TRIM_RIGHT * 100, p.AIM_TRIM_UP * 100))
-    # ---- 机身安全区: 没有法向时用 −进入方向 当靶面法向 (以前没有 n 就不限, 首次撞纸时瞄点离环心 33cm)
+    # ---- 机身安全区: 没有法向时用 −进入方向 当靶面法向 (以前没有 n 就不限, 首次接触测试时瞄点离环心 33cm)
     if c is not None:
         n_eff = n if n is not None else vmul(d, -1.0)
         aim2, P.aim_clamped = clamp_aim(aim, c, n_eff, p)
