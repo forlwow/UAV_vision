@@ -215,13 +215,121 @@ class PatrolLiveTest(unittest.TestCase):
         # P1 应相对 A 抬升 +0.20 m 至 1.95 m
         self.assertAlmostEqual(max(p[2] for p in ctx.holds), 1.95, places=3)
 
-        # 若漂移导致航点达到 MAX_HEIGHT，起飞点拒绝出发
-        high_step = patrol_step.PatrolObserve(route, reset_count=0, heading=0.0, takeoff_z=C.MAX_HEIGHT - 0.1)
+        # 若漂移导致航点达到预检高度带上界或 MAX_HEIGHT，起飞点拒绝出发且不下发设定点
+        route_bounded = dict(route, height_range_m=[0.5, 2.2])
+        high_step = patrol_step.PatrolObserve(route_bounded, reset_count=0, heading=0.0, takeoff_z=2.1)
         ctx_hi = _FakeCtx((0.0, 0.0, 0.0), _StepClock(start=400.0, dt=0.05), lambda: (None, float("inf")))
         with self.assertRaises(StepFail) as cm:
             high_step.run(ctx_hi, None)
         self.assertFalse(cm.exception.retry)
-        self.assertIn("安全硬顶", str(cm.exception))
+        self.assertIn("预检高度带", str(cm.exception))
+        self.assertEqual(ctx_hi.holds, [])
+
+        # P1 复现场景：档案起飞 1.50 m、航点 0.50 m，实际激光起飞局部 Z=1.30 m → 重锚后 0.30 m 低于下界 0.50 m
+        low_route = {
+            "speed_mps": 0.5, "turn_rate_deg_s": 30.0,
+            "height_range_m": [0.5, 2.2],
+            "outbound": [
+                {"id": "A", "x_m": 0.0, "y_m": 0.0, "z_m": 1.5},
+                {"id": "P1", "x_m": 1.0, "y_m": 0.0, "z_m": 0.5, "scan_step_deg": 90, "dwell_s": 1.0},
+            ],
+        }
+        low_step = patrol_step.PatrolObserve(low_route, reset_count=0, heading=0.0, takeoff_z=1.30)
+        ctx_lo = _FakeCtx((0.0, 0.0, 0.0), _StepClock(start=450.0, dt=0.05), lambda: (None, float("inf")))
+        with self.assertRaises(StepFail) as cm:
+            low_step.run(ctx_lo, None)
+        self.assertFalse(cm.exception.retry)
+        self.assertIn("P1", str(cm.exception))
+        self.assertIn("预检高度带", str(cm.exception))
+        self.assertEqual(ctx_lo.holds, [])
+
+    def test_look_excludes_delayed_gust_frame_and_resets_when_recovery_exceeds_grace(self):
+        # P2-a：阵风期间拍到的识别帧延迟到恢复稳定后送达，按拍摄时间排除，不得录入轨迹 9
+        clock = _StepClock(start=500.0, dt=1.0 / 30.0)
+        tick_idx = [0]
+        gust_capture_t = [None]
+
+        def nav_est(_now):
+            idx = tick_idx[0]
+            tick_idx[0] += 1
+            in_gust = 35 <= idx < 38
+            if idx == 36:
+                gust_capture_t[0] = clock.t
+            vx = 0.25 if in_gust else 0.0
+            return Estimate((1.0, 0.0, 1.5), (vx, 0.0, 0.0), 0.0, 1.0, True, 0)
+
+        def latest_status():
+            idx = tick_idx[0]
+            if idx == 41 and gust_capture_t[0] is not None:
+                # 阵风期拍摄的帧延迟 ~0.16s 到恢复稳态后才送达
+                st = {
+                    "t": gust_capture_t[0], "pose": "ok", "sim": False,
+                    "cands": [{"id": 9, "hits": 10, "score": 0.9, "n_st": 5, "age": 0.05}],
+                }
+                return st, 0.02
+            st = {
+                "t": clock.t, "pose": "ok", "sim": False,
+                "cands": [{"id": 1, "hits": 10, "score": 0.9, "n_st": 5, "age": 0.05}],
+            }
+            return st, 0.02
+
+        route = {"speed_mps": 0.5, "turn_rate_deg_s": 20.0, "outbound": []}
+        step = patrol_step.PatrolObserve(route, reset_count=0, heading=0.0)
+        ctx = _FakeCtx((0.0, 0.0, 0.0), clock, latest_status)
+        with patch.object(rospy.Time, "now", side_effect=clock.now), \
+                patch.object(patrol_step, "navigation_estimate", side_effect=nav_est):
+            frames, tracks = step._look(ctx, (1.0, 0.0, 1.5), 0.0, 1.0)
+        self.assertGreaterEqual(frames, 20)
+        self.assertEqual(tracks, [1])
+
+        # P2-b：0.219 s 扰动（7 帧 * 0.03125s = 0.21875s）在恢复首帧才跨过 0.20s，必须清空旧观测
+        clock2 = _StepClock(start=600.0, dt=0.03125)
+        idx2 = [0]
+
+        def nav_est2(_now):
+            i = idx2[0]
+            idx2[0] += 1
+            # 25~31 共 7 帧不稳，第 32 帧恢复时 now - unsteady_since == 7 * 0.03125 == 0.21875s > 0.20s
+            vx = 0.25 if 25 <= i < 32 else 0.0
+            return Estimate((1.0, 0.0, 1.5), (vx, 0.0, 0.0), 0.0, 1.0, True, 0)
+
+        def latest_status2():
+            tid = 7 if idx2[0] <= 25 else 2
+            st = {
+                "t": clock2.t, "pose": "ok", "sim": False,
+                "cands": [{"id": tid, "hits": 10, "score": 0.9, "n_st": 5, "age": 0.05}],
+            }
+            return st, 0.02
+
+        ctx2 = _FakeCtx((0.0, 0.0, 0.0), clock2, latest_status2)
+        with patch.object(rospy.Time, "now", side_effect=clock2.now), \
+                patch.object(patrol_step, "navigation_estimate", side_effect=nav_est2):
+            frames2, tracks2 = step._look(ctx2, (1.0, 0.0, 1.5), 0.0, 0.5)
+        self.assertGreater(frames2, 0)
+        self.assertEqual(tracks2, [2])
+
+    def test_look_rejects_4hz_yaw_oscillation(self):
+        # P2-c：±4°、4 Hz 往复摆动（周期 0.25 s，首尾角差抵消）不得判为静止
+        clock = _StepClock(start=700.0, dt=1.0 / 30.0)
+        route = {"speed_mps": 0.5, "turn_rate_deg_s": 20.0, "outbound": []}
+        step = patrol_step.PatrolObserve(route, reset_count=0, heading=0.0)
+
+        def nav_est(_now):
+            t_rel = clock.t - 700.0
+            osc_yaw = math.radians(4.0 * math.sin(2.0 * math.pi * 4.0 * t_rel))
+            return Estimate((1.0, 0.0, 1.5), (0.0, 0.0, 0.0), osc_yaw, 1.0, True, 0)
+
+        ctx = _FakeCtx((0.0, 0.0, 0.0), clock, lambda: (
+            {"t": clock.t, "pose": "ok", "sim": False,
+             "cands": [{"id": 1, "hits": 10, "score": 0.9, "n_st": 5, "age": 0.05}]}, 0.02
+        ))
+        with patch.object(rospy.Time, "now", side_effect=clock.now), \
+                patch.object(patrol_step, "navigation_estimate", side_effect=nav_est):
+            with self.assertRaises(StepFail) as cm:
+                step._look(ctx, (1.0, 0.0, 1.5), 0.0, 1.0)
+        self.assertFalse(cm.exception.retry)
+        self.assertIn("超时", str(cm.exception))
+        self.assertTrue(F.land_flag.is_set())
 
     def test_platform_modules_do_not_import_patrol_step(self):
         for rel in ("vb09/flight/preflight.py", "vb09/flight/runner.py", "vb09/flight/safety.py"):

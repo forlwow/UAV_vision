@@ -18,6 +18,7 @@ STILL_SPEED = 0.15
 STILL_S = 0.5
 YAW_RATE_WINDOW_S = 0.25
 YAW_STILL_RATE_DEG = 8.0
+YAW_SWING_MAX_DEG = 2.0
 UNSETTLE_GRACE_S = 0.20
 
 
@@ -82,6 +83,8 @@ class PatrolObserve(Step):
             progress = min(length, progress + speed * dt, actual + leash)
             ctx.hold(vadd(start, vmul(unit, progress)))
             if progress == length and settled(est, goal):
+                if unsteady_since is not None and now - unsteady_since > UNSETTLE_GRACE_S:
+                    settle_s = 0.0
                 unsteady_since = None
                 settle_s += dt
                 if settle_s >= STILL_S:
@@ -102,9 +105,10 @@ class PatrolObserve(Step):
         end = rospy.Time.now().to_sec() + abs(wrap_pi(yaw - ctx.yaw_sp)) / self.yaw_rate + C.GATE_REPO_TIMEOUT + dwell_s
         yaw_tol = math.radians(C.GATE_YAW_TOL_DEG)
         yaw_rate_max = math.radians(YAW_STILL_RATE_DEG)
+        yaw_swing_max = math.radians(YAW_SWING_MAX_DEG)
         yaw_hist = deque()
         settle_s, dwell_done, began, unsteady_since = 0.0, 0.0, None, None
-        stamps, tracks = set(), set()
+        stamps, tracks, excluded = set(), set(), []
         while True:
             now, dt, est = self._tick(ctx)
             step = self.yaw_rate * dt
@@ -118,20 +122,32 @@ class PatrolObserve(Step):
             yaw_span_t = now - yaw_hist[0][0]
             if len(yaw_hist) >= 2 and yaw_span_t >= 0.5 * YAW_RATE_WINDOW_S:
                 yaw_speed = abs(wrap_pi(est.yaw - yaw_hist[0][1])) / yaw_span_t
+                rels = [wrap_pi(sample_yaw - yaw) for _, sample_yaw in yaw_hist]
+                yaw_swing = max(rels) - min(rels)
             else:
                 yaw_speed = math.inf
+                yaw_swing = math.inf
             steady = (settled(est, goal) and abs(wrap_pi(yaw - ctx.yaw_sp)) < 1e-6
                       and abs(wrap_pi(yaw - est.yaw)) <= yaw_tol
-                      and yaw_speed <= yaw_rate_max)
+                      and yaw_speed <= yaw_rate_max
+                      and yaw_swing <= yaw_swing_max)
             if steady:
-                unsteady_since = None
+                if unsteady_since is not None:
+                    if now - unsteady_since > UNSETTLE_GRACE_S:
+                        settle_s, dwell_done, began, unsteady_since = 0.0, 0.0, None, None
+                        stamps.clear()
+                        tracks.clear()
+                        excluded.clear()
+                    else:
+                        excluded.append((unsteady_since, now))
+                        unsteady_since = None
                 if began is None:
                     settle_s += dt
                     if settle_s >= STILL_S:
                         began = now
                 if began is not None:
                     dwell_done += dt
-                    self._observe(ctx, now, began, stamps, tracks)
+                    self._observe(ctx, now, began, stamps, tracks, excluded)
                     if dwell_done >= dwell_s:
                         return len(stamps), sorted(tracks)
             elif settle_s > 0.0 or began is not None:
@@ -141,17 +157,19 @@ class PatrolObserve(Step):
                     settle_s, dwell_done, began, unsteady_since = 0.0, 0.0, None, None
                     stamps.clear()
                     tracks.clear()
+                    excluded.clear()
             if now >= end:
                 _land("巡逻扫视到位超时")
 
     @staticmethod
-    def _observe(ctx, now, began, stamps, tracks):
+    def _observe(ctx, now, began, stamps, tracks, excluded=()):
         st, age = ctx.gate_in.latest()
         if (not isinstance(st, dict) or st.get("sim") or st.get("ver_bad")
                 or st.get("pose") != "ok" or not -0.05 <= age <= C.GATE_STATUS_MAX_AGE):
             return
         stamp = st.get("t")
-        if type(stamp) not in (int, float) or not began <= stamp <= now + 0.05 or stamp in stamps:
+        if (type(stamp) not in (int, float) or not began <= stamp <= now + 0.05
+                or stamp in stamps or any(t0 <= stamp < t1 for t0, t1 in excluded)):
             return
         stamps.add(stamp)
         for cand in st.get("cands") or ():
@@ -194,8 +212,20 @@ class PatrolObserve(Step):
              z_ground + p["z_m"])
             for p in points
         ]
-        if any(w[2] >= oz + C.MAX_HEIGHT for w in world):
-            raise StepFail("起飞高度基准漂移导致巡逻航点超出局部安全硬顶，请降落检查", retry=False)
+        z_range = self.route.get("height_range_m")
+        if z_range is not None:
+            z_min, z_max = z_range
+        else:
+            z_min = max(C.GATE_Z_MIN_DZ, C.TELEOP_DZ_MIN)
+            z_max = min(C.GATE_Z_MAX_DZ, getattr(C, "TELEOP_DZ_MAX", C.MAX_HEIGHT - 0.5))
+        for point, w in zip(points, world):
+            dz = w[2] - oz
+            if dz < z_min - 1e-6 or dz > z_max + 1e-6 or w[2] >= oz + C.MAX_HEIGHT:
+                raise StepFail(
+                    f"起飞高度重锚后航点 {point['id']} 相对高度 {dz:.2f}m 超出预检高度带 "
+                    f"[{z_min:g}, {z_max:g}]m（安全硬顶 {C.MAX_HEIGHT:g}m），请降落检查",
+                    retry=False,
+                )
         _, _, est = self._tick(ctx)
         if not settled(est, world[0]):
             d = vsub(est.position, world[0])
