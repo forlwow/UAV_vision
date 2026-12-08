@@ -206,11 +206,48 @@ def draw_advice(bgr, path=None, max_age=MAX_AGE_S):
         if a.get("dot"):
             u, v = _px(a["dot"][0], W), _px(a["dot"][1], H)
             cv2.circle(out, (u, v), max(8, W // 200), (0, 0, 255), 2)
-        lines = [("VLM · " + (a.get("text") or ""), (0, 255, 0))]
+        # ── YOLO 模式：多候选 / 合并窗组 / 锁定目标（多字段，不改旧路径）──
+        cands = a.get("cands") or []
+        sel = a.get("selected") or None
+        for c in cands:
+            try:
+                bx = c.get("box") or c.get("bx")
+                x1 = _px(bx[0], W); y1 = _px(bx[1], H)
+                x2 = _px(bx[2], W); y2 = _px(bx[3], H)
+                is_grp = (c.get("kind") == "group")
+                col = (0, 255, 255) if is_grp else (210, 210, 210)
+                cv2.rectangle(out, (x1, y1), (x2, y2), col, 1)
+                tag = "#%s" % c.get("no", "?")
+                if c.get("n"):
+                    tag += "(%d)" % int(c["n"])
+                cv2.putText(out, tag, (x1 + 2, max(12, y1 - 4)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2, cv2.LINE_AA)
+            except Exception:
+                pass
+        if sel:
+            try:
+                bx = sel.get("box") or sel.get("bx")
+                x1 = _px(bx[0], W); y1 = _px(bx[1], H)
+                x2 = _px(bx[2], W); y2 = _px(bx[3], H)
+                cv2.rectangle(out, (x1, y1), (x2, y2), (0, 255, 0), 3)
+                cv2.putText(out, "LOCK #%s" % sel.get("no", "?"), (x1 + 2, max(14, y1 - 6)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2, cv2.LINE_AA)
+            except Exception:
+                pass
+
+        if a.get("mode") == "yolo":
+            lines = [("YOLO · " + (a.get("text") or ""), (0, 255, 0))]
+        else:
+            lines = [("VLM · " + (a.get("text") or ""), (0, 255, 0))]
         src = a.get("source") or "-"
         ms = a.get("ms") or {}
-        sub = "src %s   %s ms   (dot %s / seg %s / gdino %s)" % (
-            src, ms.get("total", "-"), ms.get("dot", "-"), ms.get("seg", "-"), ms.get("gdino", "-"))
+        if a.get("mode") == "yolo":
+            sub = "合并=%s  单窗宽=%s px  估距=%s m  %s ms  (%d 候选)" % (
+                "开" if a.get("merge") else "关", a.get("win_px", "-"),
+                a.get("dist_m", "-"), ms.get("total", "-"), len(a.get("cands") or []))
+        else:
+            sub = "src %s   %s ms   (dot %s / seg %s / gdino %s)" % (
+                src, ms.get("total", "-"), ms.get("dot", "-"), ms.get("seg", "-"), ms.get("gdino", "-"))
         lines.append((sub, (170, 170, 170)))
         out = _bar(out, lines, a)
         # ── 左上角信息牌：闸门 / 来源分数（2026-11-24 加；靠边内缩 8px，避开他的整幅黄边框）──
@@ -285,6 +322,45 @@ def _bar(img, lines, advice):
         items.append((txt, (10, y), size, col))
         y += int(size * 1.45)
     return _put_cn(img, items)
+
+
+def write_advice_yolo(cands, selected_no, merge, win_px, dist_m, W, H, ms=None,
+                      path=None, text=None):
+    """YOLO 模式的 advice.json（供 8091 识别画面画多候选 + 锁定框）。
+
+    cands: [{"no":1,"box":[x1,y1,x2,y2],"score":0.87,"kind":"group"/"win","n":8}, ...]
+    """
+    def nx(v):
+        return max(0.0, min(1.0, float(v) / float(W)))
+
+    def ny(v):
+        return max(0.0, min(1.0, float(v) / float(H)))
+
+    d = {"req_ts": time.time(), "state": "ok", "mode": "yolo",
+         "merge": bool(merge),
+         "text": text or ("%d 个候选（%s）" % (len(cands), "合并" if merge else "单窗格")),
+         "ms": ms or {}, "cands": [], "selected": None}
+    for c in cands:
+        b = c["box"]
+        d["cands"].append({"no": c.get("no"), "score": round(float(c.get("score") or 0), 3),
+                           "kind": c.get("kind") or "win", "n": c.get("n") or 0,
+                           "box": [nx(b[0]), ny(b[1]), nx(b[2]), ny(b[3])]})
+    for c in cands:
+        if c.get("no") == selected_no:
+            b = c["box"]
+            d["selected"] = {"no": c.get("no"),
+                             "box": [nx(b[0]), ny(b[1]), nx(b[2]), ny(b[3])]}
+            break
+    if win_px:
+        d["win_px"] = round(float(win_px), 1)
+    if dist_m:
+        d["dist_m"] = round(float(dist_m), 1)
+    p = Path(path or ADVICE_PATH)
+    try:
+        p.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as e:
+        print("[advice_overlay] 写 advice 失败: %s" % e, flush=True)
+    return d
 
 
 def to_advice_dict(r, W, H):
