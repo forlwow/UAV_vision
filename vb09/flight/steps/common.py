@@ -91,15 +91,16 @@ class Acquire(Step):
             dt = ctx.tick()
 
 
-def move_to(ctx, S, yaw_mode, timeout, label, ref=None, v=None):
+def move_to(ctx, S, yaw_mode, timeout, label, ref=None, v=None, x_max=None):
     """
     setpoint 以 GATE_REPO_V (或 v) 斜坡走直线到 S (3D, 带牵引绳)。yaw_mode:
       "ring" = 机头盯环心 (保持环在视野里)   数值 = 固定朝向
-    全程查"飞机在环前 ≥1.5m" (环系 x ≤ REPO_X_MAX)。
+    全程查"飞机在目标前 ≥ |x_max|" (环系 x ≤ x_max，默认 REPO_X_MAX = -1.5m)。
     ref = (aim, dir): 不用冲刺计划时 (停靠) 给目标点和进入方向; 不给 = 用 ctx.plan (冲刺, 和以前一样)。
     v: 斜坡速度 (m/s), 不给 = GATE_REPO_V (上下扫描用更慢的 GATE_VSCAN_V)。
     """
     v_ramp = C.GATE_REPO_V if v is None else float(v)
+    x_lim = C.REPO_X_MAX if x_max is None else float(x_max)
     ctx.set_seg("align", label)
     if ref is None:
         P = ctx.plan
@@ -132,8 +133,8 @@ def move_to(ctx, S, yaw_mode, timeout, label, ref=None, v=None):
         vff = gp.vmul(d, v_ramp / dn) if dn > step and ln <= C.GATE_REPO_LEASH else (0.0, 0.0, 0.0)
         ctx.setpoint.set_zhold_mode(sp[0], sp[1], sp[2], ctx.yaw_sp, vff[0], vff[1])
         x_ring = gp.vdot(gp.vsub(p, ref_aim), fwd)
-        if x_ring > C.REPO_X_MAX + 0.3:
-            ctx.fail(f"摆位中离环平面只剩 {-x_ring:.2f}m (< {-C.REPO_X_MAX:.1f}m)")
+        if x_ring > x_lim + 0.3:
+            ctx.fail(f"摆位中离环平面只剩 {-x_ring:.2f}m (< {-x_lim:.1f}m)")
         err = gp.vnorm(gp.vsub(S, p))
         reach = reach + 1 if (err < C.GATE_REPO_TOL and sp == S) else 0
         if reach >= need:

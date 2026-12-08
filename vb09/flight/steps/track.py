@@ -388,8 +388,9 @@ class Refine(Step):
         S = getattr(lock, "standoff", None) or ctx.pos()
         d_in = getattr(lock, "d_in", None) or geom.hunit(geom.vsub(lock.aim, S))
         D = geom.vnorm(geom.vsub((lock.aim[0], lock.aim[1], S[2]), S))
+        x_lim = min(-0.8, max(C.REPO_X_MAX, -D))
         o = ctx.origin
-        move_to(ctx, S, "ring", C.GATE_REPO_TIMEOUT, "停靠点", ref=(lock.aim, d_in))
+        move_to(ctx, S, "ring", C.GATE_REPO_TIMEOUT, "停靠点", ref=(lock.aim, d_in), x_max=x_lim)
         turn_to(ctx, gp.yaw_of(d_in), S, "对正目标")
         ctx.set_seg("align", "判够不够准 → 锁定")
         rounds = 0
@@ -415,7 +416,7 @@ class Refine(Step):
                         continue
                     rospy.loginfo(f"[gate] 法向定了, 停靠方向差 {gp.ang_deg(dn, d_in):.1f}° —— 挪到法线上 "
                                   f"({geom.vnorm(geom.vsub(S2, S)):.2f}m)")
-                    move_to(ctx, S2, "ring", C.GATE_REPO_TIMEOUT, "挪到法线上", ref=(aim, dn))
+                    move_to(ctx, S2, "ring", C.GATE_REPO_TIMEOUT, "挪到法线上", ref=(aim, dn), x_max=x_lim)
                     turn_to(ctx, gp.yaw_of(dn), S2, "对正法向")
                     S, d_in = S2, dn
                     moved_to_normal = True
@@ -459,7 +460,7 @@ class Refine(Step):
             rospy.logwarn(f"[gate] 还不够准 ({'; '.join(why)}) —— 第 {rounds} 轮: {lab}移 ±{dy:.2f}m (视角跨度 ≈ {span:.0f}°)")
             ctx.set_seg("align", f"换视角: {lab}移 ±{dy:.2f}m")
             for q, nm in zip(pts, ("去", "回", "回停靠点")):
-                move_to(ctx, q, "ring", C.GATE_REPO_TIMEOUT, f"{lab}移 {nm}", ref=(lock.aim, d_in), v=C.GATE_VSCAN_V)
+                move_to(ctx, q, "ring", C.GATE_REPO_TIMEOUT, f"{lab}移 {nm}", ref=(lock.aim, d_in), v=C.GATE_VSCAN_V, x_max=x_lim)
             ctx.set_seg("align", "判够不够准 → 锁定")
 
 

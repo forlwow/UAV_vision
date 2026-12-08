@@ -51,8 +51,8 @@ GATE_KNOBS = [
          help="飞行脚本按哪种目标判定识别结果 (→ TARGET_KIND, vb09/perception/registry.py)。"
               "桥 (run_vision.py --target) 要用同一种, 不一致会被强制 SIM。不填 = 环"),
     dict(key="dock_dist", tasks=["gate"], section="dock", type="float", unit="m", label="停靠距离", group="穿环",
-         min=1.8, max=8.0,
-         help="停靠点离目标多远 (水平, 沿目标法向; 没有法向沿视线)。不填 = 3.0 (GATE_DOCK_D_AUTO)"),
+         min=0.8, max=8.0,
+         help="停靠点离目标多远 (水平, 沿目标法向; 没有法向沿视线)。红点最小 0.8 m，环最小 1.8 m；不填 = 3.0 (GATE_DOCK_D_AUTO)"),
     dict(key="dock_hold", tasks=["gate"], section="dock", type="float", unit="s", label="停靠悬停", group="穿环",
          min=3.0, max=300.0,
          help="在停靠点悬停多久 (默认 20), 期间 gate.csv 照常记录; 结束打印停靠误差和 aim 抖动"),
@@ -345,13 +345,19 @@ def _check_dash(g, E, W):
 
 
 
+REDDOT_DOCK_D_MIN = 0.8        # 红点最小停靠距离 (m); 环仍按 -REPO_X_MAX + 0.3 (= 1.8 m)
+
+
 def _check_dock(g, E, W):
     """区 dock: 停靠距离 (原 _check_gate 的停靠部分)。"""
     get = g.get
     dd = get("GATE_DOCK_D_STOP") or 0.0
     if dd < 0:
         E.append("停靠距离 GATE_DOCK_D_STOP=%.2f < 0 (0 = 自动)" % dd)
-    if 0 < dd < -get("REPO_X_MAX", -1.5) + 0.3:
+    if get("TARGET_KIND", "ring") == "reddot":
+        if 0 < dd < REDDOT_DOCK_D_MIN:
+            E.append("红点停靠距离 %.2f m 太近: 至少给 %.1f m" % (dd, REDDOT_DOCK_D_MIN))
+    elif 0 < dd < -get("REPO_X_MAX", -1.5) + 0.3:
         E.append("停靠距离 %.2f m 太近: 摆位时要在目标前 ≥ %.1f m (REPO_X_MAX), 至少给 %.1f m"
                  % (dd, -get("REPO_X_MAX", -1.5), -get("REPO_X_MAX", -1.5) + 0.3))
 
