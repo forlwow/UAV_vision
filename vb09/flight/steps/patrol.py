@@ -181,7 +181,9 @@ class PatrolObserve(Step):
                     and type(score) in (int, float) and 0.5 <= score <= 1
                     and type(stereo_hits) is int and stereo_hits > 0
                     and type(sample_age) in (int, float) and 0 <= sample_age <= C.GATE_STATUS_MAX_AGE):
-                tracks.add(track_id)
+                updated_t = stamp - sample_age
+                if updated_t >= began and not any(t0 <= updated_t < t1 for t0, t1 in excluded):
+                    tracks.add(track_id)
 
     def _scan(self, ctx, goal, point, yaw):
         ctx.set_seg("patrol_scan", f"{point['id']} 定点扫视")

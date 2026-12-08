@@ -267,6 +267,17 @@ class PatrolLiveTest(unittest.TestCase):
                     "cands": [{"id": 9, "hits": 10, "score": 0.9, "n_st": 5, "age": 0.05}],
                 }
                 return st, 0.02
+            if idx == 42 and gust_capture_t[0] is not None:
+                # 恢复稳定后拍摄的新帧，携带在阵风期最后更新的缓存轨迹 10（age 指向阵风期）
+                cached_age = round(clock.t - gust_capture_t[0], 4)
+                st = {
+                    "t": clock.t, "pose": "ok", "sim": False,
+                    "cands": [
+                        {"id": 1, "hits": 10, "score": 0.9, "n_st": 5, "age": 0.0},
+                        {"id": 10, "hits": 10, "score": 0.9, "n_st": 5, "age": cached_age},
+                    ],
+                }
+                return st, 0.02
             st = {
                 "t": clock.t, "pose": "ok", "sim": False,
                 "cands": [{"id": 1, "hits": 10, "score": 0.9, "n_st": 5, "age": 0.05}],
