@@ -7,7 +7,7 @@ import re
 
 
 KEYS = ("patrol_enabled", "patrol_plan")
-PREVIEW_ONLY = "巡逻档案仅供离线校验和预览，请使用 --dry-run"
+TERMINAL_ONLY = "巡逻请用 --dry-run 预览，实飞需在独立终端显式指定 --patrol-live"
 SCHEMA = {
     "version": 1,
     "target": "reddot",
@@ -129,7 +129,7 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
         raise ValueError("patrol_plan.version 必须为 1")
     heading_reference = raw.get("heading_reference", "site")
     if heading_reference not in ("site", "takeoff_heading"):
-        raise ValueError("patrol_plan.heading_reference 需要 site（起飞点指向地面参考点）或 takeoff_heading（预演开始时的机头方向）")
+        raise ValueError("patrol_plan.heading_reference 需要 site（起飞点指向地面参考点）或 takeoff_heading（起飞点静置时的机头方向）")
     yaw = None
     if heading_reference == "site":
         yaw = _number(raw.get("site_yaw_enu_deg"), "起飞点指向地面参考点的角度（ENU °，patrol_plan.site_yaw_enu_deg）") % 360
@@ -198,12 +198,29 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
 def summary_lines(route):
     outbound = " → ".join(point["id"] for point in route["outbound"])
     inbound = " → ".join(point["id"] for point in route["return_route"])
-    heading = ("预演开始时的机头方向" if route["heading_reference"] == "takeoff_heading"
+    heading = ("起飞点静置时的机头方向" if route["heading_reference"] == "takeoff_heading"
                else f"从起飞点指向所选地面参考点（ENU {route['site_yaw_enu_deg']:g}°）")
     return [
-        f"巡逻路线仅供离线预览，去程 {outbound}，回程 {inbound}",
+        f"巡逻路线，去程 {outbound}，回程 {inbound}",
         f"航点使用起飞点局部坐标系。X 轴正方向是{heading}，面向该方向时左侧为 Y 轴正方向。",
         f"总航程 {route['distance_m']:.2f} m，最大半径 {route['max_radius_m']:.2f} m，"
         f"巡航约 {route['transit_s']:.1f} s，观察约 {route['observation_s']:.1f} s",
         "航点高度以起飞点为基准，离地净空待评估",
     ]
+
+
+def live_errors(route, cfg):
+    """实飞档案与离线预演档案共用格式，机载定位能力单独校验。"""
+    errors = []
+    if route["heading_reference"] != "takeoff_heading":
+        errors.append("巡逻实飞当前需要按起飞时的机头方向定义航线，场地参考点方向仍可用于离线预演")
+    if not math.isfinite(cfg["GATE_REPO_LEASH"]) or cfg["GATE_REPO_LEASH"] <= 0:
+        errors.append("巡逻实飞需要有限且为正的航段设定点领先上限 GATE_REPO_LEASH")
+    return errors
+
+
+def live_route(report):
+    """只向飞控暴露已经过实飞校验的计划。"""
+    if report and report.get("patrol_live"):
+        return report["derived"]["patrol"]
+    return None

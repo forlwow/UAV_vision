@@ -146,29 +146,42 @@ class Telemetry:
             self.estimator_status = m
             self.estimator_time = rospy.Time.now()
 
+    def _height_estimate_locked(self, now):
+        pose, vel, status = self.pose, self.velocity, self.estimator_status
+        p = pose.pose.position if pose is not None else None
+        v = vel.twist.linear if vel is not None else None
+        position = (p.x, p.y, p.z) if p is not None else (0.0,) * 3
+        velocity = (v.x, v.y, v.z) if v is not None else (0.0,) * 3
+        q = pose.pose.orientation if pose is not None else None
+        tilt = tilt_deg_from_quat(q) if q is not None else 180.0
+        fresh = (self.pose_time, self.velocity_time, self.estimator_time,
+                 pose.header.stamp if pose is not None else None,
+                 vel.header.stamp if vel is not None else None)
+        valid = (
+            all(t is not None and t.to_sec() > 0 and -0.05 <= (now - t).to_sec() <= max_age
+                for t, max_age in zip(fresh, (0.35, 0.35, 2.0, 0.35, 0.35)))
+            and bool(status and status.attitude_status_flag and status.velocity_horiz_status_flag
+                     and status.velocity_vert_status_flag and status.pos_vert_abs_status_flag
+                     and (status.pos_horiz_rel_status_flag or status.pos_horiz_abs_status_flag)
+                     and not status.const_pos_mode_status_flag)
+            and all(math.isfinite(n) for n in (*position, *velocity, self._yaw, tilt))
+        )
+        return Estimate(position, velocity, self._yaw, tilt, valid, self.height_reset_count)
+
     def height_estimate(self, now):
         """汇合 MAVROS 估计状态、局部位姿与 ENU 速度。"""
         with self._lock:
-            pose, vel, status = self.pose, self.velocity, self.estimator_status
-            p = pose.pose.position if pose is not None else None
-            v = vel.twist.linear if vel is not None else None
-            position = (p.x, p.y, p.z) if p is not None else (0.0,) * 3
-            velocity = (v.x, v.y, v.z) if v is not None else (0.0,) * 3
-            q = pose.pose.orientation if pose is not None else None
-            tilt = tilt_deg_from_quat(q) if q is not None else 180.0
-            fresh = (self.pose_time, self.velocity_time, self.estimator_time,
-                     pose.header.stamp if pose is not None else None,
-                     vel.header.stamp if vel is not None else None)
-            valid = (
-                all(t is not None and t.to_sec() > 0 and -0.05 <= (now - t).to_sec() <= max_age
-                    for t, max_age in zip(fresh, (0.35, 0.35, 2.0, 0.35, 0.35)))
-                and bool(status and status.attitude_status_flag and status.velocity_horiz_status_flag
-                         and status.velocity_vert_status_flag and status.pos_vert_abs_status_flag
-                         and (status.pos_horiz_rel_status_flag or status.pos_horiz_abs_status_flag)
-                         and not status.const_pos_mode_status_flag)
-                and all(math.isfinite(n) for n in (*position, *velocity, self._yaw, tilt))
-            )
-            return Estimate(position, velocity, self._yaw, tilt, valid, self.height_reset_count)
+            return self._height_estimate_locked(now)
+
+    def navigation_estimate(self, now, max_vins_age):
+        """同锁汇合 MAVROS 局部位姿估计与 VINS 里程计新鲜度（容忍跨线程微小时间差）。"""
+        with self._lock:
+            est = self._height_estimate_locked(now)
+            vins_time = self.vins_odom_time
+            if (not est.valid or vins_time is None or vins_time.to_sec() <= 0
+                    or not -0.05 <= (now - vins_time).to_sec() <= max_vins_age):
+                return None
+            return est
 
     def set_extended_state(self, m):
         with self._lock:

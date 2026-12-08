@@ -263,6 +263,9 @@ class Handler(BaseHTTPRequestHandler):
         a = self.args
         try:
             if u.path == "/api/select":                    # 网页选点 (2026-11-08, PLAN_dot_v2 §4)
+                status = STORE.snapshot()
+                if status["script_alive"] and (status["telemetry"] or {}).get("patrol"):
+                    return self._send(409, {"ok": False, "error": "巡逻飞行只记录红点观测"})
                 return self._send(200, _select_cmd(self._body()))
             if fp is None:
                 return self._send(503, {"ok": False, "error": "flight_profile.py 不在"})

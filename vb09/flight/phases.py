@@ -581,7 +581,7 @@ def restore_ground_mode(set_mode, grounded):
     return None
 
 
-def arm_with_confirm(arm_srv):
+def arm_with_confirm(arm_srv, verify=None):
     """
     解锁。被拒时打印 MAV_RESULT + 飞控 STATUSTEXT 原文, 然后**等操作员回车确认**再重试。
 
@@ -594,6 +594,8 @@ def arm_with_confirm(arm_srv):
         if cur != "OFFBOARD":
             raise RuntimeError(f"arm 前模式已不是 OFFBOARD (当前 {cur})")
 
+        if verify is not None:
+            verify()
         t0 = rospy.Time.now().to_sec()
         rospy.loginfo(f"[arm] arming (第 {attempt}/{C.ARM_MAX_TRIES} 次)")
         r = arm_srv(True)

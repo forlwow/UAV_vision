@@ -42,8 +42,23 @@ function renderMonitor() {
   renderSafety(t);
   renderHeightControl(t);
   renderGate(t, G);
+  renderPatrol(t?.patrol);
   renderDot(t);                    // 红点 (kinds/reddot.js): 不是红点时隐藏
   drawCamOverlay();
+}
+
+function renderPatrol(p) {
+  const el = $("#patrol-status");
+  el.hidden = !p;
+  if (!p) return;
+  const labels = {preflight: "预检", preflight_failed: "预检未通过", waiting: "等待终端 T",
+    patrol_transit: "前往航点", patrol_scan: "定点扫视", patrol_return: "原路回收",
+    complete: "已回到起飞点", aborted: "巡逻已结束"};
+  const obs = p.last_observation;
+  const last = obs ? (obs.frames ? `${obs.frames} 帧，红点 ${obs.track_ids.join("、") || "无"}` : "缺少新鲜观测") : "";
+  el.textContent = ["巡逻", labels[p.state] || p.state, p.waypoint_id,
+    p.sector_count && `扫视 ${p.sector_index}/${p.sector_count}`,
+    last && `第 ${obs.sector_index} 档 ${last}`, p.reason].filter(Boolean).join(" · ");
 }
 
 function _fmtHeightCfg(c) {

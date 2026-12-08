@@ -45,6 +45,7 @@ STEP_USES = {
     "StandOff": ("dock",),
     "VScan": ("scan",),
     "Hold": ("dock",),
+    "PatrolObserve": (),             # 巡逻档案单独装配，读取路线和通用飞控边界
     # 跟踪类目标 (红点) 的步骤 (steps/track.py, 2026-11-08)
     "Detect": ("track",),
     "Approach": ("track",),            # 基类 (ApproachDock / ApproachDash 只给停靠距离)
