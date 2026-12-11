@@ -149,8 +149,10 @@ def rehearse(route, terrain, decisions=None):
         timeline.record("review", window if decision == "timeout" else 0.0,
                         waypoint=point["id"], decision=decision)
         if decision == "confirm":
-            timeline.record("confirmed_hover", route["confirm_hover_s"], waypoint=point["id"])
-            break
+            mode = route.get("next_mode", "dock")
+            timeline.record("handoff", 0.0, waypoint=point["id"], mode=mode)
+            return {"result": "handoff", "mode": mode, "waypoint": point["id"],
+                    "legs": legs, "events": timeline.events, "duration_s": timeline.time_s}
         if decision == "return":
             break
 
@@ -201,7 +203,7 @@ def main():
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:
         parser.exit(2, str(error) + "\n")
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0 if result["result"] == "landed" else 1
+    return 0 if result["result"] in ("landed", "handoff") else 1
 
 
 if __name__ == "__main__":

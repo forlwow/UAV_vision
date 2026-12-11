@@ -450,7 +450,7 @@ class MissionCtx:
             if r > C.TELEOP_XY_MAX:
                 tx, ty = F.INITIAL_X + ddx * C.TELEOP_XY_MAX / r, F.INITIAL_Y + ddy * C.TELEOP_XY_MAX / r
                 vx = vy = 0.0
-            tz = F.INITIAL_Z + clamp(tz + vz * dt - F.INITIAL_Z, C.TELEOP_DZ_MIN, C.TELEOP_DZ_MAX)
+            tz = self.origin[2] + clamp(tz + vz * dt - self.origin[2], C.TELEOP_DZ_MIN, C.TELEOP_DZ_MAX)
             self.yaw_sp = yaw
             F.setpoint.set_zhold_mode(tx, ty, tz, yaw, vx, vy)
             if now - self.t_log > 1.0:
@@ -521,7 +521,8 @@ class MissionCtx:
             aims = [s["aim"] for s in smp if s.get("aim")]
             aim = tuple(gp.median([a[i] for a in aims]) for i in range(3)) if aims else c
             r = gp.preflight_check(aim, c, None, self.origin, self.params, 0.0,
-                                   virtual_offset=C.GATE_VIRTUAL_OFFSET, p_now=pn)
+                                   virtual_offset=C.GATE_VIRTUAL_OFFSET, p_now=pn,
+                                   rear_origin=getattr(self, "rear_origin", None))
         except Exception as e:
             return f"(预规划出错: {e})"
         if r["ok_full"]:
@@ -559,7 +560,7 @@ class MissionCtx:
         if self.n_try > 1:
             rospy.logwarn(f"[gate] ── 第 {self.n_try} 次")
 
-def run_mission(z_hold, steps, patrol=None):
+def run_mission(z_hold, steps, patrol=None, patrol_step=None):
     """
     执行一个任务 (MODES[mode] 的步骤列表)。返回 (x, y, z, yaw) —— 结束时的悬停点, main 从这里原地降落。
     2026-10-30: 原 phase_gate, 中间写死的段序列换成 `for step in steps: ctx.enter(step); lock = step.run(ctx, lock)`。
@@ -568,9 +569,14 @@ def run_mission(z_hold, steps, patrol=None):
       冲刺前放弃 (GateStop.retry) 或按 M / 方向键 (GateBack) → 回手动段, 可以 T 重来;
       LAND / 接管 / 手动段超时 → 原地悬停后返回 (降落)。影子模式做完也回手动段。
       FATAL (X 键 / 倾角 / 断链) 照常抛 RuntimeError 给 main 的 cleanup。
+    巡逻模式: 先在 run.patrol=True 阶段执行 patrol_step; 终端确认红点后移交 (run.patrol=False),
+      重锚悬停点与后方空间参考点, 无缝进入当前模式对应的 steps (停靠 / 冲刺 / 影子)。
     """
     set_phase("gate", vel=C.GATE_PRE_VEL_LIM)
-    run = MissionCtx(z_hold, patrol=patrol is not None)
+    run = MissionCtx(z_hold, patrol=patrol_step is not None)
+    run.rear_origin = None
+    if F.site_report is not None:
+        F.site_report["patrol_handed_off"] = False
     if sys.stdin.isatty():
         try:
             run.keys = KeyReader()
@@ -578,13 +584,15 @@ def run_mission(z_hold, steps, patrol=None):
         except Exception as e:
             rospy.logwarn(f"[gate] 键盘不可用 ({e})")
             run.keys = None
-    if patrol is not None:
-        rospy.loginfo("[巡逻] T 开始巡逻。发现红点后，输入 yes 或 no 并回车。M 回手动，L 降落。")
+    if patrol_step is not None:
+        mode_label = (_ms.MODE_SPECS.get(C.MISSION_MODE) or {}).get("label", C.MISSION_MODE)
+        rospy.loginfo(f"[巡逻] T 开始巡逻。发现红点后输入 yes 确认进入{mode_label}模式，或 no 继续搜索。"
+                      "M 回手动，L 降落。")
     else:
         rospy.loginfo("[gate] 键盘: 手动段 WASD/RF/QE/空格 + T = 开始 | 冲刺前 M 或方向键 = 回手动段 | "
                   "G = 确认冲刺 | L = 降落 | X = 停桨")
     can_retry = run.keys is not None and C.GATE_ABORT_TO_MANUAL
-    manual_on = patrol is not None or C.GATE_MANUAL_START
+    manual_on = patrol_step is not None or C.GATE_MANUAL_START
     patrol_vel = None if patrol is None else max(C.GATE_PRE_VEL_LIM, C.VEL_ENVELOPE_RATIO * patrol["speed_mps"])
     why_manual = ""
     try:
@@ -593,8 +601,24 @@ def run_mission(z_hold, steps, patrol=None):
                 if manual_on:
                     run.manual(why_manual)
                 run.new_attempt()
-                if patrol is not None:
+                if run.patrol:
                     set_phase("gate", vel=patrol_vel)
+                    run.enter(patrol_step)
+                    handoff = patrol_step.run(run, None)
+                    if handoff is None:
+                        break
+                    # 终端已确认红点：退出巡逻阶段，移交当前档案所选模式的步骤链
+                    run.patrol = False
+                    if F.site_report is not None:
+                        F.site_report["patrol_handed_off"] = True
+                    goal = tuple(handoff["goal"])
+                    run.p_hover = goal
+                    run.z_hold = goal[2]
+                    run.rear_origin = goal
+                    z_ground = handoff.get("z_ground")
+                    if isinstance(z_ground, (int, float)) and math.isfinite(z_ground):
+                        run.origin = (run.origin[0], run.origin[1], float(z_ground))
+                    run.hold(goal)
                 lock = None
                 for step in steps:
                     run.enter(step)
@@ -605,7 +629,7 @@ def run_mission(z_hold, steps, patrol=None):
                     continue
                 break
             except RestartMission:
-                manual_on = patrol is not None or run.seg == "manual"
+                manual_on = run.patrol or run.seg == "manual"
                 why_manual = "离地保护恢复"
                 run.yaw_sp = F.tele.yaw_measured()
                 if F.dash_tilt_on[0]:
@@ -628,13 +652,13 @@ def run_mission(z_hold, steps, patrol=None):
                     manual_on = True
                     continue
                 run.outcome = run.outcome or "abort"
-                if patrol is not None:
+                if run.patrol:
                     telem_put("patrol", {"state": "aborted", "reason": str(e.args[0])})
                 run.set_seg("abort", str(e.args[0]))
-                landing = "停止巡逻并请求 PX4 降落" if patrol is not None else "原地悬停后降落"
+                landing = "停止巡逻并请求 PX4 降落" if run.patrol else "原地悬停后降落"
                 rospy.logerr(f"[gate] 放弃: {e.args[0]} —— {landing}")
                 if F.takeover[0] is None:
-                    if patrol is not None and F.land_flag.is_set():
+                    if run.patrol and F.land_flag.is_set():
                         F.setpoint.set_velocity_mode(0.0, 0.0, 0.0, 0.0)
                     else:
                         run.hold(run.pos())
@@ -642,12 +666,12 @@ def run_mission(z_hold, steps, patrol=None):
         run.back_ok = False
         # 收尾: 以当前位置重锚 (冲刺中 VIO 可能跳过, 不回规划的 E 点)
         if (F.takeover[0] is None and not F.abort_flag.is_set()
-                and not (patrol is not None and F.land_flag.is_set())):
+                and not (run.patrol and F.land_flag.is_set())):
             hp = run.pos()
             run.hold(hp)
             if run.seg not in ("abort",):
                 run.set_seg("hold", f"在当前位置悬停 {C.GATE_HOLD_S:.1f}s 后降落")
-            set_phase("gate", vel=patrol_vel)      # 旧任务按原包络收尾
+            set_phase("gate", vel=patrol_vel if run.patrol else None)
             t_end = rospy.Time.now().to_sec() + C.GATE_HOLD_S
             while not stop_requested():
                 wait_height = False
@@ -658,7 +682,7 @@ def run_mission(z_hold, steps, patrol=None):
                     break
                 run.hold(hp)
                 try:
-                    run.tick(dash=patrol is None)  # 旧任务在收尾阶段继续沿用既有 LAND 处理
+                    run.tick(dash=not run.patrol)
                 except RestartMission:
                     hp = run.pos()
                 except GateStop:
@@ -678,13 +702,15 @@ def run_mission(z_hold, steps, patrol=None):
 def phase_gate(z_hold):
     """穿环: 按 C.MISSION_MODE (档案 mode; 旧写法 GATE_SHADOW = True → shadow) 选步骤列表。
     2026-11-08: 判定插件声明 TRACKED (红点) → 用 MODES_TRACKED (边飞边估的步骤链, 见 modes.py)。"""
+    from vb09.flight.modes import steps_for
+    steps = steps_for(C.MISSION_MODE, F.gate_in.tracked)
     route = live_route(F.site_report)
     if route is not None:
         from vb09.flight.steps.patrol import PatrolObserve
-        step = PatrolObserve(route, F.site_report["patrol_reset_count"], F.INITIAL_YAW, z_hold)
-        return run_mission(z_hold, [step], patrol=route)
-    from vb09.flight.modes import steps_for
-    steps = steps_for(C.MISSION_MODE, F.gate_in.tracked)
+        patrol_step = PatrolObserve(route, F.site_report["patrol_reset_count"], F.INITIAL_YAW, z_hold)
+        rospy.loginfo("[gate] 步骤 (巡逻 → %s): PatrolObserve → %s"
+                      % (C.MISSION_MODE, " → ".join(type(s).__name__ for s in steps)))
+        return run_mission(z_hold, steps, patrol=route, patrol_step=patrol_step)
     if F.gate_in.tracked:                 # 环的日志模板不变 (log_compare)
         rospy.loginfo("[gate] 步骤 (跟踪类目标): %s" % " → ".join(type(s).__name__ for s in steps))
     return run_mission(z_hold, steps)

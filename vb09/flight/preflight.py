@@ -366,14 +366,22 @@ def preflight(param_get, set_mode, param_pull=None):
         rospy.sleep(0.1)
     st, age = F.gate_in.latest()
     if patrol is not None:
-        rospy.loginfo("    巡逻只记录定点观察，起飞不依赖当前红点估计")
+        mode_label = (_ms.MODE_SPECS.get(C.MISSION_MODE) or {}).get("label", C.MISSION_MODE)
+        rospy.loginfo(f"    巡逻模式：起飞前不要求在起飞点看到红点，确认红点后直接进入 {mode_label} 模式")
         if st is None:
             rospy.logwarn("    ★ 还没收到 /gate/status —— 扫视时可能记录不到红点 (地面 gcs_gate.py 在跑吗?)")
         elif st.get("ver_bad"):
             rospy.logwarn(f"    ★ 地面与飞机版本不符 ({st.get('ver_bad')}) —— 巡逻扫视将跳过这些观测")
-        elif st.get("sim"):
+        elif st.get("sim") and not (C.GATE_SHADOW or C.GATE_ALLOW_SIM_DRIVE):
             rospy.logwarn("    ★ /gate/status 标了 sim=true（如 gcs_gate --mode 1）—— 巡逻扫视不会记录 sim 帧；"
                           "要记录真实红点观测请用 --mode 2 或 run_vision.py gate --drive")
+        t_age = st.get("age_ms") if st is not None else None
+        if st is not None and st.get("target") is not None and isinstance(t_age, (int, float)) and \
+                t_age > C.GATE_PREFLIGHT_TARGET_AGE_MS:
+            rospy.logerr(f"    桥里的目标估计已经 {t_age / 1000:.1f}s 没更新 (σ {st.get('sd_cm')} cm) —— "
+                         f"旧状态会带进这次飞行。重启桥 (run_vision.py) 或换新版 vision_bridge.py "
+                         f"(会自动重置)。拒绝起飞")
+            return False
     elif st is None:
         rospy.logwarn("    还没收到 /gate/status —— 起飞后再找环 (地面 gcs_gate.py 在跑吗?)")
     else:
@@ -466,12 +474,15 @@ def preflight(param_get, set_mode, param_pull=None):
                      f"脚本的停桨线 {C.MAX_TILT_DEG:.0f}° —— QGC 里改到 ≤ {lim:.0f}°, 拒绝起飞")
         return False
     vmax = float(vals["MPC_XY_VEL_MAX"])
-    v_need = patrol["speed_mps"] if patrol is not None else C.DASH_V
-    if patrol is not None and (not math.isfinite(vmax) or vmax < 1.1 * v_need):
-        rospy.logerr(f"    PX4 水平限速 {vmax:.2f} m/s 不满足巡航速度 {v_need:.2f} m/s 的预检余量")
-        return False
-    if patrol is None and vmax < 1.1 * v_need:
-        rospy.logerr(f"    MPC_XY_VEL_MAX={vmax:.2f} < 1.1×冲刺速度 {1.1 * v_need:.2f}: "
+    uses_dash_v = bool(_ms.fast_v_params(C.MISSION_MODE))
+    if patrol is not None:
+        v_need = max(patrol["speed_mps"], C.DASH_V) if uses_dash_v else patrol["speed_mps"]
+        if not math.isfinite(vmax) or vmax < 1.1 * v_need:
+            which = "巡逻与冲刺速度" if uses_dash_v else "巡航速度"
+            rospy.logerr(f"    PX4 水平限速 {vmax:.2f} m/s 不满足{which} {v_need:.2f} m/s 的预检余量 (需 ≥ {1.1 * v_need:.2f})")
+            return False
+    elif vmax < 1.1 * C.DASH_V:
+        rospy.logerr(f"    MPC_XY_VEL_MAX={vmax:.2f} < 1.1×冲刺速度 {1.1 * C.DASH_V:.2f}: "
                      f"PX4 会把速度削掉 —— 改参数或降 dash_v, 拒绝起飞")
         return False
     rospy.loginfo(f"    COM_OBL_ACT={val} MPC_TILTMAX_AIR={tmax:.0f}° MPC_XY_VEL_MAX={vmax:.1f} OK")

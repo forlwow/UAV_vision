@@ -48,9 +48,9 @@ function createPatrolEditor(root, schema, onChange) {
     toggle.disabled = !supported && !active;
     get("[data-patrol-editor]").hidden = !active || !plan;
     get("[data-patrol-repair]").hidden = !active || !!plan;
-    get("[data-patrol-note]").textContent = !supported ? "适用于红点停靠档案"
+    get("[data-patrol-note]").textContent = !supported ? "适用于红点停靠 / 冲刺 / 影子档案"
       : active && !plan ? "修正档案 JSON 后载入，取消勾选即可关闭巡逻"
-      : active ? "网页配置航线，真飞在 SSH 终端启动。取消勾选时保留航点"
+      : active ? "网页配置航线，确认红点后直接进入上方所选模式。取消勾选时保留航点"
       : raw !== undefined ? "巡逻已关闭，航点已保留" : "巡逻已关闭";
   }
   function showOptions() {
@@ -67,7 +67,7 @@ function createPatrolEditor(root, schema, onChange) {
       if (fallback !== undefined && el.tagName === "INPUT") el.placeholder = "默认 " + fallback;
     }
     get("[data-patrol-review-note]").textContent =
-      `发现红点后原位等待终端确认，最长 ${schema.review_timeout_s} 秒。每档停留可设 ${schema.dwell_range_s.join("–")} 秒。`;
+      `发现红点后原位等待终端确认（最长 ${schema.review_timeout_s} 秒），确认后直接进入上方所选模式。每档停留建议 ${schema.dwell_range_s.join("–")} 秒，超出仅显示警告。`;
     manual.checked = plan.select_timeout_s === null;
     get('[data-plan="select_timeout_s"]').disabled = manual.checked;
   }
@@ -376,7 +376,8 @@ function createPatrolEditor(root, schema, onChange) {
       drawMap();
     },
     setContext(target, mode) {
-      supported = target === schema.target && mode === schema.mode;
+      const modes = Array.isArray(schema.modes) ? schema.modes : [schema.mode];
+      supported = target === schema.target && modes.includes(mode);
       visibility();
       drawMap();
     },
@@ -386,13 +387,15 @@ function createPatrolEditor(root, schema, onChange) {
       takeoff = route?.outbound[0]?.z_m ?? derived?.takeoff_height ?? takeoff;
       badRows = new Set(errors.map(e => /waypoints\[(\d+)\]/.exec(e)).filter(Boolean).map(m => Number(m[1]) - 1));
       markRows();
+      const modeNames = {dock: "停靠", dash: "冲刺", shadow: "影子"};
+      const nextLabel = modeNames[route?.next_mode] || route?.next_mode || "停靠";
       summary.textContent = route
         ? "去程 " + route.outbound.map(p => p.id).join(" → ") +
           "　回程 " + route.return_route.map(p => p.id).join(" → ") + "\n" +
           "总航程 " + fx(route.distance_m) + " m · 最大半径 " + fx(route.max_radius_m) +
           " m · 巡航约 " + fx(route.transit_s, 1) + " s · 观察约 " + fx(route.observation_s, 1) + " s" +
           "\n搜索转速 " + fx(route.turn_rate_deg_s, 1) + " °/s · 默认档位停留 " + fx(route.dwell_s, 1) +
-          " s · 确认后原位悬停 " + fx(route.confirm_hover_s, 1) + " s" +
+          " s · 确认后进入 " + nextLabel + " 模式" +
           "\n起飞高度 " + takeoffHeightText(derived) + " · " + takeoffTimeoutText(derived) +
           (route.terrain_clearance_checked === false ? "\n航点高度以起飞点为基准，离地净空待评估" : "")
         : "";

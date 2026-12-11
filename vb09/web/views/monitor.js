@@ -53,16 +53,20 @@ function renderPatrol(p) {
   if (!p) return;
   const labels = {preflight: "预检", preflight_failed: "预检未通过", waiting: "等待终端 T",
     patrol_transit: "前往航点", patrol_scan: "定点扫视", patrol_review: "原位等待终端确认",
-    patrol_confirmed_hover: "已确认，原位悬停", patrol_return: "原路回收",
+    patrol_handoff: "已确认，移交后续模式", patrol_return: "原路回收",
     complete: "已回到起飞点", aborted: "巡逻已结束"};
+  const modeNames = {dock: "停靠", dash: "冲刺", shadow: "影子"};
   const obs = p.last_observation;
   const last = obs ? (obs.frames ? `${obs.frames} 帧，红点 ${obs.track_ids.join("、") || "无"}` : "缺少新鲜观测") : "";
+  const nextMode = p.mode || p.next_mode;
   el.textContent = ["巡逻", labels[p.state] || p.state, p.waypoint_id,
     p.sector_count && `扫视 ${p.sector_index}/${p.sector_count}`,
     last && `第 ${obs.sector_index} 档 ${last}`,
     p.candidate_ids?.length && `红点 ${p.candidate_ids.join("、")}`,
+    p.track_id != null && `锁定轨迹 ${p.track_id}`,
+    nextMode && `后续模式 ${modeNames[nextMode] || nextMode}`,
     p.remaining_s != null && `剩余 ${p.remaining_s} 秒（终端 yes / no 后回车）`,
-    p.duration_s != null && `悬停 ${p.duration_s} 秒`, p.reason].filter(Boolean).join(" · ");
+    p.reason].filter(Boolean).join(" · ");
 }
 
 function _fmtHeightCfg(c) {

@@ -216,7 +216,7 @@ class PatrolPreviewTest(unittest.TestCase):
         checked = subprocess.run(saved["patrol_check_command"], shell=True, capture_output=True, text=True, timeout=10)
         self.assertEqual(checked.returncode, 0, checked.stdout)
         self.assertIn("原位等待终端确认", checked.stdout)
-        self.assertNotIn("飞到目标前", checked.stdout)
+        self.assertIn("确认后直接进入停靠模式", checked.stdout)
         code, result = self.terminal("live_route", "--patrol-live", "--dry-run", "--set", "VISION_LOST_ENABLE=False")
         self.assertEqual(code, 1)
         self.assertIn("VISION_LOST_ENABLE", " ".join(result["errors"]))
@@ -225,6 +225,29 @@ class PatrolPreviewTest(unittest.TestCase):
                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
         self.assertEqual(process.returncode, 1)
         self.assertIn("stdin 不是终端", process.stdout)
+
+    def test_patrol_supports_dash_and_shadow_modes_and_launchers(self):
+        plan = {**PLAN, "heading_reference": "takeoff_heading"}
+        del plan["site_yaw_enu_deg"]
+        for mode_label, expected_mode in (("冲刺", "dash"), ("影子", "shadow"), ("停靠", "dock")):
+            with self.subTest(mode=mode_label):
+                knobs = {"target": "红点", "mode": mode_label, "d_back": 4.0}
+                body = {"name": f"patrol_{expected_mode}", "knobs": knobs,
+                        "patrol": {"enabled": True, "plan": plan}}
+                _, preview = self.request("/api/preview", body)
+                self.assertTrue(preview["ok"], preview)
+                self.assertTrue(preview["launcher_ok"], preview)
+                self.assertEqual(preview["derived"]["patrol"]["next_mode"], expected_mode)
+                code, saved = self.request("/api/save", dict(body, launcher=True))
+                self.assertEqual(code, 200, saved)
+                self.assertIs(saved["launcher"]["patrol_live"], True)
+        # 目标为环时仍不允许巡逻
+        _, bad = self.request("/api/preview", {
+            "knobs": {"target": "环", "mode": "冲刺", "d_back": 4.0},
+            "patrol": {"enabled": True, "plan": plan},
+        })
+        self.assertFalse(bad["ok"])
+        self.assertIn("红点", " ".join(bad["errors"]))
 
     def test_live_flag_requires_supported_reference_and_enabled_route(self):
         cases = (
@@ -326,20 +349,40 @@ class PatrolPreviewTest(unittest.TestCase):
         self.assertEqual([e["decision"] for e in events if e["phase"] == "review"], ["return"])
 
     def test_scan_parameters_round_trip_and_rehearse_operator_confirmation(self):
-        route = self.save_rehearsal("confirmed_hover", [(2, 0, 1.5), (3, 0, 1.6)],
-                                    turn_rate_deg_s=12, dwell_s=0.5, confirm_hover_s=4.0)
-        self.assertEqual(route["turn_rate_deg_s"], 12)
-        self.assertEqual(route["waypoints"][0]["dwell_s"], 0.5)
+        route = self.save_rehearsal("confirmed_handoff", [(2, 0, 1.5), (3, 0, 1.6)],
+                                    turn_rate_deg_s=30, dwell_s=0.4, confirm_hover_s=4.0)
+        self.assertEqual(route["turn_rate_deg_s"], 30)
+        self.assertEqual(route["waypoints"][0]["dwell_s"], 0.4)
         self.assertEqual(route["review_timeout_s"], 30)
+        self.assertEqual(route["next_mode"], "dock")
         result = rehearse(route, TERRAINS["flat"], {"P1": "confirm"})
+        self.assertEqual(result["result"], "handoff")
+        self.assertEqual((result["waypoint"], result["mode"]), ("P1", "dock"))
         events = result["events"]
-        hover = next(e for e in events if e["phase"] == "confirmed_hover")
-        self.assertEqual((hover["waypoint"], hover["duration_s"]), ("P1", 4.0))
+        handoff = next(e for e in events if e["phase"] == "handoff")
+        self.assertEqual((handoff["waypoint"], handoff["mode"]), ("P1", "dock"))
         self.assertFalse(any(e.get("waypoint") == "P2" for e in events))
-        bad_plan = {**PLAN, "dwell_s": 0.49}
-        _, bad = self.request("/api/preview", {"knobs": KNOBS, "patrol": {"enabled": True, "plan": bad_plan}})
-        self.assertFalse(bad["ok"])
-        self.assertIn("dwell_s", " ".join(bad["errors"]))
+
+        # 建议范围外仅警告，不阻止预览/生成脚本
+        soft_plan = {**PLAN, "heading_reference": "takeoff_heading",
+                     "dwell_s": 0.3, "turn_rate_deg_s": 35, "speed_mps": 2.0, "confirm_hover_s": 3.0}
+        del soft_plan["site_yaw_enu_deg"]
+        _, soft = self.request("/api/preview", {"knobs": KNOBS, "patrol": {"enabled": True, "plan": soft_plan}})
+        self.assertTrue(soft["ok"], soft)
+        self.assertTrue(soft["launcher_ok"], soft)
+        warn_text = " ".join(soft["warnings"])
+        self.assertIn("dwell_s", warn_text)
+        self.assertIn("turn_rate_deg_s", warn_text)
+        self.assertIn("speed_mps", warn_text)
+        self.assertIn("confirm_hover_s", warn_text)
+
+        # 非法负数或超出硬极限仍拒绝
+        for bad_field, bad_val in (("dwell_s", -0.1), ("turn_rate_deg_s", 120), ("speed_mps", 0)):
+            with self.subTest(bad_field=bad_field, bad_val=bad_val):
+                bad_plan = {**PLAN, bad_field: bad_val}
+                _, bad = self.request("/api/preview", {"knobs": KNOBS, "patrol": {"enabled": True, "plan": bad_plan}})
+                self.assertFalse(bad["ok"])
+                self.assertIn(bad_field, " ".join(bad["errors"]))
 
     def test_rehearsal_respects_review_wait(self):
         route = self.save_rehearsal("review_timing", [(2, 0, 1.5), (3, 0, 1.6)])

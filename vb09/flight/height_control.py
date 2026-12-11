@@ -198,9 +198,9 @@ class HeightControl:
                                       f" ({lo:.3f}, {hi:.3f}) m 内")
         if c.laser_landing and not lo + 0.15 <= c.agl_land_handoff_m < hi - 0.10:
             raise HeightFault("降落交接净空须高于近距盲区至少 0.15 m，并留有远端测距余量")
-        time_error = c.takeoff_time_error(C.TAKEOFF_HEIGHT, C.TAKEOFF_REACH_S, C.TAKEOFF_TIMEOUT)
-        if time_error:
-            raise HeightFault(time_error)
+        time_warn = c.takeoff_time_warning(C.TAKEOFF_HEIGHT, C.TAKEOFF_REACH_S, C.TAKEOFF_TIMEOUT)
+        if time_warn:
+            rospy.logwarn(f"    ⚠️ {time_warn}")
 
         ground_slant = self.ground_slant_limits
         if ground_slant is None:

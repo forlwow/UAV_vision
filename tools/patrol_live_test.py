@@ -54,9 +54,14 @@ def _valid_telemetry(t_now, vins_t):
 class _FakeGateIn:
     def __init__(self, frames_fn):
         self._frames_fn = frames_fn
+        self.selected = []
 
     def latest(self):
         return self._frames_fn()
+
+    def send_select(self, cmd, why=""):
+        self.selected.append((dict(cmd), why))
+        return len(self.selected)
 
 
 class _FakeCtx:
@@ -108,6 +113,8 @@ class PatrolLiveTest(unittest.TestCase):
             self.assertEqual(keys.poll()[:2], (None, set()))
             os.write(writer_fd, b"es\n")
             self.assertEqual(keys.poll()[:2], (None, {"review_yes"}))
+            os.write(writer_fd, b"yes 7\n")
+            self.assertEqual(keys.poll()[:2], (None, {"review_yes:7"}))
             os.write(writer_fd, b"yess\x7f\nno\nxlm")
             self.assertEqual(keys.poll()[:2], (None, {"review_yes", "review_no", "x", "l", "m"}))
             keys.end_review()
@@ -117,9 +124,9 @@ class PatrolLiveTest(unittest.TestCase):
             os.close(writer_fd)
             os.close(reader_fd)
 
-    def test_patrol_exits_scan_early_and_confirms_or_continues(self):
+    def test_patrol_exits_scan_early_and_hands_off_or_continues(self):
         goal = (1.0, 0.0, 1.5)
-        route = {"speed_mps": 0.5, "turn_rate_deg_s": 30.0, "confirm_hover_s": 2.0,
+        route = {"speed_mps": 0.5, "turn_rate_deg_s": 30.0,
                  "outbound": [
                      {"id": "A", "x_m": 0., "y_m": 0., "z_m": 1.5},
                      {"id": "P1", "x_m": 1., "y_m": 0., "z_m": 1.5, "scan_step_deg": 90, "dwell_s": 2.0},
@@ -139,7 +146,7 @@ class PatrolLiveTest(unittest.TestCase):
                 def hold(point):
                     position[:] = point
                     ctx.holds.append(tuple(point))
-                    if ctx.segs[-1][0] in ("patrol_review", "patrol_confirmed_hover"):
+                    if ctx.segs[-1][0] == "patrol_review":
                         reviewed_holds.append(tuple(point))
 
                 def tick():
@@ -170,23 +177,210 @@ class PatrolLiveTest(unittest.TestCase):
                                      side_effect=lambda _: Estimate(tuple(position), (0., 0., 0.), ctx.yaw_sp, 0., True, 0)), \
                         patch.object(patrol_step, "time", SimpleNamespace(monotonic=lambda: clock.t)), \
                         patch.object(patrol_step, "telem_put") as telemetry:
-                    step.run(ctx, None)
+                    handoff = step.run(ctx, None)
                 self.assertLess(review_start[0] - clock_marks[0], 0.2)
                 ctx.keys.begin_review.assert_called_once()
                 ctx.keys.end_review.assert_called_once()
                 self.assertTrue(reviewed_holds)
                 self.assertEqual(set(reviewed_holds), {goal})
                 if response == "yes":
-                    self.assertIn("patrol_confirmed_hover", [name for name, _ in ctx.segs])
-                    self.assertLessEqual(max(p[0] for p in ctx.holds), goal[0])
+                    self.assertEqual(handoff, {
+                        "goal": goal, "waypoint_id": "P1", "sector_index": 1, "trk_id": 7, "z_ground": 0.0,
+                    })
+                    self.assertEqual(ctx.gate_in.selected, [({"mode": "track", "trk_id": 7}, "巡逻终端确认")])
+                    self.assertEqual(ctx.holds[-1], goal)
+                    states = [call.args[1] for call in telemetry.call_args_list]
+                    self.assertTrue(any(s.get("state") == "patrol_handoff" and s.get("track_id") == 7 for s in states))
                 else:
-                    self.assertNotIn("patrol_confirmed_hover", [name for name, _ in ctx.segs])
+                    self.assertIsNone(handoff)
+                    self.assertEqual(ctx.gate_in.selected, [])
                     self.assertAlmostEqual(max(p[0] for p in ctx.holds), 2.0)
+                    self.assertEqual(ctx.holds[-1], (0.0, 0.0, 1.5))
                 if response == "timeout":
                     states = [call.args[1] for call in telemetry.call_args_list]
                     self.assertIn(0, [v.get("remaining_s") for v in states])
-                self.assertEqual(ctx.holds[-1], (0.0, 0.0, 1.5))
                 self.assertFalse(F.land_flag.is_set())
+
+    def test_no_rejection_finishes_remaining_sector_dwell_and_catches_second_track(self):
+        goal = (1.0, 0.0, 1.5)
+        route = {"speed_mps": 0.5, "turn_rate_deg_s": 30.0,
+                 "outbound": [
+                     {"id": "A", "x_m": 0., "y_m": 0., "z_m": 1.5},
+                     {"id": "P1", "x_m": 1., "y_m": 0., "z_m": 1.5, "scan_step_deg": 90, "dwell_s": 2.0},
+                 ]}
+        clock = _StepClock(dt=0.05)
+        position = [0., 0., 1.5]
+        reviews = []
+        ctx = _FakeCtx((0., 0., 0.), clock, lambda: (None, float("inf")))
+        ctx.keys = Mock()
+        ctx.flags = set()
+
+        def hold(point):
+            position[:] = point
+            ctx.holds.append(tuple(point))
+
+        def tick():
+            dt = clock.step()
+            ctx.flags = set()
+            if ctx.segs and ctx.segs[-1][0] == "patrol_review":
+                if not reviews or reviews[-1][1] is not None:
+                    reviews.append([clock.t, None])
+                if clock.t - reviews[-1][0] > 0.15:
+                    # 第一次拒绝假红点 7，第二次在同一档剩余停留时间里确认真红点 8
+                    decision = "review_no" if len(reviews) == 1 else "review_yes"
+                    reviews[-1][1] = decision
+                    ctx.flags = {decision}
+            return dt
+
+        def latest():
+            if tuple(position) != goal or ctx.segs[-1][0] not in ("patrol_scan", "patrol_review"):
+                return None, float("inf")
+            # 确认仍在第 1 档朝向 (yaw=0)
+            if abs(ctx.yaw_sp) > 1e-3:
+                return None, float("inf")
+            tid = 7 if len(reviews) == 0 or (len(reviews) == 1 and reviews[0][1] is None) else 8
+            return {"t": clock.t, "pose": "ok", "cands": [
+                {"id": tid, "hits": 4, "score": 0.85, "n_st": 3, "age": 0.0},
+            ]}, 0.0
+
+        ctx.hold, ctx.tick = hold, tick
+        ctx.gate_in = _FakeGateIn(latest)
+        step = patrol_step.PatrolObserve(route, reset_count=0, heading=0.0)
+        with patch.object(rospy.Time, "now", side_effect=clock.now), \
+                patch.object(patrol_step, "navigation_estimate",
+                             side_effect=lambda _: Estimate(tuple(position), (0., 0., 0.), ctx.yaw_sp, 0., True, 0)), \
+                patch.object(patrol_step, "time", SimpleNamespace(monotonic=lambda: clock.t)), \
+                patch.object(patrol_step, "telem_put"):
+            handoff = step.run(ctx, None)
+        self.assertEqual(len(reviews), 2)
+        self.assertEqual(handoff["sector_index"], 1)
+        self.assertEqual(handoff["trk_id"], 8)
+        self.assertEqual(ctx.gate_in.selected, [({"mode": "track", "trk_id": 8}, "巡逻终端确认")])
+
+    def test_review_picks_highest_score_by_default_and_honors_explicit_id(self):
+        goal = (1.0, 0.0, 1.5)
+        route = {"speed_mps": 0.5, "turn_rate_deg_s": 30.0, "outbound": []}
+        for flag_seq, expected in (
+            ([{"review_yes"}], 9),
+            ([{"review_yes:99"}, {"review_yes:3"}], 3),
+        ):
+            with self.subTest(expected=expected):
+                clock = _StepClock(dt=0.05)
+                ctx = _FakeCtx((0., 0., 0.), clock, lambda: (
+                    {"t": clock.t, "pose": "ok", "cands": [
+                        {"id": 3, "hits": 5, "score": 0.70, "n_st": 3, "age": 0.0},
+                        {"id": 9, "hits": 5, "score": 0.95, "n_st": 3, "age": 0.0},
+                    ]}, 0.0
+                ))
+                ctx.keys = Mock()
+                seq = list(flag_seq)
+
+                def tick():
+                    dt = clock.step()
+                    ctx.flags = seq.pop(0) if seq else set()
+                    return dt
+
+                ctx.tick = tick
+                step = patrol_step.PatrolObserve(route, reset_count=0, heading=0.0)
+                with patch.object(rospy.Time, "now", side_effect=clock.now), \
+                        patch.object(patrol_step, "navigation_estimate",
+                                     return_value=Estimate(goal, (0., 0., 0.), 0., 0., True, 0)), \
+                        patch.object(patrol_step, "time", SimpleNamespace(monotonic=lambda: clock.t)), \
+                        patch.object(patrol_step, "telem_put"):
+                    chosen = step._review(ctx, goal, "P1", 1, {3, 9}, scores={3: 0.70, 9: 0.95})
+                self.assertEqual(chosen, expected)
+                self.assertEqual(ctx.gate_in.selected, [({"mode": "track", "trk_id": expected}, "巡逻终端确认")])
+
+    def test_run_mission_hands_off_to_mode_steps_reanchors_hover_and_retries_in_mode(self):
+        from vb09.flight import mission
+        from vb09.flight.steps.base import Step
+
+        goal = (12.0, -3.0, 1.8)
+        patrol_runs = []
+        mode_runs = []
+
+        class _FakePatrolStep(Step):
+            name = "patrol"
+
+            def run(self, ctx, lock):
+                patrol_runs.append(ctx.p_hover)
+                return {"goal": goal, "waypoint_id": "P1", "sector_index": 2, "trk_id": 5, "z_ground": 0.3}
+
+        class _FakeDockStep(Step):
+            name = "hold"
+            vel_lim = "pre"
+
+            def run(self, ctx, lock):
+                mode_runs.append((ctx.p_hover, ctx.z_hold, ctx.rear_origin, ctx.origin, ctx.patrol))
+                if len(mode_runs) == 1:
+                    ctx.again("停靠做完了")
+                return lock
+
+        clock = _StepClock(start=500.0, dt=0.05)
+        pose = PoseStamped()
+        pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = goal
+        pose.pose.orientation.w = 1.0
+        tele = Telemetry()
+        tele.set_pose(pose)
+        tele.set_velocity(TwistStamped())
+        manual_calls = []
+
+        def fake_manual(self, why=""):
+            manual_calls.append((self.patrol, why))
+
+        fake_setpoint = Mock()
+        fake_gate_in = Mock(tracked=True)
+        fake_gate_in.latest_valid.return_value = None
+        fake_gate_in.counters.return_value = (0, 0, {})
+        fake_gate_in.latest.return_value = (None, float("inf"))
+        site_report = {"patrol_live": True}
+
+        with patch.multiple(F, tele=tele, setpoint=fake_setpoint, gate_in=fake_gate_in,
+                            site_report=site_report, INITIAL_X=0.0, INITIAL_Y=0.0, INITIAL_Z=0.0,
+                            INITIAL_YAW=0.0, takeover=[None], height=None, writer_gate=None,
+                            dash_tilt_on=[False], sub_mode_ref=["gate"],
+                            abort_flag=Mock(is_set=lambda: False),
+                            land_flag=Mock(is_set=lambda: False)), \
+                patch.object(C, "GATE_HOLD_S", 0.0), \
+                patch.object(C, "GATE_ABORT_TO_MANUAL", True), \
+                patch.object(mission, "set_phase"), \
+                patch.object(mission, "stop_requested", return_value=True), \
+                patch.object(mission.MissionCtx, "manual", fake_manual), \
+                patch.object(mission.sys.stdin, "isatty", return_value=True), \
+                patch.object(mission, "KeyReader", return_value=Mock(__enter__=lambda s: s, __exit__=lambda *a: False)), \
+                patch.object(rospy.Time, "now", side_effect=clock.now):
+            mission.run_mission(1.5, [_FakeDockStep()],
+                                patrol={"speed_mps": 1.0}, patrol_step=_FakePatrolStep())
+
+        # 巡逻只跑一次；停靠做完回手动后再次 T 直接重跑模式步骤，不再重启巡逻
+        self.assertEqual(len(patrol_runs), 1)
+        self.assertEqual(len(mode_runs), 2)
+        self.assertEqual(manual_calls, [(True, ""), (False, "停靠做完了")])
+        self.assertTrue(site_report["patrol_handed_off"])
+        # 移交后第一步必须重锚到 goal，不能跳回起飞点 A；rear_origin=goal，origin[2]=z_ground
+        p_hover, z_hold, rear_origin, origin, in_patrol = mode_runs[0]
+        self.assertEqual(p_hover, goal)
+        self.assertEqual(z_hold, goal[2])
+        self.assertEqual(rear_origin, goal)
+        self.assertEqual(origin, (0.0, 0.0, 0.3))
+        self.assertFalse(in_patrol)
+
+    def test_plan_dash_rear_origin_allows_360_patrol_reverse_direction(self):
+        import gate_plan as gp
+        C.derive()
+        params = gp.params_from_globals(vars(C)).copy(
+            GATE_XY_MAX=30.0, D_BACK=5.0, D_REAR=3.0, D_SIDE=4.0, DASH_V=2.0,
+        )
+        takeoff_origin = (0.0, 0.0, 0.0)
+        patrol_wp = (20.0, 0.0, 1.5)
+        # 红点在 (15, 0, 1.5)，法向 +X → 进入方向 -X（朝向起飞点 A）
+        aim = (15.0, 0.0, 1.5)
+        normal = (1.0, 0.0, 0.0)
+        without_rear = gp.plan_dash(aim, aim, normal, patrol_wp, takeoff_origin, params)
+        self.assertFalse(without_rear.ok)
+        self.assertIn("D_REAR", " ".join(without_rear.errors))
+        with_rear = gp.plan_dash(aim, aim, normal, patrol_wp, takeoff_origin, params, rear_origin=patrol_wp)
+        self.assertTrue(with_rear.ok, with_rear.errors)
 
     def test_navigation_estimate_tolerates_thread_skew_and_rejects_stale_or_future(self):
         t_now = 200.0

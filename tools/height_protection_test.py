@@ -431,12 +431,14 @@ class FlightIntegrationTest(unittest.TestCase):
         with self.assertRaisesRegex(HeightFault, "期望的 GPS 不一致"):
             configured.preflight(settings)
 
-    def test_preflight_keeps_existing_profile_rejection(self):
+    def test_preflight_warns_on_tight_takeoff_time_and_still_checks_ground_slant(self):
         source = GroundClearanceInput(lambda: self.obs, (.12, 4.0))
         cfg = HeightConfig(agl_takeoff="激光辅助", agl_vz_max=.20)
         control = HeightControl(cfg, source, lambda _: self.estimate)
-        with self.assertRaisesRegex(HeightFault, "起飞超时预检上限"):
-            control.preflight(PX4_SETTINGS)
+        with patch("vb09.flight.height_control.rospy.logwarn") as logwarn:
+            with self.assertRaisesRegex(HeightFault, "ground_slant_limits_m"):
+                control.preflight(PX4_SETTINGS)
+        self.assertTrue(any("起飞时限" in str(call.args[0]) for call in logwarn.call_args_list))
 
     def test_preflight_checks_recovery_targets_against_calibrated_range(self):
         settings = PX4_SETTINGS
@@ -702,8 +704,14 @@ class WebProfileTest(unittest.TestCase):
             self.assertNotIn("TAKEOFF_CLIMB_TIMEOUT", result["derived"]["timeouts"])
             self.assertIn("0.60 m/s", " ".join(result["warnings"]))
 
-            for bad in (dict(knobs, agl_takeoff_vz_max=1.01), dict(knobs, takeoff_max_s=3.0)):
-                with self.subTest(knobs=bad):
+            # 超出建议速度上限或紧张的起飞总时限仅给软警告，不拦截预览/生成脚本
+            for soft in (dict(knobs, agl_takeoff_vz_max=1.5), dict(knobs, takeoff_max_s=3.0)):
+                with self.subTest(soft_knobs=soft):
+                    res = launcher.dry_run(args, soft, [])
+                    self.assertTrue(res["ok"], res["errors"])
+                    self.assertTrue(res["warnings"], res)
+            for bad in (dict(knobs, agl_takeoff_vz_max=0.0), dict(knobs, agl_takeoff_vz_max=3.5)):
+                with self.subTest(bad_knobs=bad):
                     self.assertFalse(launcher.dry_run(args, bad, [])["ok"])
 
     def test_preview_returns_effective_wait_and_climb_budgets(self):
@@ -759,11 +767,11 @@ class WebProfileTest(unittest.TestCase):
 
             slow_takeoff = dict(base, agl_takeoff="激光辅助", agl_vz_max=0.15)
             preview_slow = launcher.dry_run(args, slow_takeoff, [])
-            self.assertFalse(preview_slow["ok"], preview_slow)
-            self.assertTrue(any("起飞超时" in e for e in preview_slow["errors"]), preview_slow)
+            self.assertTrue(preview_slow["ok"], preview_slow)
+            self.assertTrue(any("起飞时限" in w for w in preview_slow["warnings"]), preview_slow)
             preview_at_old_limit = launcher.dry_run(args, dict(slow_takeoff, agl_vz_max=0.20), [])
-            self.assertFalse(preview_at_old_limit["ok"], preview_at_old_limit)
-            self.assertTrue(any("起飞超时预检上限" in e for e in preview_at_old_limit["errors"]))
+            self.assertTrue(preview_at_old_limit["ok"], preview_at_old_limit)
+            self.assertTrue(any("起飞时限" in w for w in preview_at_old_limit["warnings"]))
 
             good = launcher.dry_run(args, base, [])
             self.assertTrue(good["ok"], good)

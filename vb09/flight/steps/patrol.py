@@ -7,11 +7,11 @@ import time
 import rospy
 
 from vb09.common.geom import clamp, vadd, vdot, vmul, vnorm, vsub, wrap_pi
-from vb09.flight import config as C
+from vb09.flight import config as C, mode_spec as _ms
 from vb09.flight.ctx import F, request_land, telem_put
 from vb09.flight.steps.base import Step, StepFail
 from vb09.flight.terminal_output import log_progress
-from vb09.profile.patrol import REVIEW_TIMEOUT_S, SCHEMA
+from vb09.profile.patrol import REVIEW_TIMEOUT_S
 
 
 XY_TOL = 0.25
@@ -49,7 +49,8 @@ class PatrolObserve(Step):
         self.takeoff_z = takeoff_z
         self.max_speed = route["speed_mps"]
         self.yaw_rate = math.radians(route["turn_rate_deg_s"])
-        self.confirm_hover_s = route.get("confirm_hover_s", SCHEMA["defaults"]["confirm_hover_s"])
+        self._last_dwell_s = 0.0
+        self._last_scores = {}
 
     def _tick(self, ctx):
         dt = ctx.tick()
@@ -111,7 +112,7 @@ class PatrolObserve(Step):
         yaw_swing_max = math.radians(YAW_SWING_MAX_DEG)
         yaw_hist = deque()
         settle_s, dwell_done, began, unsteady_since = 0.0, 0.0, None, None
-        stamps, tracks, excluded = set(), set(), []
+        stamps, tracks, excluded, scores = set(), set(), [], {}
         while True:
             now, dt, est = self._tick(ctx)
             step = self.yaw_rate * dt
@@ -141,6 +142,7 @@ class PatrolObserve(Step):
                         stamps.clear()
                         tracks.clear()
                         excluded.clear()
+                        scores.clear()
                     else:
                         excluded.append((unsteady_since, now))
                         unsteady_since = None
@@ -150,8 +152,10 @@ class PatrolObserve(Step):
                         began = now
                 if began is not None:
                     dwell_done += dt
-                    self._observe(ctx, now, began, stamps, tracks, excluded)
+                    self._observe(ctx, now, began, stamps, tracks, excluded, scores)
                     if dwell_done >= dwell_s or (reviewed_tracks is not None and tracks - reviewed_tracks):
+                        self._last_dwell_s = dwell_done
+                        self._last_scores = scores
                         return len(stamps), sorted(tracks)
             elif settle_s > 0.0 or began is not None:
                 if unsteady_since is None:
@@ -161,13 +165,15 @@ class PatrolObserve(Step):
                     stamps.clear()
                     tracks.clear()
                     excluded.clear()
+                    scores.clear()
             if now >= end:
                 _land("巡逻扫视到位超时")
 
     @staticmethod
-    def _observe(ctx, now, began, stamps, tracks, excluded=()):
+    def _observe(ctx, now, began, stamps, tracks, excluded=(), scores=None):
         st, age = ctx.gate_in.latest()
-        if (not isinstance(st, dict) or st.get("sim") or st.get("ver_bad")
+        if (not isinstance(st, dict) or (st.get("sim") and not (C.GATE_SHADOW or C.GATE_ALLOW_SIM_DRIVE))
+                or st.get("ver_bad")
                 or st.get("pose") != "ok" or not -0.05 <= age <= C.GATE_STATUS_MAX_AGE):
             return
         stamp = st.get("t")
@@ -187,6 +193,8 @@ class PatrolObserve(Step):
                 updated_t = stamp - sample_age
                 if updated_t >= began and not any(t0 <= updated_t < t1 for t0, t1 in excluded):
                     tracks.add(track_id)
+                    if scores is not None:
+                        scores[track_id] = max(scores.get(track_id, 0.0), float(score))
 
     def _tick_hold(self, ctx, goal):
         now, _, est = self._tick(ctx)
@@ -195,11 +203,28 @@ class PatrolObserve(Step):
         ctx.hold(goal)
         return now
 
-    def _review(self, ctx, goal, waypoint, sector, tracks):
+    @staticmethod
+    def _parse_yes(flags):
+        """解析终端确认标记 → (是否同意, 显式指定的轨迹ID或None)。"""
+        for flag in flags:
+            if isinstance(flag, str) and flag.startswith("review_yes:"):
+                return True, int(flag.split(":", 1)[1])
+        if "review_yes" in flags:
+            return True, None
+        return False, None
+
+    def _review(self, ctx, goal, waypoint, sector, tracks, scores=None):
+        mode_label = (_ms.MODE_SPECS.get(C.MISSION_MODE) or {}).get("label", C.MISSION_MODE)
+        ordered = sorted(tracks, key=lambda tid: (-(scores or {}).get(tid, 0.0), tid))
         ctx.set_seg("patrol_review", f"{waypoint} 原位悬停，等待红点确认")
         ctx.keys.begin_review()
-        rospy.loginfo(f"[巡逻] 航点 {waypoint} 第 {sector} 档发现红点 {sorted(tracks)}。"
-                      f"请在 {REVIEW_TIMEOUT_S} 秒内输入 yes 确认或 no 继续搜索，然后按回车。")
+        if len(ordered) > 1:
+            rospy.loginfo(f"[巡逻] 航点 {waypoint} 第 {sector} 档发现多个红点 {ordered}（最高分轨迹 {ordered[0]}）。"
+                          f"请在 {REVIEW_TIMEOUT_S} 秒内输入 yes（默认选 {ordered[0]}）、yes <轨迹ID> 进入{mode_label}模式，"
+                          f"或 no 继续搜索，然后按回车。")
+        else:
+            rospy.loginfo(f"[巡逻] 航点 {waypoint} 第 {sector} 档发现红点 {ordered}。"
+                          f"请在 {REVIEW_TIMEOUT_S} 秒内输入 yes 确认进入{mode_label}模式，或 no 继续搜索，然后按回车。")
         end = time.monotonic() + REVIEW_TIMEOUT_S
         last_remaining = None
         try:
@@ -208,33 +233,39 @@ class PatrolObserve(Step):
                 remaining = max(0, math.ceil(end - time.monotonic()))
                 if remaining != last_remaining:
                     telem_put("patrol", {"state": "patrol_review", "waypoint_id": waypoint,
-                                         "sector_index": sector, "candidate_ids": sorted(tracks),
-                                         "remaining_s": remaining})
+                                         "sector_index": sector, "candidate_ids": ordered,
+                                         "remaining_s": remaining, "next_mode": C.MISSION_MODE})
                     last_remaining = remaining
                 if not remaining or "review_no" in ctx.flags:
                     reason = "等待确认超时" if not remaining else "操作员选择继续搜索"
-                    rospy.loginfo(f"[巡逻] {reason}，继续下一档扫视。")
-                    return []
-                if "review_yes" in ctx.flags:
-                    fresh = set()
-                    self._observe(ctx, now, now - C.GATE_STATUS_MAX_AGE, set(), fresh)
-                    confirmed = sorted(tracks & fresh)
-                    if confirmed:
-                        rospy.loginfo(f"[巡逻] 已确认红点 {confirmed}，进入原位悬停。")
-                        return confirmed
+                    rospy.loginfo(f"[巡逻] {reason}，继续扫视。")
+                    return None
+                agreed, explicit_id = self._parse_yes(ctx.flags)
+                if agreed:
+                    if explicit_id is not None and explicit_id not in tracks:
+                        rospy.logwarn(f"[巡逻] 轨迹 {explicit_id} 不在当前候选 {ordered} 中，请重新输入。")
+                        continue
+                    fresh, fresh_scores = set(), {}
+                    self._observe(ctx, now, now - C.GATE_STATUS_MAX_AGE, set(), fresh, scores=fresh_scores)
+                    if explicit_id is not None:
+                        chosen = explicit_id if explicit_id in fresh else None
+                    else:
+                        confirmed = sorted(
+                            tracks & fresh,
+                            key=lambda tid: (-fresh_scores.get(tid, (scores or {}).get(tid, 0.0)), tid),
+                        )
+                        chosen = confirmed[0] if confirmed else None
+                    if chosen is not None:
+                        ctx.gate_in.send_select({"mode": "track", "trk_id": int(chosen)}, why="巡逻终端确认")
+                        telem_put("patrol", {"state": "patrol_handoff", "waypoint_id": waypoint,
+                                             "sector_index": sector, "track_id": chosen,
+                                             "mode": C.MISSION_MODE})
+                        rospy.loginfo(f"[巡逻] 已确认红点轨迹 {chosen}，移交进入{mode_label}模式。")
+                        return chosen
                     rospy.logwarn("[巡逻] 候选已离开画面或观测已过期，继续搜索。")
-                    return []
+                    return None
         finally:
             ctx.keys.end_review()
-
-    def _confirmed_hover(self, ctx, goal, waypoint, tracks):
-        ctx.set_seg("patrol_confirmed_hover", f"{waypoint} 红点已确认，原位悬停")
-        telem_put("patrol", {"state": "patrol_confirmed_hover", "waypoint_id": waypoint,
-                             "candidate_ids": tracks, "duration_s": self.confirm_hover_s})
-        rospy.loginfo(f"[巡逻] 在 {waypoint} 原位悬停 {self.confirm_hover_s:g} 秒后沿已飞航线回收。")
-        end = time.monotonic() + self.confirm_hover_s
-        while time.monotonic() < end:
-            self._tick_hold(ctx, goal)
 
     def _scan(self, ctx, goal, point, yaw):
         ctx.set_seg("patrol_scan", f"{point['id']} 定点扫视")
@@ -243,25 +274,38 @@ class PatrolObserve(Step):
         last_observation = None
         reviewed_tracks = set()
         for i in range(count):
-            status = {"state": "patrol_scan", "waypoint_id": point["id"],
-                      "sector_index": i + 1, "sector_count": count}
-            telem_put("patrol", dict(status, last_observation=last_observation))
-            frames, tracks = self._look(ctx, goal, wrap_pi(yaw + math.radians(i * step)),
-                                        point["dwell_s"], reviewed_tracks=reviewed_tracks)
-            last_observation = {"sector_index": i + 1, "frames": frames, "track_ids": tracks}
-            telem_put("patrol", dict(status, last_observation=last_observation))
-            observed = f"{frames} 帧，红点轨迹 {tracks}" if frames else "缺少新鲜观测"
-            rospy.loginfo(f"[patrol] {point['id']} 扫视 {i + 1}/{count}，{observed}")
-            candidates = set(tracks) - reviewed_tracks
-            if candidates:
-                reviewed_tracks.update(candidates)
-                confirmed = self._review(ctx, goal, point["id"], i + 1, candidates)
-                if confirmed:
-                    self._confirmed_hover(ctx, goal, point["id"], confirmed)
-                    return True
-                ctx.set_seg("patrol_scan", f"{point['id']} 继续扫视")
+            sector_yaw = wrap_pi(yaw + math.radians(i * step))
+            remaining_dwell = float(point["dwell_s"])
+            total_frames = 0
+            seen_tracks = set()
+            while True:
+                status = {"state": "patrol_scan", "waypoint_id": point["id"],
+                          "sector_index": i + 1, "sector_count": count}
+                telem_put("patrol", dict(status, last_observation=last_observation))
+                frames, tracks = self._look(ctx, goal, sector_yaw, remaining_dwell,
+                                            reviewed_tracks=reviewed_tracks)
+                total_frames += frames
+                seen_tracks.update(tracks)
+                remaining_dwell = max(0.0, remaining_dwell - self._last_dwell_s)
+                last_observation = {"sector_index": i + 1, "frames": total_frames,
+                                    "track_ids": sorted(seen_tracks)}
+                telem_put("patrol", dict(status, last_observation=last_observation))
+                candidates = set(tracks) - reviewed_tracks
+                if candidates:
+                    reviewed_tracks.update(candidates)
+                    chosen = self._review(ctx, goal, point["id"], i + 1, candidates,
+                                          scores=self._last_scores)
+                    if chosen is not None:
+                        return {"goal": goal, "waypoint_id": point["id"],
+                                "sector_index": i + 1, "trk_id": chosen}
+                    ctx.set_seg("patrol_scan", f"{point['id']} 继续扫视")
+                    if remaining_dwell > 1e-3:
+                        continue
+                observed = f"{total_frames} 帧，红点轨迹 {sorted(seen_tracks)}" if total_frames else "缺少新鲜观测"
+                rospy.loginfo(f"[patrol] {point['id']} 扫视 {i + 1}/{count}，{observed}")
+                break
         self._look(ctx, goal, yaw, 0.0)
-        return False
+        return None
 
     def run(self, ctx, lock):
         ox, oy, oz = ctx.origin
@@ -297,7 +341,6 @@ class PatrolObserve(Step):
                 f"请在起飞点 A 的起飞高度悬停，稳住后再按 T 开始巡逻"
                 f"（偏离水平 {math.hypot(*d[:2]):.2f}m，高度 {d[2]:+.2f}m，速度 {vnorm(est.velocity):.2f}m/s）"
             )
-        last_visited = len(world) - 1
         for i in range(1, len(world)):
             start, goal, point = world[i - 1], world[i], points[i]
             self._leg(ctx, start, goal, point["id"])
@@ -306,10 +349,11 @@ class PatrolObserve(Step):
                 yaw = self.heading + math.radians(point["look_yaw_deg"])
             else:
                 yaw = math.atan2(dy, dx) if math.hypot(dx, dy) else ctx.yaw_sp
-            if self._scan(ctx, goal, point, yaw):
-                last_visited = i
-                break
-        for i in range(last_visited - 1, -1, -1):
+            handoff = self._scan(ctx, goal, point, yaw)
+            if handoff is not None:
+                handoff["z_ground"] = z_ground
+                return handoff
+        for i in range(len(world) - 2, -1, -1):
             self._leg(ctx, world[i + 1], world[i], points[i]["id"], returning=True)
         ctx.outcome = "patrol_complete"
         telem_put("patrol", {"state": "complete", "waypoint_id": "A"})

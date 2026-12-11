@@ -456,8 +456,13 @@ class KeyReader:
             flags.add(key)
             self._review_line = ""
         elif key in ("\r", "\n"):
-            if self._review_line in ("yes", "no"):
-                flags.add(f"review_{self._review_line}")
+            line = self._review_line.strip()
+            if line in ("yes", "no"):
+                flags.add(f"review_{line}")
+            elif line.startswith("yes "):
+                tail = line[4:].strip()
+                if tail.isdigit():
+                    flags.add(f"review_yes:{int(tail)}")
             self._review_line = ""
         elif key in ("\x7f", "\b"):
             self._review_line = self._review_line[:-1]

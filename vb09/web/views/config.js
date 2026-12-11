@@ -335,7 +335,6 @@ function renderPreview(r) {
   $("#pv-warn").innerHTML = [...(r.warnings || []), ...launchWarnings].map(e => `<li>${esc(e)}</li>`).join("");
   if (!r.ok && r.stderr) $("#pv-err").innerHTML += `<li><pre class="small">${esc(r.stderr)}</pre></li>`;
   patrolEditor?.renderPreview(r.derived, r.errors || []);
-  if (patrol) return;
   // 标出出错的旋钮: 旋钮级错误带键名, 生效值级错误带中文名 (如"停靠距离")
   for (const f of $$(".f")) f.classList.remove("err");
   for (const e of (r.errors || [])) for (const k of (SCHEMA ? SCHEMA.knobs : []))
@@ -467,16 +466,18 @@ function gateEnvRows(d, row) {
     `<dt></dt><dd class="small muted">以上按"正对进入"估算；起飞后按环的实际位置重新规划，场地放不下会自动降速</dd>`,
   ].join("");
 }
+let _lastPatrolFlag = null;
 function setSaveEnabled(en) {
   const patrol = !!patrolEditor?.enabled();
   const canSave = en && $("#cfg-armed").hidden;
   const canLaunch = canSave && (!patrol || LAST_PV?.launcher_ok);
-  if ($("#pv-flight").hidden !== patrol) {
+  if (_lastPatrolFlag !== patrol) {
+    _lastPatrolFlag = patrol;
     $("#sv-cmds").replaceChildren();
     $("#sv-msg").textContent = "";
     if (patrol) $("#sv-more").open = true;
   }
-  $("#pv-flight").hidden = patrol;
+  $("#pv-flight").hidden = false;
   $("#sv-btn").disabled = !canSave;
   $("#sv-go").disabled = $("#sv-temp").disabled = !canLaunch;
 }

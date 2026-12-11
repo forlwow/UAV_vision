@@ -501,10 +501,11 @@ def _check_gate(g, *, protected_takeoff=False, patrol_mode=False):
         W.append("GATE_ALLOW_SIM_DRIVE=True —— 标了 sim 的识别结果也能驱动冲刺！只在台架测试时用")
     if get("GATE_SHADOW"):
         W.append("GATE_SHADOW=True: 影子模式 —— 识别、锁定、规划照做, 不摆位、不冲刺; 做完回手动段 (可换位置再 T), L 降落")
-    elif mode == "dock" and not patrol_mode:
+    elif mode == "dock":
         dd = get("GATE_DOCK_D_STOP") or 0.0
-        W.append("停靠模式 (mode = 停靠): 识别 → 飞到目标前 %.2f m%s 停住对正 → 悬停 %.0f s 记录检测 → 回手动段; 不冲刺"
-                 % (get("GATE_DOCK_D") or 0.0, "" if dd > 0 else " (自动)", get("GATE_DOCK_HOLD_S") or 0.0))
+        prefix = "巡逻确认后进入停靠模式" if patrol_mode else "停靠模式 (mode = 停靠)"
+        W.append("%s: 识别 → 飞到目标前 %.2f m%s 停住对正 → 悬停 %.0f s 记录检测 → 回手动段; 不冲刺"
+                 % (prefix, get("GATE_DOCK_D") or 0.0, "" if dd > 0 else " (自动)", get("GATE_DOCK_HOLD_S") or 0.0))
     vs = get("GATE_VSCAN_DZ") or 0.0
     if vs > 0 and "scan" not in act:
         W.append("上下扫描 vscan=%.2f m: 当前模式 (%s) 没有扫描这一步, 这一趟用不到" % (vs, _ms.MODE_SPECS.get(mode, {}).get("label", mode)))
@@ -616,9 +617,11 @@ def _gate_lines(g, d):
     act = set(mi.get("sections") or _ms.SECTIONS)
     route = d.get("patrol")
     if route:
-        L.append("模式          红点搜索巡逻，确认后在当前航点原位悬停")
+        next_key = route.get("next_mode") or mi.get("key") or "dock"
+        next_label = (_ms.MODE_SPECS.get(next_key) or {}).get("label", next_key)
+        L.append(f"模式          红点搜索巡逻，确认后直接进入{next_label}模式")
         L.append(f"扫描          转速 {route['turn_rate_deg_s']:g} °/s  默认停留 {route['dwell_s']:g} s  "
-                 f"确认时限 {route['review_timeout_s']:g} s  确认后悬停 {route['confirm_hover_s']:g} s")
+                 f"确认时限 {route['review_timeout_s']:g} s")
     elif mi:
         L.append("模式          %s —— %s" % (mi.get("label"), _ms.MODE_SPECS.get(mi.get("key"), {}).get("desc", "")))
     else:

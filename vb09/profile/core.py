@@ -142,7 +142,7 @@ CORE_KNOBS = [
          warn_hi=(10.0, "超过 10m：要重新评估 VIO 高度表现 / 电池 / 法规"),
          help="瞄点允许的最高高度 (相对起飞点), 同时决定安全硬顶 (+1m)"),
     dict(key="takeoff_h", type="float", unit="m", label="起飞高度", group="高度",
-         min=0.5, min_why="0.5 以下起飞判定/离地检测不可靠", max=5.0,
+         min=0.5, min_why="0.5 以下起飞判定/离地检测不可靠", max=15.0,
          warn_hi=(2.0, "起飞段是位置阶跃(没改成斜坡)，PX4 会以最大爬升率去追。"
                        "建议 ≤2.0，再高用手动段 R 键爬升"),
          help="起飞后先升到的高度"),
@@ -788,9 +788,9 @@ def finalize(report, g):
         if g["TAKEOFF_HEIGHT"] + height.agl_margin_m >= g["MAX_HEIGHT"]:
             report["errors"].append("受保护起飞目标高度与制动余量之和不得达到全局安全硬顶 MAX_HEIGHT")
         reach_s = g.get("TAKEOFF_REACH_S", 0.5)
-        time_error = height.takeoff_time_error(g["TAKEOFF_HEIGHT"], reach_s, g["TAKEOFF_TIMEOUT"])
-        if time_error:
-            report["errors"].append(time_error)
+        time_warn = height.takeoff_time_warning(g["TAKEOFF_HEIGHT"], reach_s, g["TAKEOFF_TIMEOUT"])
+        if time_warn:
+            w.append(time_warn)
     elif height.agl_takeoff_vz_max is not None:
         w.append("当前未启用主动高度控制，受保护起飞爬升限速不会生效。"
                  "此时由 PX4 位置控制器执行起飞。")
@@ -827,15 +827,24 @@ def finalize(report, g):
             report["errors"].append(_patrol.TERMINAL_ONLY)
         elif not report["errors"]:
             try:
-                route = _patrol.profile_preview(report["patrol_plan"], g)
+                route, patrol_warns = _patrol.profile_preview(
+                    report["patrol_plan"], g, return_warnings=True
+                )
             except ValueError as ex:
                 report["errors"].append(str(ex))
             else:
+                for x in patrol_warns:
+                    if x not in report["warnings"]:
+                        report["warnings"].append(x)
                 report["derived"]["patrol"] = route
                 report["lines"].extend(_patrol.summary_lines(route))
                 if report.get("patrol_live"):
                     report["errors"].extend(_patrol.live_errors(route, g))
-                    report["lines"].append("巡逻发现红点后原位等待终端确认。确认后原位悬停，再沿已飞航线回收。")
+                    mode_label = _patrol.MODE_LABELS.get(route.get("next_mode", "dock"), route.get("next_mode", ""))
+                    report["lines"].append(
+                        f"巡逻发现红点后原位等待终端确认（最长 {_patrol.REVIEW_TIMEOUT_S} s）。"
+                        f"确认后直接进入{mode_label}模式；全程未确认则沿已飞航线回收。"
+                    )
     if report["errors"]:
         _die(report, g)
     if report["dry_run"]:

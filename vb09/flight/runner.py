@@ -225,7 +225,7 @@ def main():
                 if F.height is not None and F.height.config.active:
                     F.height.hold_for_handoff(F.land_reason[0] or "land_requested")
                     landing_complete = phase_auto_land(set_mode)
-                elif patrol is not None:
+                elif patrol is not None and not (F.site_report or {}).get("patrol_handed_off"):
                     F.setpoint.set_velocity_mode(0.0, 0.0, 0.0, 0.0)
                     landing_complete = phase_auto_land(set_mode)
                 else:

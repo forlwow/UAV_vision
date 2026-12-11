@@ -11,10 +11,15 @@ TERMINAL_ONLY = "巡逻请用 --dry-run 预览，实飞需在独立终端显式�
 REVIEW_TIMEOUT_S = 30
 MIN_DWELL_S = 0.5
 MAX_DWELL_S = 2.0
+HARD_MAX_DWELL_S = 30.0
+HARD_MAX_SPEED_MPS = 5.0
+HARD_MAX_TURN_RATE_DEG_S = 90.0
+MODE_LABELS = {"dock": "停靠", "dash": "冲刺", "shadow": "影子"}
 SCHEMA = {
     "version": 1,
     "target": "reddot",
     "mode": "dock",
+    "modes": ["dock", "dash", "shadow"],
     "review_timeout_s": REVIEW_TIMEOUT_S,
     "dwell_range_s": [MIN_DWELL_S, MAX_DWELL_S],
     "defaults": {
@@ -22,7 +27,6 @@ SCHEMA = {
         "scan_step_deg": 45,
         "dwell_s": 1.5,
         "select_timeout_s": REVIEW_TIMEOUT_S,
-        "confirm_hover_s": 3.0,
     },
 }
 _COMMENT_OR_STRING = re.compile(r'"(?:\\.|[^"\\])*"|#.*$')
@@ -96,32 +100,45 @@ def _number(value, name):
     raise ValueError(f"{name} 需要有限数字")
 
 
-def _scan_fields(raw, defaults, name):
+def _scan_fields(raw, defaults, name, warnings=None):
     step = _number(raw.get("scan_step_deg", defaults["scan_step_deg"]), f"{name}.scan_step_deg")
     dwell = _number(raw.get("dwell_s", defaults["dwell_s"]), f"{name}.dwell_s")
     if step not in (45, 90):
         raise ValueError(f"{name}.scan_step_deg 只能是 45 或 90")
-    if not MIN_DWELL_S <= dwell <= MAX_DWELL_S:
-        raise ValueError(f"{name}.dwell_s 必须在 [{MIN_DWELL_S:g}, {MAX_DWELL_S:g}] s 内")
+    if not 0.0 <= dwell <= HARD_MAX_DWELL_S:
+        raise ValueError(f"{name}.dwell_s 必须在 [0, {HARD_MAX_DWELL_S:g}] s 内")
+    if warnings is not None and "dwell_s" in raw:
+        if dwell < MIN_DWELL_S:
+            warnings.append(f"{name}.dwell_s={dwell:g} s 低于建议值 {MIN_DWELL_S:g} s，可能来不及积累足够识别帧")
+        elif dwell > MAX_DWELL_S:
+            warnings.append(f"{name}.dwell_s={dwell:g} s 高于建议值 {MAX_DWELL_S:g} s，单点扫视耗时会拉长")
     return {"scan_step_deg": int(step), "dwell_s": dwell}
 
 
-def profile_preview(text, cfg):
+def profile_preview(text, cfg, *, return_warnings=False):
     """将档案派生值转成路线校验需要的边界。"""
-    if cfg["TARGET_KIND"] != SCHEMA["target"] or cfg["MISSION_MODE"] != SCHEMA["mode"]:
-        raise ValueError("patrol_enabled=true 需要 target = 红点 和生效的 mode = 停靠")
-    return preview(
+    mode = cfg["MISSION_MODE"]
+    if cfg["TARGET_KIND"] != SCHEMA["target"] or mode not in SCHEMA["modes"]:
+        raise ValueError("patrol_enabled=true 需要 target = 红点 和生效的 mode = 停靠 / 冲刺 / 影子")
+    warnings = []
+    # 巡逻推荐航速上限按冲刺前包络 (GATE_PRE_VEL_LIM) 参考，不随 dash 模式冲刺速度放大
+    speed_warn_limit = cfg.get("GATE_PRE_VEL_LIM") or cfg["PHASE_ENVELOPE"]["gate"][1]
+    route = preview(
         text,
         radius=cfg["GATE_XY_MAX"],
         height_range=(max(cfg["GATE_Z_MIN_DZ"], cfg["TELEOP_DZ_MIN"]),
                       min(cfg["GATE_Z_MAX_DZ"], cfg["TELEOP_DZ_MAX"])),
         takeoff_height=cfg["TAKEOFF_HEIGHT"],
-        speed_limit=cfg["PHASE_ENVELOPE"]["gate"][1],
+        speed_limit=speed_warn_limit,
         rate_limit=math.degrees(cfg["GATE_YAW_RATE"]),
+        next_mode=mode,
+        warnings=warnings,
     )
+    return (route, warnings) if return_warnings else route
 
 
-def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_limit):
+def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_limit,
+            next_mode="dock", warnings=None):
     """编译场地坐标下的去程、原路回程和时间估计。"""
     if not text:
         raise ValueError("patrol_enabled=true 需要填写 patrol_plan")
@@ -141,20 +158,26 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
         yaw = _number(raw.get("site_yaw_enu_deg"), "起飞点指向地面参考点的角度（ENU °，patrol_plan.site_yaw_enu_deg）") % 360
     defaults = SCHEMA["defaults"]
     speed = _number(raw.get("speed_mps", defaults["speed_mps"]), "patrol_plan.speed_mps")
-    if not 0 < speed <= speed_limit:
-        raise ValueError(f"patrol_plan.speed_mps 必须大于 0 且 ≤ {speed_limit:g} m/s")
+    if not 0 < speed <= HARD_MAX_SPEED_MPS:
+        raise ValueError(f"patrol_plan.speed_mps 必须大于 0 且 ≤ {HARD_MAX_SPEED_MPS:g} m/s")
+    if warnings is not None and speed > speed_limit:
+        warnings.append(f"patrol_plan.speed_mps={speed:g} m/s 超过建议巡逻速度上限 {speed_limit:g} m/s，请核对定位与刹车空间")
     rate = _number(raw.get("turn_rate_deg_s", rate_limit), "patrol_plan.turn_rate_deg_s")
-    if not 0 < rate <= rate_limit:
-        raise ValueError(f"patrol_plan.turn_rate_deg_s 必须大于 0 且 ≤ {rate_limit:.4g} °/s")
+    if not 0 < rate <= HARD_MAX_TURN_RATE_DEG_S:
+        raise ValueError(f"patrol_plan.turn_rate_deg_s 必须大于 0 且 ≤ {HARD_MAX_TURN_RATE_DEG_S:g} °/s")
+    if warnings is not None and rate > rate_limit + 1e-6:
+        warnings.append(f"patrol_plan.turn_rate_deg_s={rate:g} °/s 超过档案默认偏航上限 {rate_limit:.1f} °/s，"
+                        "快速旋转可能影响 VINS 跟踪稳定性")
     timeout = raw.get("select_timeout_s", defaults["select_timeout_s"])
     if timeout is not None:
         timeout = _number(timeout, "patrol_plan.select_timeout_s")
         if timeout <= 0:
             raise ValueError("patrol_plan.select_timeout_s 必须为正数或 null")
-    hover = _number(raw.get("confirm_hover_s", defaults["confirm_hover_s"]), "patrol_plan.confirm_hover_s")
-    if not 0 < hover <= REVIEW_TIMEOUT_S:
-        raise ValueError(f"patrol_plan.confirm_hover_s 必须大于 0 且不超过 {REVIEW_TIMEOUT_S} s")
-    scan = _scan_fields(raw, defaults, "patrol_plan")
+    if "confirm_hover_s" in raw and raw["confirm_hover_s"] is not None:
+        _number(raw["confirm_hover_s"], "patrol_plan.confirm_hover_s")
+        if warnings is not None:
+            warnings.append("patrol_plan.confirm_hover_s 已废弃：确认红点后将直接进入当前档案所选模式")
+    scan = _scan_fields(raw, defaults, "patrol_plan", warnings=warnings)
     if not isinstance(raw.get("waypoints"), list) or not raw["waypoints"]:
         raise ValueError("patrol_plan.waypoints 需要至少一个航点")
 
@@ -178,7 +201,7 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
             raise ValueError(f"{name} 超出 A 周围 {radius:g} m 的水平范围")
         if not z_min <= point["z_m"] <= z_max:
             raise ValueError(f"{name}.z_m 必须在 [{z_min:g}, {z_max:g}] m 内")
-        point.update(id=ident, **_scan_fields(entry, scan, name))
+        point.update(id=ident, **_scan_fields(entry, scan, name, warnings=warnings))
         if "look_yaw_deg" in entry:
             point["look_yaw_deg"] = _number(entry["look_yaw_deg"], f"{name}.look_yaw_deg") % 360
         points.append(point)
@@ -197,7 +220,7 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
         "version": SCHEMA["version"], "preview_only": True, "terrain_clearance_checked": False,
         "heading_reference": heading_reference, "site_yaw_enu_deg": yaw,
         "speed_mps": speed, "turn_rate_deg_s": rate, "select_timeout_s": timeout,
-        "review_timeout_s": REVIEW_TIMEOUT_S, "confirm_hover_s": hover, **scan,
+        "review_timeout_s": REVIEW_TIMEOUT_S, "next_mode": next_mode, **scan,
         "waypoints": points, "outbound": outbound, "return_route": list(reversed(outbound)),
         "xy_limit_m": radius, "height_range_m": [z_min, z_max], "distance_m": distance,
         "max_radius_m": max(math.hypot(x, y) for x, y, _ in axes),
@@ -210,13 +233,14 @@ def summary_lines(route):
     inbound = " → ".join(point["id"] for point in route["return_route"])
     heading = ("起飞点静置时的机头方向" if route["heading_reference"] == "takeoff_heading"
                else f"从起飞点指向所选地面参考点（ENU {route['site_yaw_enu_deg']:g}°）")
+    mode_label = MODE_LABELS.get(route.get("next_mode", "dock"), route.get("next_mode", "dock"))
     return [
         f"巡逻路线，去程 {outbound}，回程 {inbound}",
         f"航点使用起飞点局部坐标系。X 轴正方向是{heading}，面向该方向时左侧为 Y 轴正方向。",
         f"总航程 {route['distance_m']:.2f} m，最大半径 {route['max_radius_m']:.2f} m，"
         f"巡航约 {route['transit_s']:.1f} s，观察约 {route['observation_s']:.1f} s",
         f"扫描转速 {route['turn_rate_deg_s']:g} °/s，默认每档停留 {route['dwell_s']:g} s，"
-        f"终端确认时限 {route['review_timeout_s']:g} s，确认后原位悬停 {route['confirm_hover_s']:g} s",
+        f"终端确认时限 {route['review_timeout_s']:g} s，确认后直接进入{mode_label}模式",
         "航点高度以起飞点为基准，离地净空待评估",
     ]
 
