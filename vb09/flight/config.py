@@ -228,16 +228,20 @@ TAKEOFF_CLIMB_MPS    = 0.20    # m/s，估算爬升段预算用的保守可达�
 TAKEOFF_CLIMB_PAD_S  = 3.0     # s，到位判定/通信/余量
 
 
-def takeoff_climb_budget_for(height_m, *, params=None):
+def takeoff_climb_budget_for(height_m, *, params=None, vz_max=None):
     """离地后爬升段的超时预算（s）。height_m 为相对起飞点的目标高度。
 
+    爬升估算速度同时受保守可达速度和实际配置的限速约束。
     返回不低于 TAKEOFF_TIMEOUT，保证不会因为高度小反而比等待离地的预算还短。
     """
     params = globals() if params is None else params
     wait_s = params["TAKEOFF_TIMEOUT"]
     if height_m is None or height_m <= 0:
         return wait_s
-    climb_s = height_m / params["TAKEOFF_CLIMB_MPS"] + params["TAKEOFF_CLIMB_PAD_S"]
+    climb_mps = params["TAKEOFF_CLIMB_MPS"]
+    if vz_max is not None:
+        climb_mps = min(climb_mps, vz_max)
+    climb_s = height_m / climb_mps + params["TAKEOFF_CLIMB_PAD_S"]
     return max(wait_s, math.ceil(climb_s))
 
 

@@ -18,7 +18,9 @@ import threading
 import time
 from datetime import datetime
 
-from vb09.monitor.common import _no_script_msg, fp, script_for
+from vb09.flight.ground_clearance_input import ground_clearance_control_limits
+from vb09.flight.height_config import HeightConfig
+from vb09.monitor.common import SCRIPT_NODE, _no_script_msg, fp, script_for
 from vb09.monitor.store import STORE
 from vb09.profile import patrol
 
@@ -95,6 +97,39 @@ def normalize_config(body):
     return knobs, normalize_sets(body.get("sets"))
 
 
+def _installed_ground_clearance(script, *, offline=False):
+    """优先核对 ROS 中已加载的装机范围，离线时读取脚本随附的配置。"""
+    try:
+        import yaml
+    except ImportError as exc:
+        raise ValueError("需要 PyYAML 才能核对离地观测装机配置") from exc
+
+    source = f"{SCRIPT_NODE}/ground_clearance"
+    contents = None
+    if not offline and shutil.which("rosparam"):
+        try:
+            result = subprocess.run(["rosparam", "get", source], capture_output=True,
+                                    encoding="utf-8", timeout=2)
+            if result.returncode == 0:
+                contents = result.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if contents is None:
+        source = os.path.join(os.path.dirname(os.path.realpath(script)), "config", "ground_clearance.yaml")
+        try:
+            with open(source, encoding="utf-8") as file:
+                contents = file.read()
+        except OSError as exc:
+            raise ValueError(f"无法读取离地观测装机配置 {source}") from exc
+    try:
+        limits = ground_clearance_control_limits(yaml.safe_load(contents))
+    except (yaml.YAMLError, ValueError) as exc:
+        raise ValueError(f"离地观测装机配置 {source} 无效：{exc}") from exc
+    if limits is None:
+        raise ValueError(f"{source} 须启用离地观测并配置装机实测 control_limits_m")
+    return limits, source
+
+
 def dry_run(args, knobs, sets, *, for_launcher=False):
     """
     把旋钮 + set 写进临时档案, 跑 <飞行脚本> --dry-run --json。
@@ -126,6 +161,20 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
         if res.get("ok") and for_launcher and patrol.enabled(knobs) and not res.get("patrol_live"):
             res["ok"] = False
             res["errors"] = ["当前飞行脚本未确认完成巡逻启动档案校验，请核对脚本版本"]
+        if res.get("ok"):
+            height = HeightConfig.from_knobs(res.get("knobs", knobs))
+            if height.active:
+                try:
+                    (_, upper), source = _installed_ground_clearance(script, offline=getattr(args, "fake", False))
+                    takeoff_h = (res.get("derived") or {}).get("takeoff_height")
+                    if not isinstance(takeoff_h, (float, int)) or not math.isfinite(takeoff_h):
+                        raise ValueError("校验脚本未返回有效的起飞高度")
+                    if not height.takeoff_fits_clearance(takeoff_h, upper):
+                        raise ValueError(f"起飞高度 {takeoff_h:g} m 与制动余量 {height.agl_margin_m:g} m "
+                                         f"之和须低于装机净空上限 {upper:g} m（{source}），并预留实测静置净空")
+                except ValueError as exc:
+                    res["ok"] = False
+                    res["errors"] = [str(exc)]
         res["stderr"] = (p.stderr or "")[-2000:]
         res["exit_code"] = p.returncode
         res["script"] = os.path.basename(script)

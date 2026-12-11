@@ -100,10 +100,12 @@ class HeightControl:
         self.ground_slant_limits = getattr(read_ground_clearance, "ground_slant_limits", None)
         self.reliable_slant_min = getattr(read_ground_clearance, "reliable_slant_min", HARDWARE_MIN_DISTANCE_CM / 100)
         self.bootstrap = getattr(read_ground_clearance, "bootstrap", None)
+        self.takeoff_climb_timeout = C.takeoff_climb_budget_for(
+            C.TAKEOFF_HEIGHT, vz_max=config.takeoff_vz_max)
         self.policy = HeightPolicy(config, C.TAKEOFF_HEIGHT, C.TAKEOFF_REACH_TOL,
                                    C.TAKEOFF_REACH_S, C.TAKEOFF_TIMEOUT,
                                    takeoff_liftoff_dz=C.TAKEOFF_LIFTOFF_DZ,
-                                   takeoff_climb_timeout=C.takeoff_climb_budget_for(C.TAKEOFF_HEIGHT))
+                                   takeoff_climb_timeout=self.takeoff_climb_timeout)
         self._lock = threading.Lock()
         self._anchor = None
         self._stage_anchor = None
@@ -198,7 +200,7 @@ class HeightControl:
                                       f" ({lo:.3f}, {hi:.3f}) m 内")
         if c.laser_landing and not lo + 0.15 <= c.agl_land_handoff_m < hi - 0.10:
             raise HeightFault("降落交接净空须高于近距盲区至少 0.15 m，并留有远端测距余量")
-        time_warn = c.takeoff_time_warning(C.TAKEOFF_HEIGHT, C.TAKEOFF_REACH_S, C.TAKEOFF_TIMEOUT)
+        time_warn = c.takeoff_time_warning(C.TAKEOFF_HEIGHT, C.TAKEOFF_REACH_S, self.takeoff_climb_timeout)
         if time_warn:
             rospy.logwarn(f"    ⚠️ {time_warn}")
 
@@ -241,7 +243,7 @@ class HeightControl:
                         baseline = sum(heights) / len(heights)
                         target = baseline + C.TAKEOFF_HEIGHT
                         if ((boot is not None and not baseline + boot.agreement_m < boot.max_clearance_m < target)
-                                or not target + c.agl_margin_m < min(hi, c.agl_takeoff_max_m)
+                                or not c.takeoff_fits_clearance(C.TAKEOFF_HEIGHT, hi, baseline_m=baseline)
                                 or not C.TAKEOFF_HEIGHT + c.agl_margin_m < C.MAX_HEIGHT):
                             raise HeightFault("起飞面或激光起飞目标超出装机净空限值或局部 Z 硬顶")
                         self.policy.initialize(estimate, baseline, ground_slant_limits=ground_slant,

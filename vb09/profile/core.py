@@ -782,15 +782,19 @@ def finalize(report, g):
     report["errors"] += e
     report["errors"].extend(height.errors())
     climb_budget = None
+    try:
+        climb_budget = takeoff_climb_budget_for(g["TAKEOFF_HEIGHT"], params=g, vz_max=height.takeoff_vz_max)
+    except (OverflowError, ValueError):
+        report["errors"].append("无法计算起飞爬升预算，请检查 TAKEOFF_CLIMB_MPS 和 TAKEOFF_CLIMB_PAD_S")
     if height.active:
-        if height.agl_takeoff_max_m <= g["TAKEOFF_HEIGHT"] + height.agl_margin_m:
+        if not height.takeoff_fits_clearance(g["TAKEOFF_HEIGHT"], math.inf):
             report["errors"].append("起飞净空上限须高于起飞高度与制动余量之和，并预留装机离地高度")
         if g["TAKEOFF_HEIGHT"] + height.agl_margin_m >= g["MAX_HEIGHT"]:
             report["errors"].append("受保护起飞目标高度与制动余量之和不得达到全局安全硬顶 MAX_HEIGHT")
-        reach_s = g.get("TAKEOFF_REACH_S", 0.5)
-        time_warn = height.takeoff_time_warning(g["TAKEOFF_HEIGHT"], reach_s, g["TAKEOFF_TIMEOUT"])
-        if time_warn:
-            w.append(time_warn)
+        if climb_budget is not None:
+            time_warn = height.takeoff_time_warning(g["TAKEOFF_HEIGHT"], g.get("TAKEOFF_REACH_S", 0.5), climb_budget)
+            if time_warn:
+                w.append(time_warn)
     elif height.agl_takeoff_vz_max is not None:
         w.append("当前未启用主动高度控制，受保护起飞爬升限速不会生效。"
                  "此时由 PX4 位置控制器执行起飞。")
@@ -799,11 +803,6 @@ def finalize(report, g):
         if height.takeoff_max_s < estimated_s:
             w.append(f"起飞最大时间 {height.takeoff_max_s:g} s 低于参考估算 {estimated_s:g} s，"
                      "可能在到达目标高度前超时。")
-    # HeightControl 在未启用保护时也会构造策略，所有模式都须能计算预算。
-    try:
-        climb_budget = takeoff_climb_budget_for(g["TAKEOFF_HEIGHT"], params=g)
-    except (OverflowError, ValueError):
-        report["errors"].append("无法计算起飞爬升预算，请检查 TAKEOFF_CLIMB_MPS 和 TAKEOFF_CLIMB_PAD_S")
     if height.laser_landing and g["MAX_HEIGHT"] / height.agl_vz_max + 2.0 >= g["DESCEND_TIMEOUT"]:
         report["errors"].append("激光降落限速无法在下降超时 DESCEND_TIMEOUT 内覆盖最大高度")
     for x in w:

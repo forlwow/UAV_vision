@@ -228,7 +228,7 @@ class HeightPolicy:
         if error < -2 * self.takeoff_tolerance:
             return self.fault("takeoff_overshoot")
         vz = max(-min(0.20, c.agl_vz_max), min(c.takeoff_vz_max, 2.0 * error))
-        if self._check_reversal(now, 1 if vz > 0.08 else 0, z, height):
+        if self._check_reversal(now, 1 if vz > 0.0 else 0, z, height):
             return self.fault("height_motion_reversed")
         if self._range_stalled(now, height, estimate.velocity[2], vz):
             return self.fault("takeoff_range_stalled")
@@ -284,7 +284,7 @@ class HeightPolicy:
 
     def _range_stalled(self, now, height, measured_vz, command_vz):
         """PX4 已报告上升时，检测净空读数是否停在平台。"""
-        if command_vz <= 0.08:
+        if command_vz <= 0.0:
             self._takeoff_progress = None
             return False
         if self._takeoff_progress is None:

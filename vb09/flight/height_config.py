@@ -74,17 +74,22 @@ class HeightConfig:
     def takeoff_vz_max(self):
         return self.agl_vz_max if self.agl_takeoff_vz_max is None else self.agl_takeoff_vz_max
 
-    def takeoff_time_warning(self, height_m, reach_s, default_limit_s):
-        limit_s = default_limit_s if self.takeoff_max_s is None else self.takeoff_max_s
+    def takeoff_time_warning(self, height_m, reach_s, climb_budget_s):
+        limit_s = climb_budget_s if self.takeoff_max_s is None else self.takeoff_max_s
         minimum_s = height_m / self.takeoff_vz_max + reach_s + 2.0
         if minimum_s >= limit_s:
+            budget = "离地后爬升预算" if self.takeoff_max_s is None else "起飞总时限"
             return (f"受保护起飞限速可能无法在起飞时限内到位。"
                     f"目标升高 {height_m:g} m，爬升限速 {self.takeoff_vz_max:g} m/s，"
-                    f"最低估算时间 {minimum_s:.2f} s，当前校验时限 {limit_s:g} s。")
+                    f"最低估算时间 {minimum_s:.2f} s，{budget} {limit_s:g} s。")
         return None
 
     # 兼容旧调用名
     takeoff_time_error = takeoff_time_warning
+
+    def takeoff_fits_clearance(self, height_m, upper_m, *, baseline_m=0.0):
+        target_with_margin = baseline_m + height_m + self.agl_margin_m
+        return target_with_margin < min(upper_m, self.agl_takeoff_max_m)
 
     def recovery(self):
         """返回恢复边界和修正目标，每对数值按下限、上限排列。"""

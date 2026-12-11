@@ -128,7 +128,7 @@ def phase_takeoff():
         if managed:
             timeout += f"（等待离地最多 {min(C.TAKEOFF_TIMEOUT, total_limit):g} s）"
     elif managed:
-        climb_budget = C.takeoff_climb_budget_for(C.TAKEOFF_HEIGHT)
+        climb_budget = F.height.takeoff_climb_timeout
         timeout = f"等待离地 {C.TAKEOFF_TIMEOUT:g} s + 离地后爬升 {climb_budget:g} s"
         t_end_budget += climb_budget
     speed = f"爬升限速 {F.height.config.takeoff_vz_max:g} m/s。" if managed else ""
