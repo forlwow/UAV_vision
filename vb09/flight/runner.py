@@ -127,23 +127,31 @@ def main():
     if patrol is not None:
         telem_put("patrol", {"state": "preflight"})
     F.phase_ref[0] = "preflight"          # 网页显示用 (safety_monitor 此时还没起)
-    if not preflight(param_get, set_mode, param_pull):
+    if F.height is not None:
+        F.height_log = open(os.path.join(F.log_dir, "height_control.jsonl"), "w", encoding="utf-8")
+    try:
+        preflight_ok = preflight(param_get, set_mode, param_pull)
+    finally:
+        drain_height_log()
+    if not preflight_ok:
+        if F.height_log is not None:
+            F.height_log.close()
+            F.height_log = None
         F.phase_ref[0] = "preflight_failed"
         if patrol is not None:
             telem_put("patrol", {"state": "preflight_failed"})
-        rospy.sleep(0.5)                # 让网页来得及看到"preflight 失败"
+        rospy.logerr(f"起飞前检查未通过，飞机未解锁。日志目录：{F.log_dir}")
+        rospy.sleep(0.5)                # 让网页来得及看到预检失败
         return 1
 
     publish_config(config_pub)          # 原点已确定, 再发一次
-    if F.height is not None:
-        F.height_log = open(os.path.join(F.log_dir, "height_control.jsonl"), "w", encoding="utf-8")
     print_config_summary()
 
     F.setpoint.set_velocity_mode(0.0, 0.0, 0.0, 0.0)
 
     rospy.loginfo("=" * 64)
-    rospy.loginfo(f"Preflight OK. Log dir: {F.log_dir}")
-    rospy.loginfo("2s 后开始。Ctrl+C 中止。")
+    rospy.loginfo(f"起飞前检查通过。日志目录：{F.log_dir}")
+    rospy.loginfo("2 秒后开始。按 Ctrl+C 可中止。")
     rospy.loginfo("=" * 64)
     rospy.sleep(2.0)
 
@@ -240,7 +248,7 @@ def main():
             F.height.fault(str(e))
             F.height.hold_for_handoff(str(e))
         F.exc_reason[0] = str(e)
-        rospy.logerr(f"[height] 锁存保护故障，交还 PX4: {e}")
+        rospy.logerr(f"[高度保护] {e.terminal_message()}。已停止当前阶段，开始处理 PX4 接管。")
 
     except Exception as e:
         rospy.logerr(f"[EXCEPTION] {e}")

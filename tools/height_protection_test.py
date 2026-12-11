@@ -203,6 +203,12 @@ class PolicyTest(unittest.TestCase):
                              (1.0, .54, .57), (1.1, .60, .59), (1.2, .65, .69)):
             self.assertEqual(self.tick(p, t, height, phase="takeoff", z=z).state, "laser_takeoff")
         self.assertEqual(self.tick(p, 1.45, .68, phase="takeoff", z=.72).reason, "height_motion_disagrees")
+        fault = HeightFault(p.decision.reason, p.motion_fault_details)
+        message = fault.terminal_message()
+        self.assertIn("飞控在局部坐标系中估算的竖直位置", message)
+        self.assertIn("下视激光测距的离地高度比本段起点变化 +0.44 m", message)
+        self.assertIn("两路高度变化之差连续超过判定门限 0.25 s", message)
+        self.assertIn("已确认离地", message)
 
     def test_takeoff_climb_deadline_remains_bounded(self):
         p = self.policy(agl_takeoff="激光辅助")
@@ -502,8 +508,11 @@ class FlightIntegrationTest(unittest.TestCase):
         source = GroundClearanceInput(lambda: observation(0, .35, .25), (.18, 4.0), (.12, .14))
         control = HeightControl(HeightConfig(agl_takeoff="激光辅助"), source, lambda _: estimate(z=0))
         with patch.object(height_control, "time", SimpleNamespace(monotonic=clock, sleep=Mock())):
-            with self.assertRaisesRegex(HeightFault, "与装机距离相符"):
+            with self.assertRaisesRegex(HeightFault, "静置激光斜距 0.250 m 超出装机标定范围"):
                 control.preflight(PX4_SETTINGS)
+        record = control.records[-1]
+        self.assertEqual(record["event"], "preflight_failed")
+        self.assertEqual(record["ground_slant_limits"], (.12, .14))
 
     def test_bootstrap_preflight_uses_independent_ground_measurement(self):
         samples = iter(observation(t, .15) for t in (0, .25, .50))

@@ -249,10 +249,10 @@ def preflight_plan(st, age):
 def preflight(param_get, set_mode, param_pull=None):
     patrol = live_route(F.site_report)
     rospy.loginfo("=" * 64)
-    rospy.loginfo("Preflight")
+    rospy.loginfo("起飞前检查（飞机尚未解锁）")
     rospy.loginfo("=" * 64)
 
-    rospy.loginfo("[1/6] MAVROS link...")
+    rospy.loginfo("[1/6] 检查 MAVROS 与 PX4 的连接")
     t_end = rospy.Time.now() + rospy.Duration(5.0)
     state = None
     while rospy.Time.now() < t_end:
@@ -261,11 +261,11 @@ def preflight(param_get, set_mode, param_pull=None):
             break
         rospy.sleep(0.1)
     if state is None or not state.connected:
-        rospy.logerr("    not connected")
+        rospy.logerr("    MAVROS 未连接 PX4，无法核对飞控状态。请检查飞控连接和 MAVROS 节点。")
         return False
     rospy.loginfo(f"    connected  mode={state.mode}  armed={state.armed}")
     if state.armed:
-        rospy.logerr("    already armed")
+        rospy.logerr("    PX4 报告飞机已解锁。请先确认飞机已落地并上锁。")
         return False
     F.start_mode[0] = state.mode
     # 开局就是 OFFBOARD / AUTO.LAND = 上一次运行没正常收尾 (被强杀/断电/崩溃) 留下的,
@@ -313,28 +313,28 @@ def preflight(param_get, set_mode, param_pull=None):
                       f"(≈{bv / C.cell_count[0]:.2f}V/芯)  低压门槛 "
                       f"{C.CELL_MIN_FLY * C.cell_count[0]:.1f}V")
 
-    rospy.loginfo("[2/6] VIO pose (/mavros/local_position/pose)...")
+    rospy.loginfo("[2/6] 检查 PX4 输出的局部位姿（/mavros/local_position/pose）")
     t_end = rospy.Time.now() + rospy.Duration(C.POSE_WAIT_TIMEOUT)
     while rospy.Time.now() < t_end and F.tele.pose is None:
         rospy.sleep(0.1)
     if F.tele.pose is None:
-        rospy.logerr("    no pose. is VINS running?")
+        rospy.logerr("    未收到 PX4 局部位姿。请检查 VINS 与 MAVROS 的定位数据。")
         return False
-    rospy.loginfo("    pose received")
+    rospy.loginfo("    已收到 PX4 局部位姿。")
 
-    rospy.loginfo("[3/6] VINS raw odometry (/vins_estimator/odometry)...")
+    rospy.loginfo("[3/6] 检查 VINS 原始里程计（/vins_estimator/odometry）")
     t_end = rospy.Time.now() + rospy.Duration(3.0)
     while rospy.Time.now() < t_end and F.tele.vins_odom is None:
         rospy.sleep(0.1)
     if F.tele.vins_odom is None:
         if patrol is not None:
-            rospy.logerr("    NO vins_estimator/odometry. 巡逻需要新鲜 VINS 里程计，拒绝起飞。")
+            rospy.logerr("    未收到 VINS 里程计。巡逻预检需要持续更新的定位数据。")
             rospy.logerr("    检查: rostopic list | grep vins")
             return False
-        rospy.logwarn("    NO vins_estimator/odometry. 诊断日志不完整，飞行可继续。")
+        rospy.logwarn("    未收到 VINS 原始里程计。此次诊断日志将缺少 VINS 原始数据。")
         rospy.logwarn("    检查: rostopic list | grep vins")
     else:
-        rospy.loginfo("    vins odometry received")
+        rospy.loginfo("    已收到 VINS 原始里程计。")
 
     # 先确定 origin —— 目标 z 门限需要 INITIAL_Z
     p0 = F.tele.pose.pose.position
@@ -404,9 +404,9 @@ def preflight(param_get, set_mode, param_pull=None):
         if not preflight_plan(st, age):
             return False
 
-    rospy.loginfo(f"[5/6] Static drift ({C.STATIC_CHECK_S}s, "
+    rospy.loginfo(f"[5/6] 检查静置时的位置波动（{C.STATIC_CHECK_S}s, "
                   f"xy_std<{C.STATIC_XY_STD_MAX*100:.0f}cm "
-                  f"z_std<{C.STATIC_Z_STD_MAX*100:.0f}cm)...")
+                  f"z_std<{C.STATIC_Z_STD_MAX*100:.0f}cm）")
     xs, ys, zs, tilts = [], [], [], []
     t_end = rospy.Time.now() + rospy.Duration(C.STATIC_CHECK_S)
     while rospy.Time.now() < t_end:
@@ -416,20 +416,20 @@ def preflight(param_get, set_mode, param_pull=None):
             tilts.append(tilt_deg_from_quat(F.tele.pose.pose.orientation))
         rospy.sleep(0.05)
     if len(xs) < 10:
-        rospy.logerr("    not enough samples")
+        rospy.logerr("    静置位姿样本不足。请检查位姿话题是否持续更新。")
         return False
     if max(tilts) > C.STATIC_TILT_MAX_DEG:
-        rospy.logerr(f"    ground tilt {max(tilts):.1f}deg")
+        rospy.logerr(f"    静置倾角 {max(tilts):.1f}° 超过允许值 {C.STATIC_TILT_MAX_DEG:.1f}°。")
         return False
     xy_std = math.hypot(statistics.stdev(xs), statistics.stdev(ys))
     z_std = statistics.stdev(zs)
     rospy.loginfo(f"    xy_std={xy_std*100:.2f}cm  z_std={z_std*100:.2f}cm  "
                   f"(z peak-to-peak={((max(zs)-min(zs))*100):.1f}cm)")
     if xy_std > C.STATIC_XY_STD_MAX:
-        rospy.logerr(f"    xy_std > {C.STATIC_XY_STD_MAX*100:.1f}cm")
+        rospy.logerr(f"    静置水平位置波动超过 {C.STATIC_XY_STD_MAX*100:.1f} cm。")
         return False
     if z_std > C.STATIC_Z_STD_MAX:
-        rospy.logerr(f"    z_std > {C.STATIC_Z_STD_MAX*100:.1f}cm — check VIO stability")
+        rospy.logerr(f"    PX4 估算高度的静置波动超过 {C.STATIC_Z_STD_MAX*100:.1f} cm。请检查定位状态。")
         return False
 
     rospy.loginfo("[6/6] PX4 参数 (COM_OBL_ACT / MPC_TILTMAX_AIR / MPC_XY_VEL_MAX)...")
@@ -479,7 +479,7 @@ def preflight(param_get, set_mode, param_pull=None):
         try:
             F.height.preflight(vals)
         except HeightFault as e:
-            rospy.logerr(f"    离地保护预检失败: {e}")
+            rospy.logerr(f"    离地高度保护预检未通过。{e.terminal_message()}")
             return False
 
     # origin 重取一次 (静态检查期间可能微动)

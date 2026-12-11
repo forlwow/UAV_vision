@@ -884,7 +884,7 @@ def _die(report, g=None):
         _print_json(report, g, ok=False)
         sys.exit(1)
     print("\n" + "!" * 78)
-    print("现场档案校验不通过 —— **拒绝起飞**（宁可现在尴尬 3 分钟）")
+    print("现场档案校验未通过。请根据以下错误修正档案后重新校验。")
     print("档案来源: %s" % report.get("src"))
     for e in report["errors"]:
         print("  ✗ " + e)

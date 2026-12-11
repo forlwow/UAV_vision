@@ -119,7 +119,7 @@ def phase_takeoff():
     started = time.monotonic()
     set_phase("takeoff")
     target_z = F.INITIAL_Z + C.TAKEOFF_HEIGHT
-    mode = "激光辅助" if laser else ("局部 Z 限速" if managed else "ZHOLD")
+    mode = "激光辅助" if laser else "PX4 估算高度（局部 Z）"
     t_end_budget = C.TAKEOFF_TIMEOUT
     timeout = f"{t_end_budget:g} s"
     if total_limit is not None:
@@ -131,8 +131,9 @@ def phase_takeoff():
         climb_budget = C.takeoff_climb_budget_for(C.TAKEOFF_HEIGHT)
         timeout = f"等待离地 {C.TAKEOFF_TIMEOUT:g} s + 离地后爬升 {climb_budget:g} s"
         t_end_budget += climb_budget
-    rospy.loginfo(f"[takeoff] {mode} xy=origin z={target_z:.2f} "
-                  f"(dz=+{C.TAKEOFF_HEIGHT}) timeout={timeout}")
+    speed = f"爬升限速 {F.height.config.takeoff_vz_max:g} m/s。" if managed else ""
+    rospy.loginfo(f"[起飞] 以{mode}为高度参照，在起飞点上方升高 {C.TAKEOFF_HEIGHT:g} m。"
+                  f"{speed}{timeout}。")
     if not managed:
         F.setpoint.set_zhold_mode(F.INITIAL_X, F.INITIAL_Y, target_z, F.INITIAL_YAW, 0.0, 0.0)
 
@@ -154,19 +155,18 @@ def phase_takeoff():
                 return target_z
             if managed and not F.in_air[0] and F.height.takeoff_lifted():
                 F.in_air[0] = True
-                rospy.logwarn("[takeoff] LIFTOFF DETECTED by ground clearance")
+                rospy.loginfo("[起飞] 测得的离地高度已持续增加，确认离地。")
             zf = F.tele.z_filtered()
             if zf is not None:
                 dz = zf - F.INITIAL_Z
                 if not managed and not F.in_air[0] and dz > C.TAKEOFF_LIFTOFF_DZ:
                     F.in_air[0] = True
-                    rospy.logwarn(f"[takeoff] LIFTOFF DETECTED at dz={dz:.2f}")
+                    rospy.loginfo(f"[起飞] PX4 估算升高 {dz:+.2f} m，确认离地。")
 
                 if not managed and abs(zf - target_z) < C.TAKEOFF_REACH_TOL:
                     reach_count += 1
                     if reach_count >= reach_frames_target:
-                        rospy.loginfo(f"[takeoff] REACHED z={zf:.2f} "
-                                      f"(target {target_z:.2f})")
+                        rospy.loginfo(f"[起飞] 已到达目标高度，PX4 估算升高 {dz:+.2f} m。")
                         return target_z
                 else:
                     reach_count = 0
@@ -175,19 +175,16 @@ def phase_takeoff():
                     px, py = F.tele.xy()
                     v = F.tele.velocity.twist.linear if F.tele.velocity else None
                     dx, dy = px - F.INITIAL_X, py - F.INITIAL_Y
+                    status = f"    水平偏移 X {dx:+.2f} / Y {dy:+.2f} m，PX4 估算升高 {dz:+.2f} m"
                     if managed:
                         obs = F.height.observe(allow_ground_baseline=not F.in_air[0])
-                        agl = f"{obs.clearance_m:.2f}m" if obs.valid else obs.reason
-                        log_progress(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) agl={agl}"
-                                     + (f" v=({v.x:+.2f},{v.y:+.2f},{v.z:+.2f})" if v else ""))
-                    elif v:
-                        log_progress(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) "
-                                     f"v=({v.x:+.2f},{v.y:+.2f},{v.z:+.2f}) "
-                                     f"err_z={target_z-zf:+.2f} "
-                                     f"reach_cnt={reach_count}")
+                        status += (f"，激光离地高度 {obs.clearance_m:.2f} m" if obs.valid
+                                   else f"，激光测距不可用（{obs.reason}）")
                     else:
-                        log_progress(f"    d=({dx:+.2f},{dy:+.2f},{dz:+.2f}) "
-                                     f"reach_cnt={reach_count}")
+                        status += f"，目标高度剩余 {target_z-zf:+.2f} m"
+                    if v is not None:
+                        status += f"，PX4 估算竖直速度 {v.z:+.2f} m/s"
+                    log_progress(status)
                     t_log = rospy.Time.now()
             if managed:
                 decision = F.height.decision()
@@ -196,7 +193,7 @@ def phase_takeoff():
                     x, y = F.tele.xy()
                     F.setpoint.set_zhold_mode(x, y, z, F.INITIAL_YAW)
                     F.in_air[0] = True
-                    rospy.loginfo(f"[takeoff] {mode}起飞到位 z={z:.2f}")
+                    rospy.loginfo(f"[起飞] {mode}起飞已到达目标高度。")
                     return z
             rate.sleep()
 
@@ -207,9 +204,9 @@ def phase_takeoff():
     zf = F.tele.z_filtered()
     dz_final = (zf - F.INITIAL_Z) if zf is not None else 0.0
     if F.in_air[0]:
-        rospy.logwarn(f"[takeoff] TIMEOUT but in air at dz={dz_final:+.2f}")
+        rospy.logwarn(f"[起飞] 自动预算已用尽，已确认离地，PX4 估算升高 {dz_final:+.2f} m。")
         return target_z
-    rospy.logerr(f"[takeoff] TIMEOUT without liftoff (dz={dz_final:+.2f})")
+    rospy.logerr(f"[起飞] 等待离地超时，PX4 估算升高 {dz_final:+.2f} m，尚未确认离地。")
     raise RuntimeError("takeoff timeout without liftoff")
 
 

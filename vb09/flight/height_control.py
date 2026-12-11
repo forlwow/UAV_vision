@@ -22,7 +22,50 @@ PX4_HEIGHT_PARAMS = ("EKF2_HGT_MODE", "EKF2_RNG_AID", "MPC_ALT_MODE", "COM_OBL_R
 
 
 class HeightFault(RuntimeError):
-    pass
+    def __init__(self, reason, comparison=None):
+        super().__init__(reason)
+        self.comparison = comparison
+
+    def terminal_message(self):
+        reason = str(self)
+        descriptions = {
+            "takeoff_no_liftoff": "等待离地超时。未在等待时限内检测到可靠的离地信号",
+            "protected_takeoff_timeout": "起飞阶段超时。请检查离地后的实际爬升速度和目标高度",
+            "takeoff_total_timeout": "起飞总时限已到，飞机尚未达到目标高度",
+            "takeoff_range_stalled": "飞控报告飞机正在上升，但测得的离地高度没有相应增加",
+            "takeoff_baseline_changed": "起飞前测距读数与预检时记录的地面基准不一致",
+            "takeoff_range_acquire_timeout": "离地后未在时限内取得经验证的激光测距数据",
+            "takeoff_upper_limit": "当前离地高度与按上升速度估算的制动距离已触及起飞净空上限",
+            "local_z_ceiling_margin": "PX4 估算高度已进入飞行高度上限的制动余量区",
+            "takeoff_overshoot": "实际升高量已超出目标起飞高度的允许误差",
+            "estimate_invalid": "PX4 输出的位置或速度估计当前不可用",
+            "height_motion_disagrees": "PX4 估算高度与测距高度的变化不一致",
+            "height_motion_reversed": "至少一路高度变化与当前指令方向相反",
+            "laser_landing_timeout": "激光辅助降落未在时限内达到交接条件",
+        }
+        summary = descriptions.get(reason, reason)
+        if reason.startswith("range_"):
+            summary = f"当前阶段需要的离地测距数据不可用（测距状态：{reason[6:]}）"
+        if not self.comparison:
+            return f"{summary}（{reason}）" if summary != reason else summary
+        d = self.comparison
+        sensor = "独立近距参考" if d["independent_range"] else "下视激光测距"
+        parts = [
+            summary,
+            f"PX4 估算高度（局部 Z，飞控在局部坐标系中估算的竖直位置）"
+            f"比本段起点变化 {d['estimated_height_change_m']:+.2f} m",
+            f"{sensor}的离地高度比本段起点变化 {d['range_height_change_m']:+.2f} m",
+        ]
+        if d["trigger"] != "reversed":
+            parts.append(f"两路高度变化之差为 {d['difference_m']:.2f} m，"
+                         f"本次判定门限为 {d['limit_m']:.2f} m")
+            if d["trigger"] == "sustained":
+                parts.append(f"两路高度变化之差连续超过判定门限 {d['over_limit_s']:.2f} s")
+            else:
+                parts.append("本次观测已满足立即触发条件")
+        if d["takeoff_lifted"] is not None:
+            parts.append("已确认离地" if d["takeoff_lifted"] else "尚未确认离地")
+        return "。".join(parts) + f"（{reason}）"
 
 
 class RestartMission(Exception):
@@ -103,6 +146,17 @@ class HeightControl:
 
     def preflight(self, vals):
         self.px4 = {k: vals.get(k) for k in (*PX4_HEIGHT_PARAMS, "COM_OBL_ACT")}
+        try:
+            self._check_preflight(vals)
+        except HeightFault as error:
+            self.records.append({
+                "event": "preflight_failed", "stamp": _finite(rospy.Time.now().to_sec()),
+                "reason": str(error), "config": asdict(self.config), "px4_preflight": dict(self.px4),
+                "control_limits": self.limits, "ground_slant_limits": self.ground_slant_limits,
+            })
+            raise
+
+    def _check_preflight(self, vals):
         c = self.config
         if not c.active:
             self.records.append({
@@ -117,7 +171,10 @@ class HeightControl:
             raise HeightFault("; ".join(errors))
         if (vals.get("EKF2_HGT_MODE") not in (0, 1, 3) or vals.get("EKF2_RNG_AID") != 0
                 or vals.get("MPC_ALT_MODE") != 0):
-            raise HeightFault("PX4 高度参照未与测距解耦，检查 EKF2_HGT_MODE、EKF2_RNG_AID、MPC_ALT_MODE")
+            raise HeightFault("离地保护需要 PX4 高度估计与下视测距相互独立。"
+                              f"当前 EKF2_HGT_MODE={vals.get('EKF2_HGT_MODE')}，"
+                              f"EKF2_RNG_AID={vals.get('EKF2_RNG_AID')}，"
+                              f"MPC_ALT_MODE={vals.get('MPC_ALT_MODE')}")
         expected_source = PX4_HEIGHT_SOURCES.get(c.agl_px4_height_source)
         if expected_source is not None and vals.get("EKF2_HGT_MODE") != expected_source:
             raise HeightFault(f"PX4 主高度源与档案期望的 {c.agl_px4_height_source} 不一致")
@@ -160,6 +217,7 @@ class HeightControl:
                 raise HeightFault("盲区接入的速度、净空包络或超时与起飞配置不相容")
 
         samples = deque()
+        obs = estimate = None
         reset_count = None
         end = time.monotonic() + max(4.0, c.agl_stable_s * 2.0)
         while time.monotonic() < end and not rospy.is_shutdown():
@@ -198,7 +256,21 @@ class HeightControl:
                         })
                         return
             time.sleep(0.02)
-        raise HeightFault("预检未取得与装机距离相符的稳定净空、可信位姿与速度")
+        if obs is None:
+            detail = "未采集到静置测距样本"
+        elif not obs.valid:
+            detail = f"下视测距样本无效（测距状态：{obs.reason}）"
+        elif boot is None and not range_in_window_m(obs.slant_m, *ground_slant):
+            detail = (f"静置激光斜距 {obs.slant_m:.3f} m 超出装机标定范围 "
+                      f"{ground_slant[0]:.3f}–{ground_slant[1]:.3f} m")
+        elif not estimate.valid:
+            detail = "PX4 输出的位置或速度估计不可用"
+        elif not estimate.settled:
+            detail = (f"机体尚未稳定，PX4 估算竖直速度 {estimate.velocity[2]:+.2f} m/s，"
+                      f"倾角 {estimate.tilt_deg:.1f}°")
+        else:
+            detail = f"静置测距未满足连续 {c.agl_stable_s:g} s 的稳定采样要求"
+        raise HeightFault(f"预检未取得与装机距离相符的稳定净空、可信位姿与速度。{detail}。")
 
     def prepare_stage(self, anchor):
         with self._lock:
@@ -216,7 +288,7 @@ class HeightControl:
         with self._lock:
             decision = self.policy.decision
             if decision.state == "fault":
-                raise HeightFault(decision.reason)
+                raise HeightFault(decision.reason, self.policy.motion_fault_details)
             return decision
 
     def hold_for_handoff(self, reason):
@@ -300,6 +372,8 @@ class HeightControl:
                            "handoff": self._handoff, "requested": request_packet, "effective": self.effective}
             if reference is not None:
                 self.latest["bootstrap_reference"] = asdict(reference)
+            if decision.state == "fault" and self.policy.motion_fault_details is not None:
+                self.latest["height_comparison"] = self.policy.motion_fault_details
             self.records.append(self.latest)
 
     def telemetry(self):

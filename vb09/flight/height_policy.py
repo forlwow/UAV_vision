@@ -66,6 +66,7 @@ class HeightPolicy:
         self._liftoff_sample = None
         self._lifted_at = None
         self._takeoff_disagreement_since = None
+        self.motion_fault_details = None
         self._sensor_floor = None
         self._sensor_slant_min = None
 
@@ -192,7 +193,7 @@ class HeightPolicy:
                 return self.fault("takeoff_range_acquire_timeout")
             if height + upward ** 2 >= boot.max_clearance_m:
                 return self.fault("takeoff_bootstrap_ceiling")
-            fault = self._motion_fault(1, z, height)
+            fault = self._motion_fault(1, z, height, independent_range=True)
             if fault is not None:
                 return self.fault(fault)
             # 两路须同时有效。独立参考先证明已越过主测距的装机近端，再校验主测距。
@@ -247,23 +248,39 @@ class HeightPolicy:
             if now - since >= _LIFTOFF_CONFIRM_S and obs.stamp_s - stamp >= _LIFTOFF_CONFIRM_S:
                 self._lifted_at = now
 
-    def _motion_fault(self, direction, z, height, *, now=None):
+    def _motion_fault(self, direction, z, height, *, now=None, independent_range=False):
         start_z, start_height = self._assist_reference
         dz, dh = z - start_z, height - start_height
-        if direction * dz < -0.10 or direction * dh < (-0.10 if direction > 0 else -0.15):
-            return "height_motion_reversed"
         disagreement = abs(dz - dh)
         tolerance = max(0.25, 0.20 * max(abs(dz), abs(dh)))
-        if disagreement <= tolerance:
+        over_limit_s = None
+        reason = "height_motion_disagrees"
+        if direction * dz < -0.10 or direction * dh < (-0.10 if direction > 0 else -0.15):
+            reason = "height_motion_reversed"
+            trigger = "reversed"
+        elif disagreement <= tolerance:
             self._takeoff_disagreement_since = None
             return None
-        if now is None or disagreement >= 2.0 * tolerance:
-            return "height_motion_disagrees"
-        if self._takeoff_disagreement_since is None:
-            self._takeoff_disagreement_since = now
-        elif now - self._takeoff_disagreement_since >= _TAKEOFF_DISAGREEMENT_S:
-            return "height_motion_disagrees"
-        return None
+        elif now is None:
+            trigger = "single_sample"
+        elif disagreement >= 2.0 * tolerance:
+            trigger = "immediate"
+            tolerance *= 2.0
+        else:
+            if self._takeoff_disagreement_since is None:
+                self._takeoff_disagreement_since = now
+            over_limit_s = now - self._takeoff_disagreement_since
+            if over_limit_s < _TAKEOFF_DISAGREEMENT_S:
+                return None
+            trigger = "sustained"
+        self.motion_fault_details = {
+            "reason": reason, "trigger": trigger,
+            "estimated_height_change_m": dz, "range_height_change_m": dh,
+            "difference_m": disagreement, "limit_m": tolerance, "over_limit_s": over_limit_s,
+            "independent_range": independent_range,
+            "takeoff_lifted": self.takeoff_lifted if direction > 0 else None,
+        }
+        return reason
 
     def _range_stalled(self, now, height, measured_vz, command_vz):
         """PX4 已报告上升时，检测净空读数是否停在平台。"""
