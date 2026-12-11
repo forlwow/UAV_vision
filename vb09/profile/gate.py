@@ -450,7 +450,7 @@ def target_support(kind):
     return {k: (v if isinstance(v, tuple) else (v, "")) for k, v in m.items()}
 
 
-def _check_gate(g, *, protected_takeoff=False):
+def _check_gate(g, *, protected_takeoff=False, patrol_mode=False):
     """穿环 (stage12)。场地/机体在起飞后按环的实际位置再算一次 (stage12 的 PLAN 段),
     这里只查"正对进入"时就放不下的情况, 和与飞控/安全线的配合。"""
     E, W = [], []
@@ -501,7 +501,7 @@ def _check_gate(g, *, protected_takeoff=False):
         W.append("GATE_ALLOW_SIM_DRIVE=True —— 标了 sim 的识别结果也能驱动冲刺！只在台架测试时用")
     if get("GATE_SHADOW"):
         W.append("GATE_SHADOW=True: 影子模式 —— 识别、锁定、规划照做, 不摆位、不冲刺; 做完回手动段 (可换位置再 T), L 降落")
-    elif mode == "dock":
+    elif mode == "dock" and not patrol_mode:
         dd = get("GATE_DOCK_D_STOP") or 0.0
         W.append("停靠模式 (mode = 停靠): 识别 → 飞到目标前 %.2f m%s 停住对正 → 悬停 %.0f s 记录检测 → 回手动段; 不冲刺"
                  % (get("GATE_DOCK_D") or 0.0, "" if dd > 0 else " (自动)", get("GATE_DOCK_HOLD_S") or 0.0))
@@ -614,7 +614,12 @@ def _gate_lines(g, d):
     L = []
     mi = d.get("mode") or {}
     act = set(mi.get("sections") or _ms.SECTIONS)
-    if mi:
+    route = d.get("patrol")
+    if route:
+        L.append("模式          红点搜索巡逻，确认后在当前航点原位悬停")
+        L.append(f"扫描          转速 {route['turn_rate_deg_s']:g} °/s  默认停留 {route['dwell_s']:g} s  "
+                 f"确认时限 {route['review_timeout_s']:g} s  确认后悬停 {route['confirm_hover_s']:g} s")
+    elif mi:
         L.append("模式          %s —— %s" % (mi.get("label"), _ms.MODE_SPECS.get(mi.get("key"), {}).get("desc", "")))
     else:
         L.append("任务          穿环 (模式见下面 开关 / 档案 mode)")
@@ -630,7 +635,7 @@ def _gate_lines(g, d):
         L.append("机体          机头 %.2f m  机尾 %.2f m  半宽 %.2f m  → 瞄点离环心 ≤ %.2f m"
                  % (st.get("L_F"), st.get("L_R"), st.get("W_HALF"), gt.get("r_safe", float("nan"))))
     dk = d.get("dock")
-    if dk:
+    if dk and not route:
         L.append("停靠          目标前 %.2f m%s  悬停 %.0f s" % (dk["d"], " (自动)" if dk.get("d_auto") else "",
                                                         dk.get("hold") or 0.0))
         if dk.get("z_scan"):

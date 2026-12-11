@@ -3,10 +3,12 @@
 
 import ast
 import math
+import os
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "sim" / "stubs"), str(ROOT)]
@@ -18,7 +20,7 @@ from nav_msgs.msg import Odometry
 
 from vb09.flight import config as C
 from vb09.flight.ctx import F
-from vb09.flight.devices import Telemetry
+from vb09.flight.devices import KeyReader, Telemetry
 from vb09.flight.height_policy import Estimate
 from vb09.flight.steps import patrol as patrol_step
 from vb09.flight.steps.base import StepFail
@@ -95,6 +97,96 @@ class PatrolLiveTest(unittest.TestCase):
     def setUp(self):
         F.land_flag.clear()
         F.land_reason[0] = None
+
+    def test_review_words_do_not_generate_movement_and_safety_keys_still_pass(self):
+        reader_fd, writer_fd = os.pipe()
+        try:
+            with patch("sys.stdin", SimpleNamespace(fileno=lambda: reader_fd)):
+                keys = KeyReader()
+            keys.begin_review()
+            os.write(writer_fd, b"y")
+            self.assertEqual(keys.poll()[:2], (None, set()))
+            os.write(writer_fd, b"es\n")
+            self.assertEqual(keys.poll()[:2], (None, {"review_yes"}))
+            os.write(writer_fd, b"yess\x7f\nno\nxlm")
+            self.assertEqual(keys.poll()[:2], (None, {"review_yes", "review_no", "x", "l", "m"}))
+            keys.end_review()
+            os.write(writer_fd, b"st")
+            self.assertEqual(keys.poll()[:2], ("s", {"t"}))
+        finally:
+            os.close(writer_fd)
+            os.close(reader_fd)
+
+    def test_patrol_exits_scan_early_and_confirms_or_continues(self):
+        goal = (1.0, 0.0, 1.5)
+        route = {"speed_mps": 0.5, "turn_rate_deg_s": 30.0, "confirm_hover_s": 2.0,
+                 "outbound": [
+                     {"id": "A", "x_m": 0., "y_m": 0., "z_m": 1.5},
+                     {"id": "P1", "x_m": 1., "y_m": 0., "z_m": 1.5, "scan_step_deg": 90, "dwell_s": 2.0},
+                     {"id": "P2", "x_m": 2., "y_m": 0., "z_m": 1.5, "scan_step_deg": 90, "dwell_s": 0.5},
+                 ]}
+        for response in ("yes", "no", "timeout", "expired"):
+            with self.subTest(response=response):
+                clock = _StepClock(dt=0.05)
+                position = [0., 0., 1.5]
+                review_start = []
+                reviewed_holds = []
+                clock_marks = []
+                ctx = _FakeCtx((0., 0., 0.), clock, lambda: (None, float("inf")))
+                ctx.keys = Mock()
+                ctx.flags = set()
+
+                def hold(point):
+                    position[:] = point
+                    ctx.holds.append(tuple(point))
+                    if ctx.segs[-1][0] in ("patrol_review", "patrol_confirmed_hover"):
+                        reviewed_holds.append(tuple(point))
+
+                def tick():
+                    dt = clock.step()
+                    ctx.flags = set()
+                    if ctx.segs and ctx.segs[-1][0] == "patrol_review":
+                        if not review_start:
+                            review_start.append(clock.t)
+                        if clock.t - review_start[0] > 0.2 and response != "timeout":
+                            ctx.flags = {"review_no" if response == "no" else "review_yes"}
+                    return dt
+
+                def latest():
+                    if (tuple(position) != goal or ctx.segs[-1][0] not in ("patrol_scan", "patrol_review")
+                            or (response == "expired" and review_start)):
+                        return None, float("inf")
+                    if not clock_marks:
+                        clock_marks.append(clock.t)
+                    return {"t": clock.t, "pose": "ok", "cands": [
+                        {"id": 7, "hits": 4, "score": 0.9, "n_st": 3, "age": 0.0},
+                    ]}, 0.0
+
+                ctx.hold, ctx.tick = hold, tick
+                ctx.gate_in = _FakeGateIn(latest)
+                step = patrol_step.PatrolObserve(route, reset_count=0, heading=0.0)
+                with patch.object(rospy.Time, "now", side_effect=clock.now), \
+                        patch.object(patrol_step, "navigation_estimate",
+                                     side_effect=lambda _: Estimate(tuple(position), (0., 0., 0.), ctx.yaw_sp, 0., True, 0)), \
+                        patch.object(patrol_step, "time", SimpleNamespace(monotonic=lambda: clock.t)), \
+                        patch.object(patrol_step, "telem_put") as telemetry:
+                    step.run(ctx, None)
+                self.assertLess(review_start[0] - clock_marks[0], 0.2)
+                ctx.keys.begin_review.assert_called_once()
+                ctx.keys.end_review.assert_called_once()
+                self.assertTrue(reviewed_holds)
+                self.assertEqual(set(reviewed_holds), {goal})
+                if response == "yes":
+                    self.assertIn("patrol_confirmed_hover", [name for name, _ in ctx.segs])
+                    self.assertLessEqual(max(p[0] for p in ctx.holds), goal[0])
+                else:
+                    self.assertNotIn("patrol_confirmed_hover", [name for name, _ in ctx.segs])
+                    self.assertAlmostEqual(max(p[0] for p in ctx.holds), 2.0)
+                if response == "timeout":
+                    states = [call.args[1] for call in telemetry.call_args_list]
+                    self.assertIn(0, [v.get("remaining_s") for v in states])
+                self.assertEqual(ctx.holds[-1], (0.0, 0.0, 1.5))
+                self.assertFalse(F.land_flag.is_set())
 
     def test_navigation_estimate_tolerates_thread_skew_and_rejects_stale_or_future(self):
         t_now = 200.0

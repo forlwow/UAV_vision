@@ -743,9 +743,9 @@ def _check_safety(g, E, rules=None):
             E.append("安全项 %s=%s 不满足 %s [%s]：%s" % (p, _fmt(v), lim_s, kind, why))
 
 
-def check_effective(g, *, protected_takeoff=False):
+def check_effective(g, *, protected_takeoff=False, patrol_mode=False):
     """返回 (errors, warnings)。g = 飞行脚本的全局（含派生量）。"""
-    return _g._check_gate(g, protected_takeoff=protected_takeoff)
+    return _g._check_gate(g, protected_takeoff=protected_takeoff, patrol_mode=patrol_mode)
 
 
 def derived_snapshot(g):
@@ -775,7 +775,7 @@ def finalize(report, g):
     """
     height = HeightConfig.from_knobs(report["knobs"])
     try:
-        e, w = check_effective(g, protected_takeoff=height.active)
+        e, w = check_effective(g, protected_takeoff=height.active, patrol_mode="patrol_plan" in report)
     except Exception as ex:          # 校验自己出错 = 无法证明安全 = 拒绝起飞
         e, w = ["校验过程出错 (%s: %s) —— 两个文件版本不配套, 或参数值异常"
                 % (type(ex).__name__, ex)], []
@@ -835,7 +835,7 @@ def finalize(report, g):
                 report["lines"].extend(_patrol.summary_lines(route))
                 if report.get("patrol_live"):
                     report["errors"].extend(_patrol.live_errors(route, g))
-                    report["lines"].append("巡逻实飞模式为定点扫视和原路回收，红点仅用于观察记录")
+                    report["lines"].append("巡逻发现红点后原位等待终端确认。确认后原位悬停，再沿已飞航线回收。")
     if report["errors"]:
         _die(report, g)
     if report["dry_run"]:

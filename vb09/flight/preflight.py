@@ -20,7 +20,7 @@ from vb09.flight.ctx import F
 from vb09.flight.ctx import _f, cells_from_voltage, telem_put
 from vb09.flight.devices import _flush_stdin, tilt_deg_from_quat, yaw_from_quat
 from vb09.flight.height_control import HeightFault, PX4_HEIGHT_PARAMS
-from vb09.profile.patrol import live_route
+from vb09.profile.patrol import live_route, summary_lines as patrol_summary_lines
 
 
 # =============================================================================
@@ -37,6 +37,14 @@ def print_config_summary():
     """arm 之前把生效参数念一遍。让程序自己把最终状态报出来, 比靠人读注释可靠。"""
     L = rospy.loginfo
     W = rospy.logwarn
+    route = live_route(F.site_report)
+    if route:
+        L("红点搜索巡逻配置")
+        for line in patrol_summary_lines(route):
+            L("  " + line)
+        for warning in F.site_report.get("warnings", ()):
+            W("  " + warning)
+        return
     dash = _ms.uses(C.MISSION_MODE, "dash")       # 2026-11-06: 不冲刺的模式不念冲刺参数, 也不说"会冲刺"
     pv = gp.static_preview(gp.params_from_globals(vars(C))) if dash else {}
     spec = _ms.MODE_SPECS.get(C.MISSION_MODE, {})

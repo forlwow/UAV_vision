@@ -258,7 +258,9 @@
           <label data-patrol-site-heading hidden>起飞点指向参考点的角度（ENU °）<input data-plan="site_yaw_enu_deg" type="number" step="any" placeholder="东 0°，北 90°" aria-describedby="patrol-axes"></label>
           <label>速度上限（m/s）<input data-plan="speed_mps" type="number" step="any"></label>
           <label>扫描步长<select data-plan="scan_step_deg"><option value="">全局默认</option><option value="45">45°</option><option value="90">90°</option></select></label>
-          <label>停留（s）<input data-plan="dwell_s" type="number" step="any"></label>
+          <label>转动搜索速度（°/s）<input data-plan="turn_rate_deg_s" type="number" step="any" placeholder="按档案偏航上限"></label>
+          <label>每档稳定后停留（s）<input data-plan="dwell_s" type="number" step="any"></label>
+          <label>确认后原位悬停（s）<input data-plan="confirm_hover_s" type="number" step="any"></label>
         </div>
         <details data-patrol-site-heading hidden>
           <summary>用地面参考点计算方向</summary>
@@ -270,13 +272,13 @@
           </div>
         </details>
         <details>
-          <summary>观察参数</summary>
+          <summary>离线演练参数</summary>
           <div class="patrol-options">
-            <label>偏航速率（°/s）<input data-plan="turn_rate_deg_s" type="number" step="any" placeholder="按档案偏航上限"></label>
             <label>预演待选超时（s）<input data-plan="select_timeout_s" type="number" step="any"></label>
             <label class="patrol-toggle"><input data-patrol-manual type="checkbox"> 预演中人工结束待选</label>
           </div>
         </details>
+        <p class="small muted" data-patrol-review-note></p>
         <div class="patrol-map-head row">
           <span class="small muted">点击添加观察航点，拖点调整位置</span>
           <div class="row">

@@ -215,7 +215,8 @@ class PatrolPreviewTest(unittest.TestCase):
         self.assertEqual(code, 200)
         checked = subprocess.run(saved["patrol_check_command"], shell=True, capture_output=True, text=True, timeout=10)
         self.assertEqual(checked.returncode, 0, checked.stdout)
-        self.assertIn("原路回收", checked.stdout)
+        self.assertIn("原位等待终端确认", checked.stdout)
+        self.assertNotIn("飞到目标前", checked.stdout)
         code, result = self.terminal("live_route", "--patrol-live", "--dry-run", "--set", "VISION_LOST_ENABLE=False")
         self.assertEqual(code, 1)
         self.assertIn("VISION_LOST_ENABLE", " ".join(result["errors"]))
@@ -298,7 +299,7 @@ class PatrolPreviewTest(unittest.TestCase):
                 first_scan = [e["yaw_deg"] for e in events if e["phase"] == "observe" and e["waypoint"] == "P1"]
                 self.assertEqual(first_scan, [170, 215, 260, 305, 350, 35, 80, 125])
                 self.assertEqual(len([e for e in events if e["phase"] == "observe" and e["waypoint"] == "P2"]), 4)
-                self.assertEqual([e["decision"] for e in events if e["phase"] == "review"], ["confirm"] * len(coords))
+                self.assertFalse(any(e["phase"] == "review" for e in events))
 
     def test_obstructions_and_missing_terrain_stop_rehearsal_before_takeoff(self):
         route = self.save_rehearsal("blocked_terrain", [(6, 0, 1.5)])
@@ -323,6 +324,22 @@ class PatrolPreviewTest(unittest.TestCase):
         self.assertEqual([e["waypoint"] for e in events if e["phase"] == "outbound"], ["P1"])
         self.assertEqual([e["waypoint"] for e in events if e["phase"] == "return"], ["A"])
         self.assertEqual([e["decision"] for e in events if e["phase"] == "review"], ["return"])
+
+    def test_scan_parameters_round_trip_and_rehearse_operator_confirmation(self):
+        route = self.save_rehearsal("confirmed_hover", [(2, 0, 1.5), (3, 0, 1.6)],
+                                    turn_rate_deg_s=12, dwell_s=0.5, confirm_hover_s=4.0)
+        self.assertEqual(route["turn_rate_deg_s"], 12)
+        self.assertEqual(route["waypoints"][0]["dwell_s"], 0.5)
+        self.assertEqual(route["review_timeout_s"], 30)
+        result = rehearse(route, TERRAINS["flat"], {"P1": "confirm"})
+        events = result["events"]
+        hover = next(e for e in events if e["phase"] == "confirmed_hover")
+        self.assertEqual((hover["waypoint"], hover["duration_s"]), ("P1", 4.0))
+        self.assertFalse(any(e.get("waypoint") == "P2" for e in events))
+        bad_plan = {**PLAN, "dwell_s": 0.49}
+        _, bad = self.request("/api/preview", {"knobs": KNOBS, "patrol": {"enabled": True, "plan": bad_plan}})
+        self.assertFalse(bad["ok"])
+        self.assertIn("dwell_s", " ".join(bad["errors"]))
 
     def test_rehearsal_respects_review_wait(self):
         route = self.save_rehearsal("review_timing", [(2, 0, 1.5), (3, 0, 1.6)])

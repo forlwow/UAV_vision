@@ -579,7 +579,7 @@ def run_mission(z_hold, steps, patrol=None):
             rospy.logwarn(f"[gate] 键盘不可用 ({e})")
             run.keys = None
     if patrol is not None:
-        rospy.loginfo("[patrol] T = 开始巡逻 | M 或方向键 = 回手动 | L = 降落")
+        rospy.loginfo("[巡逻] T 开始巡逻。发现红点后，输入 yes 或 no 并回车。M 回手动，L 降落。")
     else:
         rospy.loginfo("[gate] 键盘: 手动段 WASD/RF/QE/空格 + T = 开始 | 冲刺前 M 或方向键 = 回手动段 | "
                   "G = 确认冲刺 | L = 降落 | X = 停桨")

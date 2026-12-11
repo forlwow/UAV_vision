@@ -137,7 +137,9 @@ def rehearse(route, terrain, decisions=None):
         visited.append(point)
         timeline.observe(point, arrival_yaw, rate)
 
-        decision = decisions.get(point["id"], "confirm")
+        decision = decisions.get(point["id"])
+        if decision is None:
+            continue
         if decision not in DECISIONS:
             raise ValueError(f"未知的演练确认事件 {decision!r}")
         window = route["select_timeout_s"]
@@ -146,6 +148,9 @@ def rehearse(route, terrain, decisions=None):
             return {"result": "waiting_for_review", "legs": legs, "events": timeline.events}
         timeline.record("review", window if decision == "timeout" else 0.0,
                         waypoint=point["id"], decision=decision)
+        if decision == "confirm":
+            timeline.record("confirmed_hover", route["confirm_hover_s"], waypoint=point["id"])
+            break
         if decision == "return":
             break
 

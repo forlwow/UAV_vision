@@ -2,6 +2,7 @@
 """按预先校验的航线从 A 出发、定点观察、原路回收。"""
 from collections import deque
 import math
+import time
 
 import rospy
 
@@ -10,6 +11,7 @@ from vb09.flight import config as C
 from vb09.flight.ctx import F, request_land, telem_put
 from vb09.flight.steps.base import Step, StepFail
 from vb09.flight.terminal_output import log_progress
+from vb09.profile.patrol import REVIEW_TIMEOUT_S, SCHEMA
 
 
 XY_TOL = 0.25
@@ -47,6 +49,7 @@ class PatrolObserve(Step):
         self.takeoff_z = takeoff_z
         self.max_speed = route["speed_mps"]
         self.yaw_rate = math.radians(route["turn_rate_deg_s"])
+        self.confirm_hover_s = route.get("confirm_hover_s", SCHEMA["defaults"]["confirm_hover_s"])
 
     def _tick(self, ctx):
         dt = ctx.tick()
@@ -101,7 +104,7 @@ class PatrolObserve(Step):
                 ctx.t_log = now
                 log_progress(f"    [patrol] {waypoint_id} 剩余 {vnorm(vsub(goal, est.position)):.2f} m")
 
-    def _look(self, ctx, goal, yaw, dwell_s):
+    def _look(self, ctx, goal, yaw, dwell_s, *, reviewed_tracks=None):
         end = rospy.Time.now().to_sec() + abs(wrap_pi(yaw - ctx.yaw_sp)) / self.yaw_rate + C.GATE_REPO_TIMEOUT + dwell_s
         yaw_tol = math.radians(C.GATE_YAW_TOL_DEG)
         yaw_rate_max = math.radians(YAW_STILL_RATE_DEG)
@@ -148,7 +151,7 @@ class PatrolObserve(Step):
                 if began is not None:
                     dwell_done += dt
                     self._observe(ctx, now, began, stamps, tracks, excluded)
-                    if dwell_done >= dwell_s:
+                    if dwell_done >= dwell_s or (reviewed_tracks is not None and tracks - reviewed_tracks):
                         return len(stamps), sorted(tracks)
             elif settle_s > 0.0 or began is not None:
                 if unsteady_since is None:
@@ -185,21 +188,80 @@ class PatrolObserve(Step):
                 if updated_t >= began and not any(t0 <= updated_t < t1 for t0, t1 in excluded):
                     tracks.add(track_id)
 
+    def _tick_hold(self, ctx, goal):
+        now, _, est = self._tick(ctx)
+        if vnorm(vsub(est.position, goal)) > 0.5:
+            _land("巡逻原位悬停期间位置偏差超限")
+        ctx.hold(goal)
+        return now
+
+    def _review(self, ctx, goal, waypoint, sector, tracks):
+        ctx.set_seg("patrol_review", f"{waypoint} 原位悬停，等待红点确认")
+        ctx.keys.begin_review()
+        rospy.loginfo(f"[巡逻] 航点 {waypoint} 第 {sector} 档发现红点 {sorted(tracks)}。"
+                      f"请在 {REVIEW_TIMEOUT_S} 秒内输入 yes 确认或 no 继续搜索，然后按回车。")
+        end = time.monotonic() + REVIEW_TIMEOUT_S
+        last_remaining = None
+        try:
+            while True:
+                now = self._tick_hold(ctx, goal)
+                remaining = max(0, math.ceil(end - time.monotonic()))
+                if remaining != last_remaining:
+                    telem_put("patrol", {"state": "patrol_review", "waypoint_id": waypoint,
+                                         "sector_index": sector, "candidate_ids": sorted(tracks),
+                                         "remaining_s": remaining})
+                    last_remaining = remaining
+                if not remaining or "review_no" in ctx.flags:
+                    reason = "等待确认超时" if not remaining else "操作员选择继续搜索"
+                    rospy.loginfo(f"[巡逻] {reason}，继续下一档扫视。")
+                    return []
+                if "review_yes" in ctx.flags:
+                    fresh = set()
+                    self._observe(ctx, now, now - C.GATE_STATUS_MAX_AGE, set(), fresh)
+                    confirmed = sorted(tracks & fresh)
+                    if confirmed:
+                        rospy.loginfo(f"[巡逻] 已确认红点 {confirmed}，进入原位悬停。")
+                        return confirmed
+                    rospy.logwarn("[巡逻] 候选已离开画面或观测已过期，继续搜索。")
+                    return []
+        finally:
+            ctx.keys.end_review()
+
+    def _confirmed_hover(self, ctx, goal, waypoint, tracks):
+        ctx.set_seg("patrol_confirmed_hover", f"{waypoint} 红点已确认，原位悬停")
+        telem_put("patrol", {"state": "patrol_confirmed_hover", "waypoint_id": waypoint,
+                             "candidate_ids": tracks, "duration_s": self.confirm_hover_s})
+        rospy.loginfo(f"[巡逻] 在 {waypoint} 原位悬停 {self.confirm_hover_s:g} 秒后沿已飞航线回收。")
+        end = time.monotonic() + self.confirm_hover_s
+        while time.monotonic() < end:
+            self._tick_hold(ctx, goal)
+
     def _scan(self, ctx, goal, point, yaw):
         ctx.set_seg("patrol_scan", f"{point['id']} 定点扫视")
         step = point["scan_step_deg"]
         count = 360 // step
         last_observation = None
+        reviewed_tracks = set()
         for i in range(count):
             status = {"state": "patrol_scan", "waypoint_id": point["id"],
                       "sector_index": i + 1, "sector_count": count}
             telem_put("patrol", dict(status, last_observation=last_observation))
-            frames, tracks = self._look(ctx, goal, wrap_pi(yaw + math.radians(i * step)), point["dwell_s"])
+            frames, tracks = self._look(ctx, goal, wrap_pi(yaw + math.radians(i * step)),
+                                        point["dwell_s"], reviewed_tracks=reviewed_tracks)
             last_observation = {"sector_index": i + 1, "frames": frames, "track_ids": tracks}
             telem_put("patrol", dict(status, last_observation=last_observation))
             observed = f"{frames} 帧，红点轨迹 {tracks}" if frames else "缺少新鲜观测"
             rospy.loginfo(f"[patrol] {point['id']} 扫视 {i + 1}/{count}，{observed}")
+            candidates = set(tracks) - reviewed_tracks
+            if candidates:
+                reviewed_tracks.update(candidates)
+                confirmed = self._review(ctx, goal, point["id"], i + 1, candidates)
+                if confirmed:
+                    self._confirmed_hover(ctx, goal, point["id"], confirmed)
+                    return True
+                ctx.set_seg("patrol_scan", f"{point['id']} 继续扫视")
         self._look(ctx, goal, yaw, 0.0)
+        return False
 
     def run(self, ctx, lock):
         ox, oy, oz = ctx.origin
@@ -235,6 +297,7 @@ class PatrolObserve(Step):
                 f"请在起飞点 A 的起飞高度悬停，稳住后再按 T 开始巡逻"
                 f"（偏离水平 {math.hypot(*d[:2]):.2f}m，高度 {d[2]:+.2f}m，速度 {vnorm(est.velocity):.2f}m/s）"
             )
+        last_visited = len(world) - 1
         for i in range(1, len(world)):
             start, goal, point = world[i - 1], world[i], points[i]
             self._leg(ctx, start, goal, point["id"])
@@ -243,8 +306,10 @@ class PatrolObserve(Step):
                 yaw = self.heading + math.radians(point["look_yaw_deg"])
             else:
                 yaw = math.atan2(dy, dx) if math.hypot(dx, dy) else ctx.yaw_sp
-            self._scan(ctx, goal, point, yaw)
-        for i in range(len(world) - 2, -1, -1):
+            if self._scan(ctx, goal, point, yaw):
+                last_visited = i
+                break
+        for i in range(last_visited - 1, -1, -1):
             self._leg(ctx, world[i + 1], world[i], points[i]["id"], returning=True)
         ctx.outcome = "patrol_complete"
         telem_put("patrol", {"state": "complete", "waypoint_id": "A"})

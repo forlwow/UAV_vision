@@ -8,15 +8,21 @@ import re
 
 KEYS = ("patrol_enabled", "patrol_plan")
 TERMINAL_ONLY = "巡逻请用 --dry-run 预览，实飞需在独立终端显式指定 --patrol-live"
+REVIEW_TIMEOUT_S = 30
+MIN_DWELL_S = 0.5
+MAX_DWELL_S = 2.0
 SCHEMA = {
     "version": 1,
     "target": "reddot",
     "mode": "dock",
+    "review_timeout_s": REVIEW_TIMEOUT_S,
+    "dwell_range_s": [MIN_DWELL_S, MAX_DWELL_S],
     "defaults": {
         "speed_mps": 1.0,
         "scan_step_deg": 45,
         "dwell_s": 1.5,
-        "select_timeout_s": 30,
+        "select_timeout_s": REVIEW_TIMEOUT_S,
+        "confirm_hover_s": 3.0,
     },
 }
 _COMMENT_OR_STRING = re.compile(r'"(?:\\.|[^"\\])*"|#.*$')
@@ -95,8 +101,8 @@ def _scan_fields(raw, defaults, name):
     dwell = _number(raw.get("dwell_s", defaults["dwell_s"]), f"{name}.dwell_s")
     if step not in (45, 90):
         raise ValueError(f"{name}.scan_step_deg 只能是 45 或 90")
-    if not 1 <= dwell <= 2:
-        raise ValueError(f"{name}.dwell_s 必须在 [1, 2] s 内")
+    if not MIN_DWELL_S <= dwell <= MAX_DWELL_S:
+        raise ValueError(f"{name}.dwell_s 必须在 [{MIN_DWELL_S:g}, {MAX_DWELL_S:g}] s 内")
     return {"scan_step_deg": int(step), "dwell_s": dwell}
 
 
@@ -124,7 +130,7 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
     except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("patrol_plan 需要单行 JSON 对象") from exc
     _object(raw, {"version", "heading_reference", "site_yaw_enu_deg", "speed_mps", "scan_step_deg", "dwell_s",
-                  "turn_rate_deg_s", "select_timeout_s", "waypoints"}, "patrol_plan")
+                  "turn_rate_deg_s", "select_timeout_s", "confirm_hover_s", "waypoints"}, "patrol_plan")
     if type(raw.get("version")) is not int or raw["version"] != SCHEMA["version"]:
         raise ValueError("patrol_plan.version 必须为 1")
     heading_reference = raw.get("heading_reference", "site")
@@ -145,6 +151,9 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
         timeout = _number(timeout, "patrol_plan.select_timeout_s")
         if timeout <= 0:
             raise ValueError("patrol_plan.select_timeout_s 必须为正数或 null")
+    hover = _number(raw.get("confirm_hover_s", defaults["confirm_hover_s"]), "patrol_plan.confirm_hover_s")
+    if not 0 < hover <= REVIEW_TIMEOUT_S:
+        raise ValueError(f"patrol_plan.confirm_hover_s 必须大于 0 且不超过 {REVIEW_TIMEOUT_S} s")
     scan = _scan_fields(raw, defaults, "patrol_plan")
     if not isinstance(raw.get("waypoints"), list) or not raw["waypoints"]:
         raise ValueError("patrol_plan.waypoints 需要至少一个航点")
@@ -187,7 +196,8 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
     return {
         "version": SCHEMA["version"], "preview_only": True, "terrain_clearance_checked": False,
         "heading_reference": heading_reference, "site_yaw_enu_deg": yaw,
-        "speed_mps": speed, "turn_rate_deg_s": rate, "select_timeout_s": timeout, **scan,
+        "speed_mps": speed, "turn_rate_deg_s": rate, "select_timeout_s": timeout,
+        "review_timeout_s": REVIEW_TIMEOUT_S, "confirm_hover_s": hover, **scan,
         "waypoints": points, "outbound": outbound, "return_route": list(reversed(outbound)),
         "xy_limit_m": radius, "height_range_m": [z_min, z_max], "distance_m": distance,
         "max_radius_m": max(math.hypot(x, y) for x, y, _ in axes),
@@ -205,6 +215,8 @@ def summary_lines(route):
         f"航点使用起飞点局部坐标系。X 轴正方向是{heading}，面向该方向时左侧为 Y 轴正方向。",
         f"总航程 {route['distance_m']:.2f} m，最大半径 {route['max_radius_m']:.2f} m，"
         f"巡航约 {route['transit_s']:.1f} s，观察约 {route['observation_s']:.1f} s",
+        f"扫描转速 {route['turn_rate_deg_s']:g} °/s，默认每档停留 {route['dwell_s']:g} s，"
+        f"终端确认时限 {route['review_timeout_s']:g} s，确认后原位悬停 {route['confirm_hover_s']:g} s",
         "航点高度以起飞点为基准，离地净空待评估",
     ]
 

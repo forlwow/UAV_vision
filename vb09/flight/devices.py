@@ -9,6 +9,7 @@ vb09/flight/devices.py —— 飞机的输入输出: 遥测汇聚 (Telemetry) / 
   KeyReader      cbreak 读键盘, EOF = SSH 断连; _flush_stdin
 """
 import math
+import os
 import sys
 import threading
 import time
@@ -421,6 +422,7 @@ class KeyReader:
         self._select = select
         self.fd = sys.stdin.fileno()
         self._old = None
+        self._review_line = None
 
     def __enter__(self):
         self._old = self._termios.tcgetattr(self.fd)
@@ -436,12 +438,31 @@ class KeyReader:
         return False
 
     def drain(self):
-        while self._select.select([sys.stdin], [], [], 0.0)[0]:
+        while self._select.select([self.fd], [], [], 0.0)[0]:
             try:
-                if sys.stdin.read(1) == "":
+                if not os.read(self.fd, 1):
                     return
             except Exception:
                 return
+
+    def begin_review(self):
+        self._review_line = ""
+
+    def end_review(self):
+        self._review_line = None
+
+    def _review_key(self, key, flags):
+        if key in ("x", "l", "m"):
+            flags.add(key)
+            self._review_line = ""
+        elif key in ("\r", "\n"):
+            if self._review_line in ("yes", "no"):
+                flags.add(f"review_{self._review_line}")
+            self._review_line = ""
+        elif key in ("\x7f", "\b"):
+            self._review_line = self._review_line[:-1]
+        elif len(self._review_line) < 16:
+            self._review_line += key
 
     def poll(self):
         """
@@ -454,17 +475,19 @@ class KeyReader:
         flags = set()
         eof = False
         n = 0
-        while self._select.select([sys.stdin], [], [], 0.0)[0]:
+        while self._select.select([self.fd], [], [], 0.0)[0]:
             try:
-                ch = sys.stdin.read(1)
-            except Exception:
+                ch = os.read(self.fd, 1)
+            except OSError:
                 break
-            if ch == "":
+            if not ch:
                 eof = True
                 break
             n += 1
-            k = ch.lower()
-            if k in self.MOVE_KEYS:
+            k = ch.decode("latin-1").lower()
+            if self._review_line is not None:
+                self._review_key(k, flags)
+            elif k in self.MOVE_KEYS:
                 move = k
             elif k in ('x', 'l', 't', 'g', 'm', 'y', '1', '2', '3', '4', '5'):    # 数字 = 选点 (2026-11-08)
                 flags.add(k)
