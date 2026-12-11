@@ -96,8 +96,9 @@ from vb09.monitor.checks import paths_info, run_checks  # noqa: E402
 from vb09.monitor.common import (HERE, SCRIPT_NODE, STATUS_TOPIC, _abs_node, clean,  # noqa: E402
                                  discover_scripts, fp, task_of_script)
 from vb09.monitor.fake import FAKE_CAM, start_fake_gate  # noqa: E402
-from vb09.monitor.launcher import (NAME_RE, _tilde, default_config, dry_run, launcher_status,  # noqa: E402
-                                   normalize_config, regen_launcher, save_site, script_cmd,
+from vb09.monitor.launcher import (NAME_RE, _tilde, default_config, launcher_status,  # noqa: E402
+                                   launcher_write_lock, normalize_config, preview_config,
+                                   regen_launcher, save_site, script_cmd,
                                    temp_launcher)
 from vb09.monitor.ros import start_ros  # noqa: E402
 from vb09.monitor.store import STORE, list_logs, read_log  # noqa: E402
@@ -223,7 +224,7 @@ class Handler(BaseHTTPRequestHandler):
                         item = {"name": n, "mtime": os.path.getmtime(p)}
                         knobs, _, _, _ = fp.load_site(n, a.sites_dir)
                         if patrol.enabled(knobs or {}):
-                            item["preview_only"] = True
+                            item["patrol_enabled"] = True
                         items.append(item)
                     except (OSError, UnicodeError) as e:
                         detail = getattr(e, "strerror", None) or e
@@ -275,15 +276,18 @@ class Handler(BaseHTTPRequestHandler):
                     knobs, sets = normalize_config(body)
                 except ValueError as e:
                     return self._send(200, {"ok": False, "errors": [str(e)]})
-                return self._send(200, dry_run(a, knobs, sets))
+                return self._send(200, preview_config(a, knobs, sets))
             if u.path == "/api/save":
-                code, res = save_site(a, body)
+                with launcher_write_lock:
+                    code, res = save_site(a, body)
                 return self._send(code, res)
             if u.path == "/api/launcher":
-                code, res = regen_launcher(a, body)
+                with launcher_write_lock:
+                    code, res = regen_launcher(a, body)
                 return self._send(code, res)
             if u.path == "/api/launcher_temp":
-                code, res = temp_launcher(a, body)
+                with launcher_write_lock:
+                    code, res = temp_launcher(a, body)
                 return self._send(code, res)
             return self._send(404, {"ok": False, "error": "not found"})
         except BrokenPipeError:

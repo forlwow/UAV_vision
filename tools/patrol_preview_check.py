@@ -2,6 +2,7 @@
 """巡逻预览与原档案的隔离检查。python3 tools/patrol_preview_check.py"""
 import copy
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -39,7 +41,7 @@ class PatrolPreviewTest(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.sites = Path(tmp.name)
         cls.launcher = cls.sites / "fly.sh"
-        args = SimpleNamespace(sites_dir=str(cls.sites), task="gate", script=SCRIPT,
+        args = SimpleNamespace(sites_dir=str(cls.sites), task="gate", script=SCRIPT, launcher_max_age=60,
                                scripts={"gate": SCRIPT}, launcher=str(cls.launcher))
         handler = type("PreviewHandler", (Handler,), {"args": args})
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -48,6 +50,13 @@ class PatrolPreviewTest(unittest.TestCase):
         worker.start()
         cls.addClassCleanup(server.shutdown)
         cls.url = f"http://127.0.0.1:{server.server_port}"
+
+    def setUp(self):
+        self.launcher.unlink(missing_ok=True)
+        temp_dir = self.sites / "临时档案"
+        patcher = patch("vb09.monitor.launcher.TEMP_DIR", str(temp_dir))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def request(self, path, body=None):
         request = Request(self.url + path, data=None if body is None else json.dumps(body).encode(),
@@ -98,14 +107,14 @@ class PatrolPreviewTest(unittest.TestCase):
         self.assertEqual([p["scan_step_deg"] for p in route["waypoints"]], [45, 90])
         code, saved = self.request("/api/save", body)
         self.assertEqual(code, 200, saved)
-        self.assertTrue(saved["preview_only"])
+        self.assertTrue(saved["patrol_enabled"])
         self.assertNotIn("command", saved)
         checked = subprocess.run(saved["dry_run_command"], shell=True, capture_output=True, text=True, timeout=10)
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
         self.assertIn("总航程 11.00 m", checked.stdout)
         self.assertIn("离地净空待评估", checked.stdout)
         _, listing = self.request("/api/sites")
-        self.assertTrue(next(x for x in listing["sites"] if x["name"] == "route")["preview_only"])
+        self.assertTrue(next(x for x in listing["sites"] if x["name"] == "route")["patrol_enabled"])
         _, saved_site = self.request("/api/site?name=route")
         self.assertEqual(json.loads(saved_site["knobs"]["patrol_plan"]), PLAN)
         _, from_loaded = self.request("/api/preview", {"knobs": saved_site["knobs"]})
@@ -125,10 +134,10 @@ class PatrolPreviewTest(unittest.TestCase):
         self.assertIsNone(route["site_yaw_enu_deg"])
         self.assertEqual(route["distance_m"], 11)
 
-        self.assertEqual(self.request("/api/save", dict(body, launcher=True))[0], 422)
+        self.assertTrue(preview["launcher_ok"], preview)
         code, saved = self.request("/api/save", body)
         self.assertEqual(code, 200, saved)
-        self.assertTrue(saved["preview_only"])
+        self.assertTrue(saved["patrol_enabled"])
         _, site = self.request("/api/site?name=relative_route")
         self.assertEqual(json.loads(site["knobs"]["patrol_plan"]), plan)
         self.assertEqual(load_route("relative_route", self.sites), route)
@@ -151,8 +160,12 @@ class PatrolPreviewTest(unittest.TestCase):
                 self.assertAlmostEqual(route["distance_m"], expected_distance, places=6)
                 self.assertIs(route["terrain_clearance_checked"], False)
 
-    def test_enabled_profile_cannot_enter_launch_paths(self):
+    def test_field_heading_profile_cannot_enter_launch_paths(self):
         body = {"name": "blocked", "knobs": KNOBS, "patrol": {"enabled": True, "plan": PLAN}}
+        _, preview = self.request("/api/preview", body)
+        self.assertTrue(preview["ok"])
+        self.assertFalse(preview["launcher_ok"])
+        self.assertIn("机头方向", " ".join(preview["launcher_errors"]))
         code, _ = self.request("/api/save", dict(body, launcher=True))
         self.assertEqual(code, 422)
         self.assertFalse((self.sites / "blocked.conf").exists())
@@ -163,6 +176,37 @@ class PatrolPreviewTest(unittest.TestCase):
         code, result = self.terminal("blocked")
         self.assertEqual(code, 1)
         self.assertIn("--dry-run", " ".join(result["errors"]))
+
+    def test_launcher_passes_checked_patrol_mode_through_all_entry_points(self):
+        plan = {**PLAN, "heading_reference": "takeoff_heading"}
+        body = {"name": "巡逻验证", "knobs": KNOBS, "patrol": {"enabled": True, "plan": plan}}
+        cases = (
+            ("/api/save", dict(body, launcher=True), "巡逻验证", True),
+            ("/api/launcher", {"name": body["name"]}, "巡逻验证", True),
+            ("/api/launcher_temp", body, "临时配置", True),
+            ("/api/launcher", {"name": "临时配置", "temp": True}, "临时配置", True),
+            ("/api/launcher_temp", {"knobs": KNOBS}, "临时配置", False),
+        )
+        # Substitute the interpreter so running the generated shell script only captures argv.
+        with tempfile.TemporaryDirectory() as directory:
+            interpreter = Path(directory) / "python3"
+            interpreter.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+            interpreter.chmod(0o755)
+            for endpoint, payload, site, patrol_live in cases:
+                with self.subTest(endpoint=endpoint, site=site, patrol_live=patrol_live):
+                    code, result = self.request(endpoint, payload)
+                    self.assertEqual(code, 200, result)
+                    self.assertIs(result["launcher"]["patrol_live"], patrol_live)
+                    _, status = self.request("/api/launcher")
+                    self.assertIs(status["patrol_live"], patrol_live)
+                    process = subprocess.run(
+                        ["bash", str(self.launcher)], capture_output=True, text=True, timeout=10,
+                        env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"]},
+                    )
+                    self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+                    argv = process.stdout.splitlines()
+                    self.assertEqual(argv[argv.index("--site") + 1], site)
+                    self.assertEqual("--patrol-live" in argv, patrol_live)
 
     def test_live_flag_validates_enabled_route_without_reaching_ros(self):
         plan = {**PLAN, "heading_reference": "takeoff_heading"}

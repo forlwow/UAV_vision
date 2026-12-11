@@ -17,6 +17,7 @@ SCRIPT_DIR=@@Q_DIR@@
 SCRIPT=@@Q_SCRIPT@@
 SCRIPT_SHA=@@SCRIPT_SHA@@
 TEMP=@@TEMP@@
+PATROL_LIVE=@@PATROL_LIVE@@
 
 R=$'\e[1;31m'; Y=$'\e[1;33m'; G=$'\e[1;32m'; N=$'\e[0m'
 fmt_age() {
@@ -71,4 +72,9 @@ fi
 
 cd "$SCRIPT_DIR" || exit 1
 # exec: python 直接接管这个终端 —— SSH 断开时它要收到 stdin EOF 才能自动降落
-exec python3 "$SCRIPT" --sites-dir "$SITES_DIR" --site "$SITE"
+args=(--sites-dir "$SITES_DIR" --site "$SITE")
+if [ "$PATROL_LIVE" = "1" ]; then
+  echo "任务：红点搜索巡逻。起飞后在 A 点悬停，按 T 开始巡逻。"
+  args+=(--patrol-live)
+fi
+exec python3 "$SCRIPT" "${args[@]}"

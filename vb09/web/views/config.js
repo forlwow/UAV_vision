@@ -319,19 +319,23 @@ let LAST_PV = null;       // 最近一次预览结果, 窗口尺寸变化时重�
 function renderPreview(r) {
   loadColors();
   LAST_PV = r;
-  const offline = patrolEditor?.enabled();
-  lastPreviewOk = !!r.ok && (!offline || isPatrolPreview(r));
+  const patrol = patrolEditor?.enabled();
+  lastPreviewOk = !!r.ok && (!patrol || isPatrolPreview(r));
   setSaveEnabled(lastPreviewOk);
   $("#pv-time").textContent = new Date().toLocaleTimeString();
   const v = $("#pv-verdict");
   v.className = "verdict " + (lastPreviewOk ? "ok" : "bad");
-  if (offline) v.textContent = lastPreviewOk ? "✓ 航点与边界校验通过，可保存巡逻档案" : "✗ 航线校验未通过";
-  else v.textContent = r.ok ? "✓ 档案静态校验通过" : "✗ 档案静态校验未通过";
+  if (patrol) {
+    v.textContent = !lastPreviewOk ? "✗ 航线校验未通过"
+      : r.launcher_ok ? "✓ 巡逻启动档案校验通过，可生成启动脚本"
+      : "✓ 航线预览通过，可保存档案";
+  } else v.textContent = r.ok ? "✓ 档案静态校验通过" : "✗ 档案静态校验未通过";
   $("#pv-err").innerHTML = (r.errors || []).map(e => `<li>${esc(e)}</li>`).join("");
-  $("#pv-warn").innerHTML = (r.warnings || []).map(e => `<li>${esc(e)}</li>`).join("");
+  const launchWarnings = (r.launcher_errors || []).map(e => "巡逻启动档案：" + e);
+  $("#pv-warn").innerHTML = [...(r.warnings || []), ...launchWarnings].map(e => `<li>${esc(e)}</li>`).join("");
   if (!r.ok && r.stderr) $("#pv-err").innerHTML += `<li><pre class="small">${esc(r.stderr)}</pre></li>`;
   patrolEditor?.renderPreview(r.derived, r.errors || []);
-  if (offline) return;
+  if (patrol) return;
   // 标出出错的旋钮: 旋钮级错误带键名, 生效值级错误带中文名 (如"停靠距离")
   for (const f of $$(".f")) f.classList.remove("err");
   for (const e of (r.errors || [])) for (const k of (SCHEMA ? SCHEMA.knobs : []))
@@ -454,17 +458,17 @@ function gateEnvRows(d, row) {
   ].join("");
 }
 function setSaveEnabled(en) {
-  const offline = !!patrolEditor?.enabled();
+  const patrol = !!patrolEditor?.enabled();
   const canSave = en && $("#cfg-armed").hidden;
-  const launchRow = $("#sv-launch-only");
-  if (launchRow.hidden !== offline) {
+  const canLaunch = canSave && (!patrol || LAST_PV?.launcher_ok);
+  if ($("#pv-flight").hidden !== patrol) {
     $("#sv-cmds").replaceChildren();
     $("#sv-msg").textContent = "";
-    if (offline) $("#sv-more").open = true;
+    if (patrol) $("#sv-more").open = true;
   }
-  launchRow.hidden = $("#sv-go").hidden = $("#ln-box").hidden = $("#pv-flight").hidden = offline;
+  $("#pv-flight").hidden = patrol;
   $("#sv-btn").disabled = !canSave;
-  $("#sv-go").disabled = $("#sv-temp").disabled = !canSave || offline;
+  $("#sv-go").disabled = $("#sv-temp").disabled = !canLaunch;
 }
 function dangerOk(sets, verb) {
   const danger = [];
@@ -475,7 +479,7 @@ function dangerOk(sets, verb) {
 }
 // 只生成启动脚本, 不存档案 (配置进飞机上的临时文件, 每次覆盖)
 async function genTemp() {
-  if (patrolEditor?.enabled()) return;
+  if ($("#sv-temp").disabled) return;
   const sets = $("#cfg-sets").value;
   if (!dangerOk(sets, "生成")) return;
   setSaveEnabled(false);
@@ -500,12 +504,12 @@ async function genTemp() {
   pollLauncher(true).then(renderLauncher);
 }
 async function save(withLauncher) {
-  if (withLauncher && patrolEditor?.enabled()) return;
+  if ($(withLauncher ? "#sv-go" : "#sv-btn").disabled) return;
   const name = $("#sv-name").value.trim();
   const knobs = readKnobs();
   const sets = $("#cfg-sets").value;
   if (!dangerOk(sets, "保存")) return;
-  setSaveEnabled(!(true));
+  setSaveEnabled(false);
   const msg = $("#sv-msg");
   msg.className = "small muted"; msg.textContent = "保存中（飞机上会再跑一次完整校验）…";
   let r;
@@ -524,7 +528,7 @@ async function save(withLauncher) {
   msg.textContent = "✓ 已保存 " + r.path + (r.launcher ? "，并生成启动脚本 " + r.launcher.command : "");
   $("#sv-cmds").innerHTML = r.launcher
     ? cmdRow("起飞：笔记本新开普通 SSH 窗口（tmux / VSCode 终端会被拒绝），登录飞机后直接运行", r.launcher.command)
-    : r.preview_only ? cmdRow("终端预览", r.dry_run_command) +
+    : r.patrol_enabled ? cmdRow("终端预览", r.dry_run_command) +
       (r.patrol_check_command ? cmdRow("终端实飞档案检查", r.patrol_check_command) : "")
     : cmdRow("1. 先核对（哪里都能跑）", r.dry_run_command) +
       cmdRow("2. 起飞 —— 必须在笔记本新开的普通 SSH 窗口里（tmux / VSCode 终端会被拒绝）", r.command);
@@ -532,7 +536,7 @@ async function save(withLauncher) {
   baseName = name; baseKnobs = knobs; baseSets = sets; markChanged(); refreshSites();
   const st = formState();
   try { store("fm_cfg_form", JSON.stringify(st)); } catch (e) {}
-  if (REF && !r.preview_only) { REF.label = refLabel(st); REF.dirty = dirtyOf(st); }
+  if (REF && !r.patrol_enabled) { REF.label = refLabel(st); REF.dirty = dirtyOf(st); }
   HELP = null;                       // 帮助页的档案下拉框下次重新拉
 }
 // ---------------- 启动脚本状态 (和 fly.sh 运行时的自查用同一套判断) ----------------
@@ -567,7 +571,7 @@ function renderLauncher() {
            : `✓ 新鲜 —— ${fa(LN.max_age - age)} 内运行不会提示`;
   box.className = "ln " + cls;
   box.innerHTML = `<div>当前 <code>${esc(LN.command)}</code> → ${LN.temp ? "<b>临时配置</b>（没有存为档案）"
-      : "档案 <b>" + esc(LN.site) + "</b>"}，${fa(age)}前生成
+      : "档案 <b>" + esc(LN.site) + "</b>"}${LN.patrol_live ? " · 红点搜索巡逻" : ""}，${fa(age)}前生成
     （${new Date(LN.gen_ts * 1000).toLocaleTimeString()}）</div>
     <div><b class="st ${cls}">${esc(st)}</b></div>
     <div class="row"><button class="btn sm" id="ln-regen">${LN.temp ? "按这份临时配置重新生成" : "按这个档案重新生成"}</button>

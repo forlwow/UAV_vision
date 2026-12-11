@@ -19,7 +19,7 @@ async function initHelp() {
     try { HELP = await getJSON("/api/sites"); } catch (e) { HELP = {}; }
     const cur = $("#hp-site").value || baseName;
     $("#hp-site").innerHTML = `<option value="">（不用档案 = 代码默认值）</option>` +
-      (HELP.sites || []).map(s => `<option value="${esc(s.name)}">${esc(s.name)}${s.preview_only ? "（巡逻档案）" : ""}</option>`).join("");
+      (HELP.sites || []).map(s => `<option value="${esc(s.name)}">${esc(s.name)}${s.patrol_enabled ? "（巡逻档案）" : ""}</option>`).join("");
     if (cur) $("#hp-site").value = cur;
   }
   renderHelp();
@@ -49,11 +49,10 @@ function renderHelp() {
   row("#hp-c-bridge", `cd ${monDir} && python3 run_vision.py ${task === "gate" ? "gate_gcs" : "aruco"} --gcs ${gcs}`);
   row("#hp-c-ssh", `ssh visbot@${ip}`);
   row("#hp-c-dry", `${run}${siteArg} --dry-run`);
-  const previewOnly = (h.sites || []).some(s => s.name === site && s.preview_only);
-  $("#hp-c-fly2").hidden = previewOnly;
-  if (previewOnly) $("#hp-c-fly").textContent = "巡逻在普通 SSH 终端启动。用 --patrol-live --dry-run 检查实飞档案";
-  else {
-    row("#hp-c-fly", `${run}${siteArg}`);
-    row("#hp-c-fly2", h.launcher || "~/fly.sh");
-  }
+  const patrol = (h.sites || []).some(s => s.name === site && s.patrol_enabled);
+  if (patrol) {
+    row("#hp-c-dry", `${run}${siteArg} --patrol-live --dry-run`);
+    $("#hp-c-fly").textContent = "先在起飞配置页为这份巡逻档案生成启动脚本，再在普通 SSH 终端运行下方命令。";
+  } else row("#hp-c-fly", `${run}${siteArg}`);
+  row("#hp-c-fly2", h.launcher || "~/fly.sh");
 }

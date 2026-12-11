@@ -207,7 +207,7 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 
 档案包含可选的 `patrol_enabled` 和单行 JSON `patrol_plan`。关闭或缺省时，计划原文保留在档案里，原任务照常运行。开启的档案可通过 `stage14_mission.py --site <档案名> --dry-run` 在终端校验，网页保存时同时给出完整预览命令。
 
-`POST /api/preview` 和 `POST /api/save` 支持附加 `patrol: {enabled, plan}`，或回传 `GET /api/site` 返回的两项档案字段。开启且校验通过时，`derived.patrol` 提供航点、去程、原路回程、总里程、最大半径和时间估计。`GET /api/sites` 对这类档案标记 `preview_only: true`。巡逻档案的保存接口返回 `dry_run_command` 及 `patrol_check_command`。网页用于配置和监控，生成巡逻启动脚本的请求返回 422。
+`POST /api/preview` 和 `POST /api/save` 支持附加 `patrol: {enabled, plan}`，或回传 `GET /api/site` 返回的两项档案字段。开启且校验通过时，`derived.patrol` 提供航点、去程、原路回程、总里程、最大半径和时间估计。`GET /api/sites` 对这类档案标记 `patrol_enabled: true`。预览接口用 `launcher_ok` 和 `launcher_errors` 返回启动档案的静态校验结果。巡逻档案的保存接口返回 `dry_run_command` 及 `patrol_check_command`。通过启动档案校验后，网页可保存并生成、直接生成或重新生成巡逻版 `~/fly.sh`。脚本在普通 SSH 终端运行，机载预检在运行脚本时执行。使用地面参考方向的档案仍可保存和预览。
 
 `derived.patrol.terrain_clearance_checked` 当前为 `false`。网页和终端预览均提示离地净空待评估，航点高度采用相对起飞点 A 的数值。
 
@@ -215,7 +215,7 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 
 在网页保存启用巡逻的红点停靠档案，航点坐标系选择「按起飞点静置时的机头方向」。当前实飞使用已有 VINS 和 MAVROS 的局部位置、速度及 EKF 状态。`site` 地面参考方向仍可用于预览。
 
-在普通 SSH 终端进入机载实际使用的代码目录，先运行静态检查。已核实机载版本、起降区、整条航线净空、定位与飞手接管后，再用同一份档案启动。运行第二条命令会经过机载预检并进入正常解锁和起飞流程。
+优先使用网页生成的 `~/fly.sh`。若需手动启动，在普通 SSH 终端进入机载实际使用的代码目录，先运行静态检查。已核实机载版本、起降区、整条航线净空、定位与飞手接管后，再用同一份档案启动。运行第二条命令会经过机载预检并进入正常解锁和起飞流程。
 
 ```bash
 python3 stage14_mission.py --site <档案名> --patrol-live --dry-run

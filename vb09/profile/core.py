@@ -854,6 +854,8 @@ def _print_json(report, g, ok):
         "derived": report.get("derived"),
         "params": _params_dict(g) if g is not None else {},
     }
+    if report.get("patrol_live"):
+        out["patrol_live"] = True
     if out["derived"] is None and g is not None:
         try:
             out["derived"] = derived_snapshot(g)
