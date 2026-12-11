@@ -141,8 +141,9 @@ class HeightControl:
                                       f" ({lo:.3f}, {hi:.3f}) m 内")
         if c.laser_landing and not lo + 0.15 <= c.agl_land_handoff_m < hi - 0.10:
             raise HeightFault("降落交接净空须高于近距盲区至少 0.15 m，并留有远端测距余量")
-        if not c.takeoff_fits_preflight(C.TAKEOFF_HEIGHT, C.TAKEOFF_REACH_S, C.TAKEOFF_TIMEOUT):
-            raise HeightFault("受保护起飞限速无法在起飞超时预检上限内到位")
+        time_error = c.takeoff_time_error(C.TAKEOFF_HEIGHT, C.TAKEOFF_REACH_S, C.TAKEOFF_TIMEOUT)
+        if time_error:
+            raise HeightFault(time_error)
 
         ground_slant = self.ground_slant_limits
         if ground_slant is None:
@@ -153,8 +154,9 @@ class HeightControl:
                 raise HeightFault("静置距离进入近端盲区，自动离地需已验证的独立近距参考")
             boot = self.bootstrap.config
             if (not lo + boot.agreement_m < boot.max_clearance_m < min(hi, c.agl_takeoff_max_m - c.agl_margin_m)
-                    or boot.max_vz_mps > c.agl_vz_max
-                    or not c.agl_stable_s < boot.timeout_s < C.TAKEOFF_TIMEOUT):
+                    or boot.max_vz_mps > c.takeoff_vz_max
+                    or not c.agl_stable_s < boot.timeout_s < min(
+                        C.TAKEOFF_TIMEOUT, c.takeoff_max_s if c.takeoff_max_s is not None else math.inf)):
                 raise HeightFault("盲区接入的速度、净空包络或超时与起飞配置不相容")
 
         samples = deque()

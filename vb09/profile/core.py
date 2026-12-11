@@ -146,6 +146,8 @@ CORE_KNOBS = [
          warn_hi=(2.0, "起飞段是位置阶跃(没改成斜坡)，PX4 会以最大爬升率去追。"
                        "建议 ≤2.0，再高用手动段 R 键爬升"),
          help="起飞后先升到的高度"),
+    dict(key="takeoff_max_s", type="float", unit="s", label="起飞最大时间", group="高度",
+         min=1.0, help="从开始执行起飞到达到目标高度的总时限。留空使用自动预算。"),
 
     dict(key="xy_radius", type="float", unit="m", label="水平范围", group="水平",
          # 2026-12-07: 50 -> 200。远距找窗（85~100 m）需要能表达超过 50 m 的水平范围，
@@ -786,8 +788,17 @@ def finalize(report, g):
         if g["TAKEOFF_HEIGHT"] + height.agl_margin_m >= g["MAX_HEIGHT"]:
             report["errors"].append("受保护起飞目标高度与制动余量之和不得达到全局安全硬顶 MAX_HEIGHT")
         reach_s = g.get("TAKEOFF_REACH_S", 0.5)
-        if not height.takeoff_fits_preflight(g["TAKEOFF_HEIGHT"], reach_s, g["TAKEOFF_TIMEOUT"]):
-            report["errors"].append("受保护起飞限速无法在起飞超时预检上限内到位")
+        time_error = height.takeoff_time_error(g["TAKEOFF_HEIGHT"], reach_s, g["TAKEOFF_TIMEOUT"])
+        if time_error:
+            report["errors"].append(time_error)
+    elif height.agl_takeoff_vz_max is not None:
+        w.append("当前未启用主动高度控制，受保护起飞爬升限速不会生效。"
+                 "此时由 PX4 位置控制器执行起飞。")
+    if not height.active and height.takeoff_max_s is not None:
+        estimated_s = g["TAKEOFF_HEIGHT"] / 0.5 + 3.0
+        if height.takeoff_max_s < estimated_s:
+            w.append(f"起飞最大时间 {height.takeoff_max_s:g} s 低于参考估算 {estimated_s:g} s，"
+                     "可能在到达目标高度前超时。")
     # HeightControl 在未启用保护时也会构造策略，所有模式都须能计算预算。
     try:
         climb_budget = takeoff_climb_budget_for(g["TAKEOFF_HEIGHT"], params=g)
@@ -800,8 +811,12 @@ def finalize(report, g):
             report["warnings"].append(x)
     try:
         report["derived"] = derived_snapshot(g)
-        if height.active and climb_budget is not None:
-            report["derived"]["timeouts"]["TAKEOFF_CLIMB_TIMEOUT"] = climb_budget
+        if height.active:
+            report["derived"]["speeds"]["TAKEOFF_VZ_MAX"] = height.takeoff_vz_max
+            if height.takeoff_max_s is None and climb_budget is not None:
+                report["derived"]["timeouts"]["TAKEOFF_CLIMB_TIMEOUT"] = climb_budget
+        if height.takeoff_max_s is not None:
+            report["derived"]["timeouts"]["TAKEOFF_TOTAL_TIMEOUT"] = height.takeoff_max_s
         if any(k["key"] in report["knobs"] for k in HEIGHT_KNOBS):
             report["derived"]["height_protection"] = asdict(height)
     except Exception as ex:

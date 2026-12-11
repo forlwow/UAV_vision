@@ -392,11 +392,21 @@ const PREVIEWS = {
   dash: {rows: (d, row) => gateEnvRows(d, row)},
   dock: {rows: (d, row) => dockEnvRows(d, row), marks: d => dockMarks(d)},
 };
+function takeoffHeightText(d) {
+  const vz = d.speeds?.TAKEOFF_VZ_MAX;
+  const height = `${fx(d.takeoff_height)} m`;
+  return vz == null ? height : `${height} · 爬升限速 ${fx(vz, 2)} m/s`;
+}
 function takeoffTimeoutText(d) {
   const t = d.timeouts || {};
   const timeout = fx(t.TAKEOFF_TIMEOUT, 1);
   const hc = d.height_protection;
   const active = hc && (hc.agl_mode === "启用" || hc.agl_takeoff === "激光辅助" || hc.agl_landing === "激光辅助");
+  if (t.TAKEOFF_TOTAL_TIMEOUT != null) {
+    const total = `起飞总时限 ${fx(t.TAKEOFF_TOTAL_TIMEOUT, 1)} s`;
+    const wait = Math.min(t.TAKEOFF_TIMEOUT, t.TAKEOFF_TOTAL_TIMEOUT);
+    return active ? `${total} · 等待离地最多 ${fx(wait, 1)} s` : total;
+  }
   const climb = fx(t.TAKEOFF_CLIMB_TIMEOUT ?? t.TAKEOFF_TIMEOUT, 1);
   return active ? `等待离地 ${timeout} s · 爬升 ${climb} s` : `起飞 ${timeout} s`;
 }
@@ -407,7 +417,7 @@ function dockEnvRows(d, row) {
                                : "") : "";
   return [
     row("瞄点高度带", `${fx(d.z_band && d.z_band[0])} ~ ${fx(d.z_band && d.z_band[1])} m · 硬顶 ${fx(d.max_height, 1)} m`),
-    row("起飞高度", `${fx(d.takeoff_height)} m`),
+    row("起飞高度", takeoffHeightText(d)),
     row("水平", `范围 ${fx(d.xy_soft)} · 硬围栏 ${fx(d.xy_hard)} · 起降 ${fx(d.base_drift)} m`),
     row("停靠", `目标前 ${fx(k.d)} m${k.d_auto ? "（自动）" : ""} · 悬停 ${fx(k.hold, 0)} s`),
     fitTxt ? row("停靠点", esc(fitTxt)) : "",
@@ -434,7 +444,7 @@ function gateEnvRows(d, row) {
   const m = ch.length ? ch.reduce((a, b) => (b[1] < a[1] ? b : a), ch[0]) : null;
   return [
     row("瞄点高度带", `${fx(d.z_band && d.z_band[0])} ~ ${fx(d.z_band && d.z_band[1])} m · 硬顶 ${fx(d.max_height, 1)} m`),
-    row("起飞高度", `${fx(d.takeoff_height)} m`),
+    row("起飞高度", takeoffHeightText(d)),
     row("水平", `范围 ${fx(d.xy_soft)} · 硬围栏 ${fx(d.xy_hard)} · 起降 ${fx(d.base_drift)} m`),
     row("场地", `环后 ${fx(st.D_BACK)} · 起飞点后方 ${fx(st.D_REAR)} · 两侧 ${fx(st.D_SIDE)} m`),
     row("机体", `机头 ${fx(st.L_F)} · 机尾 ${fx(st.L_R)} · 半宽 ${fx(st.W_HALF)} m → 瞄点离环心 ≤ ${fx(g.r_safe)} m`),

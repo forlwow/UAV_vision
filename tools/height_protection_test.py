@@ -163,6 +163,25 @@ class PolicyTest(unittest.TestCase):
         self.tick(p, 13.5, 1.74, phase="takeoff", z=1.50)
         self.assertEqual(self.tick(p, 14.1, 1.74, phase="takeoff", z=1.50).state, "takeoff_reached")
 
+    def test_configured_takeoff_speed_and_total_deadline(self):
+        p = self.policy(agl_takeoff="激光辅助", agl_vz_max=0.45,
+                        agl_takeoff_vz_max=1.0, takeoff_max_s=8.0)
+        p.takeoff_timeout = 4.0
+        p.takeoff_climb_timeout = 2.0
+        first = self.tick(p, 0, .24, phase="takeoff", z=0)
+        self.assertEqual(first.vz, 1.0)
+        self.assertEqual(p.config.agl_vz_max, 0.45)
+        for t, height in ((1, .44), (1.25, .48), (5.0, .82), (7.9, 1.1)):
+            self.assertEqual(self.tick(p, t, height, phase="takeoff", z=height - .24).state,
+                             "laser_takeoff")
+        self.assertEqual(self.tick(p, 8, 1.2, phase="takeoff", z=.96).reason,
+                         "takeoff_total_timeout")
+
+        p = self.policy(agl_takeoff="激光辅助", takeoff_max_s=8.0)
+        p.takeoff_timeout = 4.0
+        self.tick(p, 0, .24, phase="takeoff", z=0)
+        self.assertEqual(self.tick(p, 4, .24, phase="takeoff", z=0).reason, "takeoff_no_liftoff")
+
     def test_takeoff_never_lifts_from_local_z_drift_on_its_own(self):
         p = self.policy(agl_takeoff="激光辅助")
         p.takeoff_timeout = 10.0
@@ -660,6 +679,24 @@ class LandingSafetyTest(unittest.TestCase):
 
 
 class WebProfileTest(unittest.TestCase):
+    def test_preview_validates_explicit_takeoff_speed_and_total(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = str(ROOT / "stage14_mission.py")
+            args = SimpleNamespace(sites_dir=tmp, script=script, scripts={"gate": script}, task="gate")
+            knobs = {"mode": "影子", "d_back": 4.0, "agl_takeoff": "激光辅助",
+                     "agl_takeoff_vz_max": 1.0, "takeoff_max_s": 25.0}
+            result = launcher.dry_run(args, knobs, [])
+            self.assertTrue(result["ok"], result["errors"])
+            self.assertEqual(result["derived"]["speeds"]["TAKEOFF_VZ_MAX"], 1.0)
+            self.assertEqual(result["derived"]["height_protection"]["agl_vz_max"], 0.45)
+            self.assertEqual(result["derived"]["timeouts"]["TAKEOFF_TOTAL_TIMEOUT"], 25.0)
+            self.assertNotIn("TAKEOFF_CLIMB_TIMEOUT", result["derived"]["timeouts"])
+            self.assertIn("0.60 m/s", " ".join(result["warnings"]))
+
+            for bad in (dict(knobs, agl_takeoff_vz_max=1.01), dict(knobs, takeoff_max_s=3.0)):
+                with self.subTest(knobs=bad):
+                    self.assertFalse(launcher.dry_run(args, bad, [])["ok"])
+
     def test_preview_returns_effective_wait_and_climb_budgets(self):
         with tempfile.TemporaryDirectory() as tmp:
             script = str(ROOT / "stage14_mission.py")

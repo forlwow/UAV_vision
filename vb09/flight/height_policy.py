@@ -179,7 +179,10 @@ class HeightPolicy:
                         else self.takeoff_timeout)
         if self.takeoff_timeout is not None and self._lifted_at is None and elapsed >= self.takeoff_timeout:
             return self.fault("takeoff_no_liftoff")
-        if climb_budget is not None and self._lifted_at is not None and now - self._lifted_at >= climb_budget:
+        if c.takeoff_max_s is not None:
+            if elapsed >= c.takeoff_max_s:
+                return self.fault("takeoff_total_timeout")
+        elif climb_budget is not None and self._lifted_at is not None and now - self._lifted_at >= climb_budget:
             return self.fault("protected_takeoff_timeout")
         start_z, start_height = self._assist_reference
 
@@ -223,7 +226,7 @@ class HeightPolicy:
             return Decision("takeoff_reached", "target_reached", 0.0)
         if error < -2 * self.takeoff_tolerance:
             return self.fault("takeoff_overshoot")
-        vz = max(-min(0.20, c.agl_vz_max), min(c.agl_vz_max, 2.0 * error))
+        vz = max(-min(0.20, c.agl_vz_max), min(c.takeoff_vz_max, 2.0 * error))
         if self._check_reversal(now, 1 if vz > 0.08 else 0, z, height):
             return self.fault("height_motion_reversed")
         if self._range_stalled(now, height, estimate.velocity[2], vz):

@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass, fields
 from math import isfinite
+from typing import Optional
 
 
 PX4_HEIGHT_SOURCES = {"气压计": 0, "GPS": 1, "视觉": 3}
@@ -42,6 +43,8 @@ class HeightConfig:
     agl_stable_s: float = 0.50
     agl_hold_s: float = 6.0
     agl_vz_max: float = 0.45
+    agl_takeoff_vz_max: Optional[float] = None
+    takeoff_max_s: Optional[float] = None
 
     @classmethod
     def from_knobs(cls, knobs):
@@ -67,9 +70,18 @@ class HeightConfig:
     def active(self):
         return self.agl_mode == "启用" or self.laser_takeoff or self.laser_landing
 
-    def takeoff_fits_preflight(self, height_m, reach_s, preflight_limit_s):
-        """保留档案端已有的起飞预检上限，运行时使用同一判定。"""
-        return height_m / self.agl_vz_max + reach_s + 2.0 < preflight_limit_s
+    @property
+    def takeoff_vz_max(self):
+        return self.agl_vz_max if self.agl_takeoff_vz_max is None else self.agl_takeoff_vz_max
+
+    def takeoff_time_error(self, height_m, reach_s, default_limit_s):
+        limit_s = default_limit_s if self.takeoff_max_s is None else self.takeoff_max_s
+        minimum_s = height_m / self.takeoff_vz_max + reach_s + 2.0
+        if minimum_s >= limit_s:
+            return (f"受保护起飞限速无法在起飞超时预检上限内到位。"
+                    f"目标升高 {height_m:g} m，爬升限速 {self.takeoff_vz_max:g} m/s，"
+                    f"最低估算时间 {minimum_s:.2f} s，当前校验时限 {limit_s:g} s。")
+        return None
 
     def recovery(self):
         """返回恢复边界和修正目标，每对数值按下限、上限排列。"""
@@ -123,8 +135,12 @@ HEIGHT_KNOBS = [
     _number("agl_hysteresis_m", "恢复回差", "m", 0.04, 0.50, True),
     _number("agl_stable_s", "恢复稳定窗口", "s", 0.20, 2.0, True),
     _number("agl_hold_s", "保护保持超时", "s", 2.0, 20.0, True),
-    _number("agl_vz_max", "激光控制垂直限速", "m/s", 0.15, 0.60, True),
+    _number("agl_vz_max", "降落与净空修正垂直限速", "m/s", 0.15, 0.60, True),
+    dict(_number("agl_takeoff_vz_max", "受保护起飞爬升限速", "m/s", 0.15, 1.0),
+         warn_hi=(0.60, "超过原建议值 0.60 m/s，请核对装机爬升能力和制动空间"),
+         help="只限制受保护起飞的上升速度。留空沿用原垂直限速。"),
 ]
 for knob in HEIGHT_KNOBS:
     default = getattr(HeightConfig(), knob["key"])
-    knob.update(group="离地高度保护", default=default, help=f"默认 {default}")
+    knob.update(group="离地高度保护", default=default)
+    knob.setdefault("help", f"默认 {default}")

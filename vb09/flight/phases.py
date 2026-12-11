@@ -115,15 +115,22 @@ def phase_takeoff():
     laser = managed and F.height.config.laser_takeoff
     if managed:
         F.height.prepare_stage((F.INITIAL_X, F.INITIAL_Y, F.INITIAL_YAW))
+    total_limit = (F.site_report or {}).get("knobs", {}).get("takeoff_max_s")
+    started = time.monotonic()
     set_phase("takeoff")
     target_z = F.INITIAL_Z + C.TAKEOFF_HEIGHT
     mode = "激光辅助" if laser else ("局部 Z 限速" if managed else "ZHOLD")
-    timeout = f"{C.TAKEOFF_TIMEOUT}s"
     t_end_budget = C.TAKEOFF_TIMEOUT
-    if managed:
+    timeout = f"{t_end_budget:g} s"
+    if total_limit is not None:
+        t_end_budget = total_limit
+        timeout = f"总时限 {total_limit:g} s"
+        if managed:
+            timeout += f"（等待离地最多 {min(C.TAKEOFF_TIMEOUT, total_limit):g} s）"
+    elif managed:
         climb_budget = C.takeoff_climb_budget_for(C.TAKEOFF_HEIGHT)
-        timeout = f"等待离地 {C.TAKEOFF_TIMEOUT:.0f}s + 爬升 {climb_budget:.0f}s"
-        t_end_budget = C.TAKEOFF_TIMEOUT + climb_budget
+        timeout = f"等待离地 {C.TAKEOFF_TIMEOUT:g} s + 离地后爬升 {climb_budget:g} s"
+        t_end_budget += climb_budget
     rospy.loginfo(f"[takeoff] {mode} xy=origin z={target_z:.2f} "
                   f"(dz=+{C.TAKEOFF_HEIGHT}) timeout={timeout}")
     if not managed:
@@ -131,13 +138,13 @@ def phase_takeoff():
 
     reach_frames_target = max(1, int(round(C.TAKEOFF_REACH_S * C.PHASE_LOOP_HZ)))
     # 受保护起飞由发布器按两段计时。这里保留整个阶段的兜底上限。
-    t_end = rospy.Time.now() + rospy.Duration(t_end_budget)
+    t_end = started + t_end_budget
     t_log = rospy.Time.now()
     reach_count = 0
     rate = rospy.Rate(C.PHASE_LOOP_HZ)
 
     with _safety_keys("takeoff") as keys:
-        while rospy.Time.now() < t_end:
+        while time.monotonic() < t_end:
             keys, _ = _poll_safety_keys(keys, "takeoff", allow_land=True)
             check_abort()
             if F.land_flag.is_set():
@@ -193,6 +200,8 @@ def phase_takeoff():
                     return z
             rate.sleep()
 
+    if total_limit is not None:
+        raise HeightFault("takeoff_total_timeout")
     if managed:
         raise HeightFault("protected_takeoff_timeout")
     zf = F.tele.z_filtered()

@@ -389,6 +389,7 @@ function createPatrolEditor(root, schema, onChange) {
           "　回程 " + route.return_route.map(p => p.id).join(" → ") + "\n" +
           "总航程 " + fx(route.distance_m) + " m · 最大半径 " + fx(route.max_radius_m) +
           " m · 巡航约 " + fx(route.transit_s, 1) + " s · 观察约 " + fx(route.observation_s, 1) + " s" +
+          "\n起飞高度 " + takeoffHeightText(derived) + " · " + takeoffTimeoutText(derived) +
           (route.terrain_clearance_checked === false ? "\n航点高度以起飞点为基准，离地净空待评估" : "")
         : "";
       drawMap();

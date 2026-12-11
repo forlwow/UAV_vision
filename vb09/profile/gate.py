@@ -674,8 +674,16 @@ def _gate_lines(g, d):
         hi_s = "%.2f m" % hc["agl_max_m"] if hc.get("agl_max_enable") == "启用" else "关"
         L.append("离地保护      模式 %s  下限 %s  上限 %s  起飞 %s  降落 %s"
                  % (hc.get("agl_mode"), lo_s, hi_s, hc.get("agl_takeoff"), hc.get("agl_landing")))
+    vz_max = d["speeds"].get("TAKEOFF_VZ_MAX")
+    if vz_max is not None:
+        L.append("起飞爬升限速  %.2f m/s" % vz_max)
     timeouts = d["timeouts"]
-    if "TAKEOFF_CLIMB_TIMEOUT" in timeouts:
+    if "TAKEOFF_TOTAL_TIMEOUT" in timeouts:
+        L.append("起飞总时限    %.1f s（从开始执行起飞到达到目标高度）" % timeouts["TAKEOFF_TOTAL_TIMEOUT"])
+        if vz_max is not None:
+            wait_limit = min(timeouts["TAKEOFF_TIMEOUT"], timeouts["TAKEOFF_TOTAL_TIMEOUT"])
+            L.append("等待离地上限  %.1f s" % wait_limit)
+    elif "TAKEOFF_CLIMB_TIMEOUT" in timeouts:
         L.append("起飞超时      等待离地 %.1f s  爬升 %.1f s"
                  % (timeouts["TAKEOFF_TIMEOUT"], timeouts["TAKEOFF_CLIMB_TIMEOUT"]))
     return L
