@@ -52,13 +52,27 @@ function renderPatrol(p) {
   el.hidden = !p;
   if (!p) return;
   const labels = {preflight: "预检", preflight_failed: "预检未通过", waiting: "等待终端 T",
-    patrol_transit: "前往航点", patrol_scan: "定点扫视", patrol_return: "原路回收",
-    complete: "已回到起飞点", aborted: "巡逻已结束"};
+    paused: "已暂停（手动接管）", cancelled: "已取消",
+    patrol_transit: "前往航点", patrol_scan: "定点扫视", patrol_review: "原位等待终端确认",
+    patrol_handoff: "已确认，移交后续模式", patrol_return: "原路回收",
+    complete: "巡逻完成（终点原地降落）", aborted: "巡逻已结束"};
+  const modeNames = {dock: "停靠", dash: "冲刺", shadow: "影子"};
   const obs = p.last_observation;
   const last = obs ? (obs.frames ? `${obs.frames} 帧，红点 ${obs.track_ids.join("、") || "无"}` : "缺少新鲜观测") : "";
+  const sum = p.summary;
+  const sumTxt = sum && sum.planned_sectors != null
+    ? `完成 ${sum.completed_sectors}/${sum.planned_sectors} 档（有效 ${sum.valid_obs_sectors}，缺测 ${sum.missing_obs_sectors}）`
+    : "";
+  const nextMode = p.mode || p.next_mode;
   el.textContent = ["巡逻", labels[p.state] || p.state, p.waypoint_id,
     p.sector_count && `扫视 ${p.sector_index}/${p.sector_count}`,
-    last && `第 ${obs.sector_index} 档 ${last}`, p.reason].filter(Boolean).join(" · ");
+    last && `第 ${obs.sector_index} 档 ${last}`,
+    p.candidate_ids?.length && `红点 ${p.candidate_ids.join("、")}${p.default_track_id != null ? `（默认 ${p.default_track_id}）` : ""}`,
+    p.track_id != null && `锁定轨迹 ${p.track_id}`,
+    nextMode && `后续模式 ${modeNames[nextMode] || nextMode}`,
+    p.remaining_s != null && `剩余 ${p.remaining_s} 秒（终端 yes / no 后回车）`,
+    sumTxt,
+    p.reason].filter(Boolean).join(" · ");
 }
 
 function _fmtHeightCfg(c) {
@@ -561,7 +575,7 @@ function renderGate(t, G) {
   // 控制段 (飞行脚本)
   const cmt = tg.commit || {};
   const past = cmt.passed || cmt.abort_ok === false;
-  setTile("#g-seg", t ? (SEG[tg.seg] || tg.seg || PHASE[t.phase] || t.phase) : "脚本未运行",
+  setTile("#g-seg", t ? (SEG[tg.seg] || tg.seg || PHASE[t.phase] || t.phase) : "脚本遥测不可用",
           !t ? "" : past ? "warn" : isGatePhase(t.phase) ? "ok" : "",
           nz(cmt.d) ? `提交点 ${fx(cmt.d, 1)} m` + (past ? " · 已过, 不可中止" : " · 可中止") :
           t && !isGatePhase(t.phase) ? "还没进穿环段" : "");

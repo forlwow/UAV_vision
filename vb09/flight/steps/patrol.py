@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-"""按预先校验的航线从 A 出发、定点观察、原路回收。"""
+"""按预先校验的航线从 A 出发、定点观察、终点原地降落或移交后续模式。"""
 from collections import deque
 import math
+import time
 
 import rospy
 
 from vb09.common.geom import clamp, vadd, vdot, vmul, vnorm, vsub, wrap_pi
-from vb09.flight import config as C
+from vb09.flight import config as C, mode_spec as _ms
 from vb09.flight.ctx import F, request_land, telem_put
 from vb09.flight.steps.base import Step, StepFail
 from vb09.flight.terminal_output import log_progress
+from vb09.profile.patrol import REVIEW_TIMEOUT_S
 
 
 XY_TOL = 0.25
@@ -47,6 +49,56 @@ class PatrolObserve(Step):
         self.takeoff_z = takeoff_z
         self.max_speed = route["speed_mps"]
         self.yaw_rate = math.radians(route["turn_rate_deg_s"])
+        self._last_dwell_s = 0.0
+        self._last_scores = {}
+        self._progress = None
+        self._stats = self._new_stats()
+
+    def _new_stats(self):
+        points = self.route.get("outbound") or []
+        planned = sum(360 // int(p.get("scan_step_deg", 90)) for p in points[1:])
+        return {
+            "planned_sectors": planned,
+            "completed_sectors": 0,
+            "valid_obs_sectors": 0,
+            "missing_obs_sectors": 0,
+            "tracks_seen": set(),
+            "review_count": 0,
+            "transit_s": 0.0,
+            "scan_s": 0.0,
+            "review_wait_s": 0.0,
+            "end_reason": None,
+        }
+
+    def has_progress(self):
+        return self._progress is not None
+
+    def paused_waypoint(self):
+        if self._progress is None:
+            return None
+        points = self.route.get("outbound") or []
+        idx = self._progress["wp_idx"]
+        if 0 <= idx < len(points):
+            return points[idx]["id"]
+        return None
+
+    def reset_progress(self):
+        self._progress = None
+
+    def summary(self):
+        st = self._stats
+        return {
+            "planned_sectors": st["planned_sectors"],
+            "completed_sectors": st["completed_sectors"],
+            "valid_obs_sectors": st["valid_obs_sectors"],
+            "missing_obs_sectors": st["missing_obs_sectors"],
+            "tracks_seen": sorted(st["tracks_seen"]),
+            "review_count": st["review_count"],
+            "transit_s": round(st["transit_s"], 2),
+            "scan_s": round(st["scan_s"], 2),
+            "review_wait_s": round(st["review_wait_s"], 2),
+            "end_reason": st["end_reason"],
+        }
 
     def _tick(self, ctx):
         dt = ctx.tick()
@@ -71,100 +123,113 @@ class PatrolObserve(Step):
         # 任何航点转弯都需要先稳定在该航点附近。
         leash = min(C.GATE_REPO_LEASH, 0.5)
         # 无速度前馈，实际航速也受位置环增益及领先量约束。
-        end = rospy.Time.now().to_sec() + length / min(speed, 0.5 * leash) + C.GATE_REPO_TIMEOUT
+        t_start = rospy.Time.now().to_sec()
+        end = t_start + length / min(speed, 0.5 * leash) + C.GATE_REPO_TIMEOUT
         progress, settle_s, unsteady_since = 0.0, 0.0, None
-        while True:
-            now, dt, est = self._tick(ctx)
-            offset = vsub(est.position, start)
-            actual = clamp(vdot(offset, unit), 0.0, length)
-            cross_track = vnorm(vsub(offset, vmul(unit, actual)))
-            if cross_track > 0.5 or progress - actual > 2.0 * leash:
-                _land(f"巡逻航段 {waypoint_id} 跟踪偏差超限")
-            progress = min(length, progress + speed * dt, actual + leash)
-            ctx.hold(vadd(start, vmul(unit, progress)))
-            if progress == length and settled(est, goal):
-                if unsteady_since is not None and now - unsteady_since > UNSETTLE_GRACE_S:
-                    settle_s = 0.0
-                unsteady_since = None
-                settle_s += dt
-                if settle_s >= STILL_S:
-                    return
-            elif settle_s > 0.0:
-                if unsteady_since is None:
-                    unsteady_since = now
-                if now - unsteady_since > UNSETTLE_GRACE_S:
-                    settle_s = 0.0
+        try:
+            while True:
+                now, dt, est = self._tick(ctx)
+                offset = vsub(est.position, start)
+                actual = clamp(vdot(offset, unit), 0.0, length)
+                cross_track = vnorm(vsub(offset, vmul(unit, actual)))
+                if cross_track > 0.5 or progress - actual > 2.0 * leash:
+                    _land(f"巡逻航段 {waypoint_id} 跟踪偏差超限")
+                progress = min(length, progress + speed * dt, actual + leash)
+                ctx.hold(vadd(start, vmul(unit, progress)))
+                if progress == length and settled(est, goal):
+                    if unsteady_since is not None and now - unsteady_since > UNSETTLE_GRACE_S:
+                        settle_s = 0.0
                     unsteady_since = None
-            if now >= end:
-                _land(f"巡逻航点 {waypoint_id} 到位超时")
-            if now - ctx.t_log >= 1.0:
-                ctx.t_log = now
-                log_progress(f"    [patrol] {waypoint_id} 剩余 {vnorm(vsub(goal, est.position)):.2f} m")
+                    settle_s += dt
+                    if settle_s >= STILL_S:
+                        return
+                elif settle_s > 0.0:
+                    if unsteady_since is None:
+                        unsteady_since = now
+                    if now - unsteady_since > UNSETTLE_GRACE_S:
+                        settle_s = 0.0
+                        unsteady_since = None
+                if now >= end:
+                    _land(f"巡逻航点 {waypoint_id} 到位超时")
+                if now - ctx.t_log >= 1.0:
+                    ctx.t_log = now
+                    log_progress(f"    [patrol] {waypoint_id} 剩余 {vnorm(vsub(goal, est.position)):.2f} m")
+        finally:
+            self._stats["transit_s"] += max(0.0, rospy.Time.now().to_sec() - t_start)
 
-    def _look(self, ctx, goal, yaw, dwell_s):
-        end = rospy.Time.now().to_sec() + abs(wrap_pi(yaw - ctx.yaw_sp)) / self.yaw_rate + C.GATE_REPO_TIMEOUT + dwell_s
+    def _look(self, ctx, goal, yaw, dwell_s, *, reviewed_tracks=None):
+        t_start = rospy.Time.now().to_sec()
+        end = t_start + abs(wrap_pi(yaw - ctx.yaw_sp)) / self.yaw_rate + C.GATE_REPO_TIMEOUT + dwell_s
         yaw_tol = math.radians(C.GATE_YAW_TOL_DEG)
         yaw_rate_max = math.radians(YAW_STILL_RATE_DEG)
         yaw_swing_max = math.radians(YAW_SWING_MAX_DEG)
         yaw_hist = deque()
         settle_s, dwell_done, began, unsteady_since = 0.0, 0.0, None, None
-        stamps, tracks, excluded = set(), set(), []
-        while True:
-            now, dt, est = self._tick(ctx)
-            step = self.yaw_rate * dt
-            ctx.yaw_sp = wrap_pi(ctx.yaw_sp + clamp(wrap_pi(yaw - ctx.yaw_sp), -step, step))
-            ctx.hold(goal)
-            if vnorm(vsub(est.position, goal)) > 0.5:
-                _land("巡逻扫视期间悬停漂移")
-            yaw_hist.append((now, est.yaw))
-            while len(yaw_hist) > 2 and now - yaw_hist[1][0] >= YAW_RATE_WINDOW_S:
-                yaw_hist.popleft()
-            yaw_span_t = now - yaw_hist[0][0]
-            if len(yaw_hist) >= 2 and yaw_span_t >= 0.5 * YAW_RATE_WINDOW_S:
-                yaw_speed = abs(wrap_pi(est.yaw - yaw_hist[0][1])) / yaw_span_t
-                rels = [wrap_pi(sample_yaw - yaw) for _, sample_yaw in yaw_hist]
-                yaw_swing = max(rels) - min(rels)
-            else:
-                yaw_speed = math.inf
-                yaw_swing = math.inf
-            steady = (settled(est, goal) and abs(wrap_pi(yaw - ctx.yaw_sp)) < 1e-6
-                      and abs(wrap_pi(yaw - est.yaw)) <= yaw_tol
-                      and yaw_speed <= yaw_rate_max
-                      and yaw_swing <= yaw_swing_max)
-            if steady:
-                if unsteady_since is not None:
+        stamps, tracks, excluded, scores = set(), set(), [], {}
+        try:
+            while True:
+                now, dt, est = self._tick(ctx)
+                step = self.yaw_rate * dt
+                ctx.yaw_sp = wrap_pi(ctx.yaw_sp + clamp(wrap_pi(yaw - ctx.yaw_sp), -step, step))
+                ctx.hold(goal)
+                if vnorm(vsub(est.position, goal)) > 0.5:
+                    _land("巡逻扫视期间悬停漂移")
+                yaw_hist.append((now, est.yaw))
+                while len(yaw_hist) > 2 and now - yaw_hist[1][0] >= YAW_RATE_WINDOW_S:
+                    yaw_hist.popleft()
+                yaw_span_t = now - yaw_hist[0][0]
+                if len(yaw_hist) >= 2 and yaw_span_t >= 0.5 * YAW_RATE_WINDOW_S:
+                    yaw_speed = abs(wrap_pi(est.yaw - yaw_hist[0][1])) / yaw_span_t
+                    rels = [wrap_pi(sample_yaw - yaw) for _, sample_yaw in yaw_hist]
+                    yaw_swing = max(rels) - min(rels)
+                else:
+                    yaw_speed = math.inf
+                    yaw_swing = math.inf
+                steady = (settled(est, goal) and abs(wrap_pi(yaw - ctx.yaw_sp)) < 1e-6
+                          and abs(wrap_pi(yaw - est.yaw)) <= yaw_tol
+                          and yaw_speed <= yaw_rate_max
+                          and yaw_swing <= yaw_swing_max)
+                if steady:
+                    if unsteady_since is not None:
+                        if now - unsteady_since > UNSETTLE_GRACE_S:
+                            settle_s, dwell_done, began, unsteady_since = 0.0, 0.0, None, None
+                            stamps.clear()
+                            tracks.clear()
+                            excluded.clear()
+                            scores.clear()
+                        else:
+                            excluded.append((unsteady_since, now))
+                            unsteady_since = None
+                    if began is None:
+                        settle_s += dt
+                        if settle_s >= STILL_S:
+                            began = now
+                    if began is not None:
+                        dwell_done += dt
+                        self._observe(ctx, now, began, stamps, tracks, excluded, scores)
+                        if dwell_done >= dwell_s or (reviewed_tracks is not None and tracks - reviewed_tracks):
+                            self._last_dwell_s = dwell_done
+                            self._last_scores = scores
+                            return len(stamps), sorted(tracks)
+                elif settle_s > 0.0 or began is not None:
+                    if unsteady_since is None:
+                        unsteady_since = now
                     if now - unsteady_since > UNSETTLE_GRACE_S:
                         settle_s, dwell_done, began, unsteady_since = 0.0, 0.0, None, None
                         stamps.clear()
                         tracks.clear()
                         excluded.clear()
-                    else:
-                        excluded.append((unsteady_since, now))
-                        unsteady_since = None
-                if began is None:
-                    settle_s += dt
-                    if settle_s >= STILL_S:
-                        began = now
-                if began is not None:
-                    dwell_done += dt
-                    self._observe(ctx, now, began, stamps, tracks, excluded)
-                    if dwell_done >= dwell_s:
-                        return len(stamps), sorted(tracks)
-            elif settle_s > 0.0 or began is not None:
-                if unsteady_since is None:
-                    unsteady_since = now
-                if now - unsteady_since > UNSETTLE_GRACE_S:
-                    settle_s, dwell_done, began, unsteady_since = 0.0, 0.0, None, None
-                    stamps.clear()
-                    tracks.clear()
-                    excluded.clear()
-            if now >= end:
-                _land("巡逻扫视到位超时")
+                        scores.clear()
+                if now >= end:
+                    _land("巡逻扫视到位超时")
+        finally:
+            self._stats["scan_s"] += max(0.0, rospy.Time.now().to_sec() - t_start)
 
     @staticmethod
-    def _observe(ctx, now, began, stamps, tracks, excluded=()):
+    def _observe(ctx, now, began, stamps, tracks, excluded=(), scores=None):
         st, age = ctx.gate_in.latest()
-        if (not isinstance(st, dict) or st.get("sim") or st.get("ver_bad")
+        if (not isinstance(st, dict) or (st.get("sim") and not (C.GATE_SHADOW or C.GATE_ALLOW_SIM_DRIVE))
+                or st.get("ver_bad")
                 or st.get("pose") != "ok" or not -0.05 <= age <= C.GATE_STATUS_MAX_AGE):
             return
         stamp = st.get("t")
@@ -184,24 +249,179 @@ class PatrolObserve(Step):
                 updated_t = stamp - sample_age
                 if updated_t >= began and not any(t0 <= updated_t < t1 for t0, t1 in excluded):
                     tracks.add(track_id)
+                    if scores is not None:
+                        scores[track_id] = max(scores.get(track_id, 0.0), float(score))
 
-    def _scan(self, ctx, goal, point, yaw):
+    def _tick_hold(self, ctx, goal):
+        now, _, est = self._tick(ctx)
+        if vnorm(vsub(est.position, goal)) > 0.5:
+            _land("巡逻原位悬停期间位置偏差超限")
+        ctx.hold(goal)
+        return now
+
+    @staticmethod
+    def _parse_review(flags):
+        """解析终端确认标记 → (类型, 显式轨迹ID或None, 附带文本)。冲突输入绝不自动解释为同意。"""
+        has_no = "review_no" in flags
+        yes_flags = sorted(
+            f for f in flags
+            if f == "review_yes" or (isinstance(f, str) and f.startswith("review_yes:"))
+        )
+        invalids = sorted(
+            f[len("review_invalid:"):] for f in flags
+            if isinstance(f, str) and f.startswith("review_invalid:")
+        )
+        if (has_no and yes_flags) or len(yes_flags) > 1:
+            return "conflict", None, None
+        if has_no:
+            return "no", None, None
+        if yes_flags:
+            flag = yes_flags[0]
+            if flag == "review_yes":
+                return "yes", None, None
+            return "yes", int(flag.split(":", 1)[1]), None
+        if invalids:
+            return "invalid", None, invalids[0]
+        return None, None, None
+
+    def _review(self, ctx, goal, waypoint, sector, tracks, scores=None):
+        mode_label = (_ms.MODE_SPECS.get(C.MISSION_MODE) or {}).get("label", C.MISSION_MODE)
+        snapshot_tracks = set(tracks)
+        ordered = sorted(snapshot_tracks, key=lambda tid: (-(scores or {}).get(tid, 0.0), tid))
+        default_id = ordered[0]
+        ctx.set_seg("patrol_review", f"{waypoint} 原位悬停，等待红点确认")
+        ctx.keys.begin_review()
+        self._stats["review_count"] += 1
+        if len(ordered) > 1:
+            rospy.loginfo(f"[巡逻] 航点 {waypoint} 第 {sector} 档发现多个红点 {ordered}（默认轨迹 {default_id}）。"
+                          f"请在 {REVIEW_TIMEOUT_S} 秒内输入 yes（结束巡逻并默认选 {default_id} 进入{mode_label}模式）、"
+                          f"yes <轨迹ID>，或 no 继续巡逻，然后按回车。")
+        else:
+            rospy.loginfo(f"[巡逻] 航点 {waypoint} 第 {sector} 档发现红点 {ordered}。"
+                          f"请在 {REVIEW_TIMEOUT_S} 秒内输入 yes 结束巡逻并进入{mode_label}模式（轨迹 {default_id}），"
+                          f"或 no 继续巡逻，然后按回车。")
+        started = time.monotonic()
+        end = started + REVIEW_TIMEOUT_S
+        last_remaining = None
+        dirty_telem = True
+        try:
+            while True:
+                now = self._tick_hold(ctx, goal)
+                remaining = max(0, math.ceil(end - time.monotonic()))
+                if remaining != last_remaining or dirty_telem:
+                    telem_put("patrol", {"state": "patrol_review", "waypoint_id": waypoint,
+                                         "sector_index": sector, "candidate_ids": ordered,
+                                         "default_track_id": default_id,
+                                         "remaining_s": remaining, "next_mode": C.MISSION_MODE})
+                    last_remaining = remaining
+                    dirty_telem = False
+                if not remaining:
+                    rospy.loginfo("[巡逻] 等待确认超时，继续扫视。")
+                    return None
+                kind, explicit_id, detail = self._parse_review(ctx.flags)
+                if kind == "conflict":
+                    rospy.logwarn("[巡逻] 检测到冲突或重复确认输入，未执行任何授权；请重新单独输入 yes / yes <轨迹ID> / no 后回车。")
+                    continue
+                if kind == "invalid":
+                    rospy.logwarn(f"[巡逻] 未识别输入 {detail!r}，请输入完整 yes、yes <轨迹ID> 或 no 后回车。")
+                    continue
+                if kind == "no":
+                    rospy.loginfo("[巡逻] 操作员选择继续巡逻。")
+                    return None
+                if kind == "yes":
+                    fresh, fresh_scores = set(), {}
+                    self._observe(ctx, now, now - C.GATE_STATUS_MAX_AGE, set(), fresh, scores=fresh_scores)
+                    if explicit_id is not None:
+                        if explicit_id not in snapshot_tracks and explicit_id not in fresh:
+                            rospy.logwarn(f"[巡逻] 轨迹 {explicit_id} 不在当前候选 {ordered} 中，请重新输入。")
+                            continue
+                        if explicit_id in fresh:
+                            chosen = explicit_id
+                        else:
+                            rospy.logwarn(f"[巡逻] 轨迹 {explicit_id} 已离开画面或观测已过期，继续搜索。")
+                            return None
+                    else:
+                        # 严格保持授权一致性：仅确认提示展示的默认轨迹，不静默替换成其他轨迹
+                        if default_id in fresh:
+                            chosen = default_id
+                        elif fresh:
+                            old_default = default_id
+                            snapshot_tracks = set(fresh)
+                            ordered = sorted(fresh, key=lambda tid: (-fresh_scores.get(tid, 0.0), tid))
+                            default_id = ordered[0]
+                            dirty_telem = True
+                            rospy.logwarn(
+                                f"[巡逻] 原默认轨迹 {old_default} 已不在最新观测中（当前可见 {ordered}），"
+                                f"本次 yes 未自动改选；请重新输入 yes（默认 {default_id}）、yes <轨迹ID> 或 no 继续巡逻。"
+                            )
+                            continue
+                        else:
+                            rospy.logwarn("[巡逻] 候选已离开画面或观测已过期，继续搜索。")
+                            return None
+                    ctx.gate_in.send_select({"mode": "track", "trk_id": int(chosen)}, why="巡逻终端确认")
+                    self._stats["end_reason"] = "handoff"
+                    telem_put("patrol", {"state": "patrol_handoff", "waypoint_id": waypoint,
+                                         "sector_index": sector, "track_id": chosen,
+                                         "mode": C.MISSION_MODE, "summary": self.summary()})
+                    rospy.loginfo(f"[巡逻] 已确认红点轨迹 {chosen}，结束巡逻并移交进入{mode_label}模式。")
+                    return chosen
+        finally:
+            self._stats["review_wait_s"] += max(0.0, time.monotonic() - started)
+            ctx.keys.end_review()
+
+    def _scan(self, ctx, goal, point, yaw, *, start_sector=0, reviewed_tracks=None):
         ctx.set_seg("patrol_scan", f"{point['id']} 定点扫视")
         step = point["scan_step_deg"]
         count = 360 // step
         last_observation = None
-        for i in range(count):
-            status = {"state": "patrol_scan", "waypoint_id": point["id"],
-                      "sector_index": i + 1, "sector_count": count}
-            telem_put("patrol", dict(status, last_observation=last_observation))
-            frames, tracks = self._look(ctx, goal, wrap_pi(yaw + math.radians(i * step)), point["dwell_s"])
-            last_observation = {"sector_index": i + 1, "frames": frames, "track_ids": tracks}
-            telem_put("patrol", dict(status, last_observation=last_observation))
-            observed = f"{frames} 帧，红点轨迹 {tracks}" if frames else "缺少新鲜观测"
-            rospy.loginfo(f"[patrol] {point['id']} 扫视 {i + 1}/{count}，{observed}")
+        reviewed_tracks = set() if reviewed_tracks is None else set(reviewed_tracks)
+        for i in range(start_sector, count):
+            if self._progress is not None:
+                self._progress["sector_idx"] = i
+                self._progress["reviewed_tracks"] = set(reviewed_tracks)
+            sector_yaw = wrap_pi(yaw + math.radians(i * step))
+            remaining_dwell = float(point["dwell_s"])
+            total_frames = 0
+            seen_tracks = set()
+            while True:
+                status = {"state": "patrol_scan", "waypoint_id": point["id"],
+                          "sector_index": i + 1, "sector_count": count}
+                telem_put("patrol", dict(status, last_observation=last_observation))
+                frames, tracks = self._look(ctx, goal, sector_yaw, remaining_dwell,
+                                            reviewed_tracks=reviewed_tracks)
+                total_frames += frames
+                seen_tracks.update(tracks)
+                self._stats["tracks_seen"].update(tracks)
+                remaining_dwell = max(0.0, remaining_dwell - self._last_dwell_s)
+                last_observation = {"sector_index": i + 1, "frames": total_frames,
+                                    "track_ids": sorted(seen_tracks)}
+                telem_put("patrol", dict(status, last_observation=last_observation))
+                candidates = set(tracks) - reviewed_tracks
+                if candidates:
+                    reviewed_tracks.update(candidates)
+                    if self._progress is not None:
+                        self._progress["reviewed_tracks"] = set(reviewed_tracks)
+                    chosen = self._review(ctx, goal, point["id"], i + 1, candidates,
+                                          scores=self._last_scores)
+                    if chosen is not None:
+                        return {"goal": goal, "waypoint_id": point["id"],
+                                "sector_index": i + 1, "trk_id": chosen,
+                                "summary": self.summary()}
+                    ctx.set_seg("patrol_scan", f"{point['id']} 继续扫视")
+                    if remaining_dwell > 1e-3:
+                        continue
+                self._stats["completed_sectors"] += 1
+                if total_frames > 0:
+                    self._stats["valid_obs_sectors"] += 1
+                else:
+                    self._stats["missing_obs_sectors"] += 1
+                observed = f"{total_frames} 帧，红点轨迹 {sorted(seen_tracks)}" if total_frames else "缺少新鲜观测"
+                rospy.loginfo(f"[patrol] {point['id']} 扫视 {i + 1}/{count}，{observed}")
+                break
         self._look(ctx, goal, yaw, 0.0)
+        return None
 
-    def run(self, ctx, lock):
+    def run(self, ctx, lock, *, resume=False):
         ox, oy, oz = ctx.origin
         cosine, sine = math.cos(self.heading), math.sin(self.heading)
         points = self.route["outbound"]
@@ -229,24 +449,64 @@ class PatrolObserve(Step):
                     retry=False,
                 )
         _, _, est = self._tick(ctx)
-        if not settled(est, world[0]):
-            d = vsub(est.position, world[0])
-            raise StepFail(
-                f"请在起飞点 A 的起飞高度悬停，稳住后再按 T 开始巡逻"
-                f"（偏离水平 {math.hypot(*d[:2]):.2f}m，高度 {d[2]:+.2f}m，速度 {vnorm(est.velocity):.2f}m/s）"
+        if resume and self._progress is not None:
+            start_wp = self._progress["wp_idx"]
+            start_sector = self._progress["sector_idx"]
+            saved_reviewed = set(self._progress.get("reviewed_tracks") or ())
+            cur_r = math.hypot(est.position[0] - ox, est.position[1] - oy)
+            cur_dz = est.position[2] - oz
+            if cur_r > C.GATE_XY_MAX or not (z_min - 0.15 <= cur_dz <= z_max + 0.15):
+                raise StepFail(
+                    f"当前位置超出恢复巡逻安全范围（水平 {cur_r:.2f}m / 高度 {cur_dz:+.2f}m），"
+                    "请先在手动段调回范围内再按 T 恢复，或按 N/L 处置"
+                )
+            rospy.loginfo(
+                f"[patrol] 从当前位置恢复巡逻，继续前往 {points[start_wp]['id']}"
+                + (f"（第 {start_sector + 1} 档）" if start_sector > 0 else "")
             )
-        for i in range(1, len(world)):
-            start, goal, point = world[i - 1], world[i], points[i]
+            first_start = est.position
+        else:
+            if not settled(est, world[0]):
+                d = vsub(est.position, world[0])
+                raise StepFail(
+                    f"请在起飞点 A 的起飞高度悬停，稳住后再按 T 开始巡逻"
+                    f"（偏离水平 {math.hypot(*d[:2]):.2f}m，高度 {d[2]:+.2f}m，速度 {vnorm(est.velocity):.2f}m/s）"
+                )
+            self._stats = self._new_stats()
+            start_wp, start_sector, saved_reviewed = 1, 0, set()
+            first_start = world[0]
+
+        for i in range(start_wp, len(world)):
+            start = first_start if i == start_wp else world[i - 1]
+            goal, point = world[i], points[i]
+            sector0 = start_sector if i == start_wp else 0
+            reviewed0 = saved_reviewed if i == start_wp else set()
+            self._progress = {"wp_idx": i, "sector_idx": sector0, "reviewed_tracks": set(reviewed0)}
             self._leg(ctx, start, goal, point["id"])
-            dx, dy, _ = vsub(goal, start)
+            dx, dy, _ = vsub(goal, world[i - 1])
             if "look_yaw_deg" in point:
                 yaw = self.heading + math.radians(point["look_yaw_deg"])
             else:
                 yaw = math.atan2(dy, dx) if math.hypot(dx, dy) else ctx.yaw_sp
-            self._scan(ctx, goal, point, yaw)
-        for i in range(len(world) - 2, -1, -1):
-            self._leg(ctx, world[i + 1], world[i], points[i]["id"], returning=True)
+            handoff = self._scan(ctx, goal, point, yaw, start_sector=sector0, reviewed_tracks=reviewed0)
+            if handoff is not None:
+                self._progress = None
+                handoff["z_ground"] = z_ground
+                return handoff
+
+        # 当前版本正常任务结束统一原地降落（返航功能暂缓）
+        self._progress = None
+        self._stats["end_reason"] = "completed_land_in_place"
+        last_wp = points[-1]["id"]
+        summary = self.summary()
         ctx.outcome = "patrol_complete"
-        telem_put("patrol", {"state": "complete", "waypoint_id": "A"})
-        rospy.loginfo("[patrol] 已回到 A，进入降落")
+        telem_put("patrol", {"state": "complete", "waypoint_id": last_wp,
+                             "landing_policy": "land_in_place", "summary": summary})
+        rospy.loginfo(
+            f"[patrol] 巡逻完成（终点 {last_wp}），当前位置原地降落。"
+            f"统计：完成 {summary['completed_sectors']}/{summary['planned_sectors']} 档"
+            f"（有效观测 {summary['valid_obs_sectors']}，缺测 {summary['missing_obs_sectors']}），"
+            f"航行 {summary['transit_s']:.1f}s / 扫视 {summary['scan_s']:.1f}s / 确认等待 {summary['review_wait_s']:.1f}s"
+        )
         return None
+

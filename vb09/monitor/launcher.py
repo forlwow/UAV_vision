@@ -5,6 +5,7 @@ vb09/monitor/launcher.py —— 配置页: dry-run / 写档案 / 生成启动脚
 2026-10-30 第 5 步从 flight_monitor.py 原样搬来 (tools/dev/split_monitor.py)。
 """
 
+import hashlib
 import json
 import math
 import os
@@ -18,7 +19,9 @@ import threading
 import time
 from datetime import datetime
 
-from vb09.monitor.common import _no_script_msg, fp, script_for
+from vb09.flight.ground_clearance_input import ground_clearance_envelope
+from vb09.flight.height_config import HeightConfig
+from vb09.monitor.common import SCRIPT_NODE, _no_script_msg, fp, script_for
 from vb09.monitor.store import STORE
 from vb09.profile import patrol
 
@@ -27,10 +30,19 @@ from vb09.profile import patrol
 # 配置: dry-run / 写档案
 # =============================================================================
 _preview_lock = threading.Lock()
+launcher_write_lock = threading.Lock()
 # 档案名: 中文/字母/数字/_ - . 都行 (★2026-10-21 加了 "."; 以前"穿环快速2.5"这种名字在网页里读不出来,
 #   表单被静默清空成代码默认值)。不许: 路径分隔符、空白、引号等 shell 特殊字符、以 . 或 - 开头、".."
 NAME_RE = re.compile(r"^(?![.\-])(?!.*\.\.)[\w一-鿿\-.]{1,40}$")
 SET_RE = re.compile(r"^[A-Z][A-Z0-9_]*=[^\s]+$")
+
+
+def config_digest(knobs, sets):
+    """对归一化后的旋钮与 set 覆盖生成稳定摘要（不含注释时间戳），用于核对网页表单与启动脚本是否一致。"""
+    if fp is None:
+        return None
+    canonical = fp.format_conf(knobs or {}, header=None, sets=list(sets or ()))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 def normalize_knobs(raw):
@@ -94,7 +106,78 @@ def normalize_config(body):
     return knobs, normalize_sets(body.get("sets"))
 
 
-def dry_run(args, knobs, sets):
+def _compare_clearance_fields(ros, local, ros_env, local_env):
+    """Compare explicit presence as well as normalized values for the displayed fields."""
+    diffs = []
+    for key, label in (
+        ("enabled", "enabled"),
+        ("control_limits", "control_limits_m"),
+        ("ground_slant_limits", "ground_slant_limits_m"),
+        ("reliable_slant_min", "reliable_slant_min_m"),
+    ):
+        if (label in ros) != (label in local):
+            missing = "YAML" if label in ros else "ROS"
+            diffs.append(f"{label} 在 {missing} 中缺失")
+        elif ros_env[key] != local_env[key]:
+            diffs.append(f"{label}: ROS={ros_env[key]} ≠ YAML={local_env[key]}")
+    return diffs
+
+
+def _installed_ground_clearance(script, *, offline=False):
+    """优先核对 ROS 中已加载的装机范围，离线时读取脚本随附的配置，并比对两份配置的关键差异。"""
+    try:
+        import yaml
+    except ImportError as exc:
+        raise ValueError("需要 PyYAML 才能核对离地观测装机配置") from exc
+
+    ros_source = f"{SCRIPT_NODE}/ground_clearance"
+    yaml_source = os.path.join(os.path.dirname(os.path.realpath(script)), "config", "ground_clearance.yaml")
+    ros_contents = None
+    if not offline and shutil.which("rosparam"):
+        try:
+            result = subprocess.run(["rosparam", "get", ros_source], capture_output=True,
+                                    encoding="utf-8", timeout=2)
+            if result.returncode == 0:
+                ros_contents = result.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    yaml_contents = None
+    try:
+        with open(yaml_source, encoding="utf-8") as file:
+            yaml_contents = file.read()
+    except (OSError, UnicodeError):
+        yaml_contents = None
+
+    if ros_contents is not None:
+        source, contents = ros_source, ros_contents
+    elif yaml_contents is not None:
+        source, contents = yaml_source, yaml_contents
+    else:
+        raise ValueError(f"无法读取离地观测装机配置 {yaml_source}")
+
+    try:
+        params = yaml.safe_load(contents)
+        env = ground_clearance_envelope(params)
+    except (yaml.YAMLError, ValueError) as exc:
+        raise ValueError(f"离地观测装机配置 {source} 无效：{exc}") from exc
+    if not env["enabled"] or env["control_limits"] is None:
+        raise ValueError(f"{source} 须启用离地观测并配置装机实测 control_limits_m")
+
+    if ros_contents is None:
+        return env, source, [], "not_compared"
+    if yaml_contents is None:
+        return env, source, [], "unavailable"
+    try:
+        local = yaml.safe_load(yaml_contents)
+        local_env = ground_clearance_envelope(local)
+    except (yaml.YAMLError, ValueError):
+        return env, source, [], "unavailable"
+    diffs = _compare_clearance_fields(params, local, env, local_env)
+    return env, source, diffs, "different" if diffs else "equal"
+
+
+def dry_run(args, knobs, sets, *, for_launcher=False):
     """
     把旋钮 + set 写进临时档案, 跑 <飞行脚本> --dry-run --json。
     set 也写进档案 (而不是拼 --set), 预览走的就是保存后真正起飞时的同一条路径。
@@ -108,6 +191,8 @@ def dry_run(args, knobs, sets):
             return {"ok": False, "errors": [_no_script_msg(args, task)]}
         cmd = [sys.executable, "-X", "utf8", script, "--sites-dir", tmp,
                "--site", "__preview__", "--dry-run", "--json"]
+        if for_launcher and patrol.enabled(knobs):
+            cmd.append("--patrol-live")
         with _preview_lock:
             p = subprocess.run(cmd, cwd=os.path.dirname(script),
                                capture_output=True, encoding="utf-8", timeout=30)
@@ -120,6 +205,67 @@ def dry_run(args, knobs, sets):
         if res.get("ok") and patrol.enabled(knobs) and not (res.get("derived") or {}).get("patrol"):
             res["ok"] = False
             res["errors"] = ["当前校验脚本未返回巡逻航线，请检查脚本版本"]
+        if res.get("ok") and for_launcher and patrol.enabled(knobs) and not res.get("patrol_live"):
+            res["ok"] = False
+            res["errors"] = ["当前飞行脚本未确认完成巡逻启动档案校验，请核对脚本版本"]
+        if res.get("ok"):
+            height = HeightConfig.from_knobs(res.get("knobs", knobs))
+            if height.active:
+                try:
+                    env, source, diffs, comparison = _installed_ground_clearance(script, offline=getattr(args, "fake", False))
+                    lo, upper = env["control_limits"]
+                    res["clearance_source"] = "ros" if source == f"{SCRIPT_NODE}/ground_clearance" else "yaml"
+                    res["clearance_comparison"] = comparison
+                    if comparison == "unavailable":
+                        res.setdefault("warnings", []).append("本地 YAML 无法读取或解析，无法与 ROS 参数比对。")
+                    if diffs:
+                        res["clearance_diff"] = diffs
+                        res.setdefault("warnings", []).append(
+                            "ROS 实时净空参数与本地 config/ground_clearance.yaml 不一致：" + "；".join(diffs)
+                        )
+                    takeoff_h = (res.get("derived") or {}).get("takeoff_height")
+                    if not isinstance(takeoff_h, (float, int)) or not math.isfinite(takeoff_h):
+                        raise ValueError("校验脚本未返回有效的起飞高度")
+                    if not height.takeoff_fits_clearance(takeoff_h, upper):
+                        raise ValueError(f"起飞高度 {takeoff_h:g} m 与制动余量 {height.agl_margin_m:g} m "
+                                         f"之和须低于装机净空上限 {upper:g} m（{source}），并预留实测静置净空")
+                    gs = env.get("ground_slant_limits")
+                    if gs is not None:
+                        gs_lo, gs_hi = gs
+                        if not height.takeoff_fits_clearance(takeoff_h, upper, baseline_m=gs_lo):
+                            raise ValueError(
+                                f"计入装机最低静置净空 {gs_lo:g} m 后，起飞高度 {takeoff_h:g} m 与制动余量 "
+                                f"{height.agl_margin_m:g} m 之和将触及起飞净空上限（{min(upper, height.agl_takeoff_max_m):g} m），"
+                                "现场预检必然拒绝"
+                            )
+                        if not height.takeoff_fits_clearance(takeoff_h, upper, baseline_m=gs_hi):
+                            res.setdefault("warnings", []).append(
+                                f"起飞高度 {takeoff_h:g} m 叠加制动余量后接近上限，若现场静置净空接近 "
+                                f"{gs_hi:g} m 可能被机载预检拒绝，建议适当提高 agl_takeoff_max_m"
+                            )
+                    if height.agl_mode == "启用":
+                        _, targets = height.recovery()
+                        for side, bound, target in zip(("下限", "上限"), (height.lower, height.upper), targets):
+                            if bound is None:
+                                continue
+                            if not lo + height.agl_margin_m < bound < upper - height.agl_margin_m:
+                                raise ValueError(
+                                    f"飞行净空{side} {bound:g} m 与制动余量 {height.agl_margin_m:g} m "
+                                    f"超出装机可靠测距范围 [{lo:g}, {upper:g}] m（{source}）"
+                                )
+                            if not lo < target < upper:
+                                raise ValueError(
+                                    f"飞行净空{side}恢复目标 {target:.3f} m 须位于装机可靠测距范围 "
+                                    f"({lo:.3f}, {upper:.3f}) m 内（{source}）"
+                                )
+                    if height.laser_landing and not lo + 0.15 <= height.agl_land_handoff_m < upper - 0.10:
+                        raise ValueError(
+                            f"降落交接净空 {height.agl_land_handoff_m:g} m 须高于装机近距下限至少 0.15 m"
+                            f"（≥ {lo + 0.15:.2f} m）并低于远端上限至少 0.10 m（{source}）"
+                        )
+                except ValueError as exc:
+                    res["ok"] = False
+                    res["errors"] = [str(exc)]
         res["stderr"] = (p.stderr or "")[-2000:]
         res["exit_code"] = p.returncode
         res["script"] = os.path.basename(script)
@@ -128,6 +274,21 @@ def dry_run(args, knobs, sets):
         return {"ok": False, "errors": ["dry-run 超时"]}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def preview_config(args, knobs, sets):
+    result = dry_run(args, knobs, sets)
+    result["validation_mode"] = "dry-run"
+    result["monitor_mode"] = "fake" if getattr(args, "fake", False) else "ros"
+    result["config_digest"] = config_digest(knobs, sets)
+    if result.get("ok") and patrol.enabled(knobs):
+        live = dry_run(args, knobs, sets, for_launcher=True)
+        result["launcher_ok"] = bool(live.get("ok"))
+        result["launcher_errors"] = live.get("errors", [])
+        for key in ("warnings", "clearance_source", "clearance_diff", "clearance_comparison"):
+            if key in live:
+                result["launcher_" + key] = live[key]
+    return result
 
 
 def script_cmd(args, tail="", script=None):
@@ -176,10 +337,9 @@ def save_site(args, body):
         knobs, sets = normalize_config(body)
     except ValueError as e:
         return 400, {"ok": False, "error": str(e)}
-    preview_only = patrol.enabled(knobs)
-    if preview_only and body.get("launcher"):
-        return 422, {"ok": False, "error": patrol.TERMINAL_ONLY}
-    res = dry_run(args, knobs, sets)
+    patrol_live = patrol.enabled(knobs)
+    with_launcher = bool(body.get("launcher"))
+    res = dry_run(args, knobs, sets, for_launcher=with_launcher)
     if not res.get("ok"):
         return 422, {"ok": False, "error": "校验不通过, 不保存",
                      "errors": res.get("errors", [])}
@@ -198,16 +358,15 @@ def save_site(args, body):
     os.replace(tmp, path)
     script = script_for(args, knobs)[1]
     STORE.add_event("INFO", "已保存现场档案 %s" % name, "monitor")
-    if preview_only:
-        tail = "--sites-dir %s --site %s" % (shlex.quote(os.path.abspath(d)), shlex.quote(name))
-        return 200, {"ok": True, "path": path, "preview_only": True,
-                     "dry_run_command": script_cmd(args, tail + " --dry-run", script),
-                     "patrol_check_command": script_cmd(args, tail + " --patrol-live --dry-run", script)}
-    # set 已经在档案里了 → 启动命令只有 --site, 不会因为少复制一段而变成另一套配置
-    cmd = script_cmd(args, "--site %s" % name, script)
-    out = {"ok": True, "path": path, "command": cmd, "dry_run_command": cmd + " --dry-run"}
-    if body.get("launcher"):
-        out["launcher"] = write_launcher(args, name, script=script)
+    tail = "--sites-dir %s --site %s" % (shlex.quote(os.path.abspath(d)), shlex.quote(name))
+    cmd = script_cmd(args, tail, script)
+    out = {"ok": True, "path": path, "dry_run_command": cmd + " --dry-run"}
+    if patrol_live:
+        out.update(patrol_enabled=True, patrol_check_command=cmd + " --patrol-live --dry-run")
+    else:
+        out["command"] = cmd
+    if with_launcher:
+        out["launcher"] = write_launcher(args, name, conf=path, script=script, patrol_live=patrol_live)
     return 200, out
 
 
@@ -231,9 +390,7 @@ def temp_launcher(args, body):
         knobs, sets = normalize_config(body)
     except ValueError as e:
         return 400, {"ok": False, "error": str(e)}
-    if patrol.enabled(knobs):
-        return 422, {"ok": False, "error": patrol.TERMINAL_ONLY}
-    res = dry_run(args, knobs, sets)
+    res = dry_run(args, knobs, sets, for_launcher=True)
     if not res.get("ok"):
         return 422, {"ok": False, "error": "校验不通过, 不生成",
                      "errors": res.get("errors", [])}
@@ -249,7 +406,8 @@ def temp_launcher(args, body):
     os.replace(tmp, path)
     return 200, {"ok": True, "path": path,
                  "launcher": write_launcher(args, TEMP_SITE, conf=path, temp=True,
-                                            script=script_for(args, knobs)[1])}
+                                            script=script_for(args, knobs)[1],
+                                            patrol_live=patrol.enabled(knobs))}
 
 
 # =============================================================================
@@ -282,12 +440,12 @@ def _tilde(p):
     return "~" + p[len(home):] if p == home or p.startswith(home + os.sep) else p
 
 
-def write_launcher(args, name, conf=None, temp=False, script=None):
+def write_launcher(args, name, conf=None, temp=False, script=None, *, patrol_live=False):
     """按档案 name 生成启动脚本。调用方负责先校验档案 (dry-run 通过)。
     conf/temp: 临时配置 (不在档案目录里, 见 temp_launcher)。
     script: 用哪个飞行脚本 (按档案的任务选, 见 script_for); 不给 = 默认任务的脚本。"""
-    script = script or args.script
-    conf = conf or os.path.join(os.path.expanduser(args.sites_dir), name + ".conf")
+    script = os.path.abspath(script or args.script)
+    conf = os.path.abspath(conf or os.path.join(os.path.expanduser(args.sites_dir), name + ".conf"))
     path = os.path.expanduser(args.launcher)
     now = time.time()
     vals = {
@@ -302,6 +460,7 @@ def write_launcher(args, name, conf=None, temp=False, script=None):
         "Q_DIR": shlex.quote(os.path.dirname(script)),
         "Q_SCRIPT": shlex.quote(os.path.basename(script)),
         "TEMP": "1" if temp else "0",
+        "PATROL_LIVE": "1" if patrol_live else "0",
     }
     text = LAUNCHER_TMPL
     for k, v in vals.items():
@@ -313,7 +472,8 @@ def write_launcher(args, name, conf=None, temp=False, script=None):
     os.replace(tmp, path)
     STORE.add_event("INFO", "已生成启动脚本 %s (%s)" % (
         _tilde(path), "临时配置, 未存档案" if temp else "档案 " + name), "monitor")
-    return {"path": path, "command": _tilde(path), "gen_ts": now, "site": name, "temp": temp}
+    return {"path": path, "command": _tilde(path), "gen_ts": now, "site": name, "temp": temp,
+            "patrol_live": patrol_live}
 
 
 def launcher_status(args):
@@ -327,7 +487,7 @@ def launcher_status(args):
     try:
         with open(path, encoding="utf-8") as f:
             for line in f:
-                m = re.match(r"^(GEN_TS|SITE|CONF|CONF_SHA|SCRIPT_DIR|SCRIPT|SCRIPT_SHA|TEMP)=(.*)$",
+                m = re.match(r"^(GEN_TS|SITE|CONF|CONF_SHA|SCRIPT_DIR|SCRIPT|SCRIPT_SHA|TEMP|PATROL_LIVE)=(.*)$",
                              line.rstrip("\n"))
                 if m:
                     meta[m.group(1)] = m.group(2).strip("'")
@@ -338,7 +498,7 @@ def launcher_status(args):
         st["error"] = "不是网页生成的启动脚本"
         return st
     st.update(exists=True, site=meta.get("SITE"), gen_ts=float(meta["GEN_TS"]),
-              temp=meta.get("TEMP") == "1")
+              temp=meta.get("TEMP") == "1", patrol_live=meta.get("PATROL_LIVE") == "1")
     conf = meta.get("CONF", "")
     scr = os.path.join(meta.get("SCRIPT_DIR", ""), meta.get("SCRIPT", ""))
     st["conf_missing"] = not os.path.exists(conf)
@@ -346,6 +506,14 @@ def launcher_status(args):
     st["script_missing"] = not os.path.exists(scr)
     st["script_changed"] = (not st["script_missing"]) and _sha256(scr) != meta.get("SCRIPT_SHA")
     st["script"] = scr
+    if not st["conf_missing"] and fp is not None:
+        try:
+            with open(conf, encoding="utf-8") as cf:
+                k_conf, s_conf, e_conf = fp.parse_conf_text(cf.read(), conf)
+            if not e_conf:
+                st["config_digest"] = config_digest(k_conf, s_conf)
+        except OSError:
+            pass
     return st
 
 
@@ -360,11 +528,9 @@ def regen_launcher(args, body):
     knobs, sets, path, errs = fp.load_site(name, TEMP_DIR if temp else args.sites_dir)
     if errs:
         return 422, {"ok": False, "error": "档案读不懂", "errors": errs}
-    if patrol.enabled(knobs or {}):
-        return 422, {"ok": False, "error": patrol.TERMINAL_ONLY}
-    res = dry_run(args, knobs or {}, sets or [])
+    res = dry_run(args, knobs or {}, sets or [], for_launcher=True)
     if not res.get("ok"):
         return 422, {"ok": False, "error": "校验不通过, 不生成", "errors": res.get("errors", [])}
     return 200, {"ok": True, "launcher": write_launcher(
-        args, name, conf=path if temp else None, temp=temp,
-        script=script_for(args, knobs or {})[1])}
+        args, name, conf=path, temp=temp, script=script_for(args, knobs or {})[1],
+        patrol_live=patrol.enabled(knobs or {}))}

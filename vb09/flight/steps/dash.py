@@ -20,7 +20,8 @@ from vb09.flight.steps.common import align_lock, move_to, turn_to
 def make_plan(ctx, est, p_from, label):
     aim = est.get("aim") or est["c"]
     P = gp.plan_dash(aim, est["c"], est.get("n"), p_from, ctx.origin, ctx.params,
-                     virtual_offset=C.GATE_VIRTUAL_OFFSET)
+                     virtual_offset=C.GATE_VIRTUAL_OFFSET,
+                     rear_origin=getattr(ctx, "rear_origin", None))
     if not P.ok:
         ctx.fail(f"{label}: " + "; ".join(P.errors))
     ctx.plan = P

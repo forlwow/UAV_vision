@@ -69,7 +69,10 @@ def position(point):
 
 def route_clearances(route, terrain):
     legs = []
-    for phase, points in (("outbound", route["outbound"]), ("return", route["return_route"])):
+    pairs = [("outbound", route["outbound"])]
+    if route.get("return_route"):
+        pairs.append(("return", route["return_route"]))
+    for phase, points in pairs:
         for start, end in zip(points, points[1:]):
             gap = segment_clearance(position(start), position(end), terrain)
             legs.append({"phase": phase, "from": start["id"], "to": end["id"], "min_clearance_m": gap})
@@ -114,7 +117,7 @@ class Timeline:
 
 
 def rehearse(route, terrain, decisions=None):
-    """回放起飞、逐点观察、人工确认、回收和降落。人工决定由场景注入。"""
+    """回放起飞、逐点观察、人工确认和终点原地降落（可显式注入 return 演练回程）。"""
     outbound = route["outbound"]
     legs = route_clearances(route, terrain)
     unsafe = [leg for leg in legs if leg["min_clearance_m"] is None or leg["min_clearance_m"] <= 0]
@@ -127,6 +130,7 @@ def rehearse(route, terrain, decisions=None):
     speed, rate = route["speed_mps"], route["turn_rate_deg_s"]
     decisions = decisions or {}
     visited = [origin]
+    scripted_return = False
     timeline.move("takeoff", position(origin), speed, origin["id"])
 
     for point in outbound[1:]:
@@ -137,7 +141,9 @@ def rehearse(route, terrain, decisions=None):
         visited.append(point)
         timeline.observe(point, arrival_yaw, rate)
 
-        decision = decisions.get(point["id"], "confirm")
+        decision = decisions.get(point["id"])
+        if decision is None:
+            continue
         if decision not in DECISIONS:
             raise ValueError(f"未知的演练确认事件 {decision!r}")
         window = route["select_timeout_s"]
@@ -146,14 +152,28 @@ def rehearse(route, terrain, decisions=None):
             return {"result": "waiting_for_review", "legs": legs, "events": timeline.events}
         timeline.record("review", window if decision == "timeout" else 0.0,
                         waypoint=point["id"], decision=decision)
+        if decision == "confirm":
+            mode = route.get("next_mode", "dock")
+            timeline.record("handoff", 0.0, waypoint=point["id"], mode=mode)
+            return {"result": "handoff", "mode": mode, "waypoint": point["id"],
+                    "legs": legs, "events": timeline.events, "duration_s": timeline.time_s}
         if decision == "return":
+            scripted_return = True
             break
 
-    inbound = route["return_route"] if len(visited) == len(outbound) else list(reversed(visited))
-    for point in inbound[1:]:
-        timeline.move("return", position(point), speed, point["id"])
-    timeline.move("land", ground, speed, origin["id"])
-    timeline.record("landed", 0.0, position_m=ground)
+    if scripted_return or route.get("return_route"):
+        inbound = route["return_route"] if (not scripted_return and len(visited) == len(outbound)) else list(reversed(visited))
+        for point in inbound[1:]:
+            timeline.move("return", position(point), speed, point["id"])
+        land_wp = origin
+    else:
+        land_wp = visited[-1]
+    land_z = ground_height(terrain, land_wp["x_m"])
+    if land_z is None:
+        return {"result": "route_rejected", "legs": legs, "events": []}
+    land_ground = (land_wp["x_m"], land_wp["y_m"], land_z)
+    timeline.move("land", land_ground, speed, land_wp["id"])
+    timeline.record("landed", 0.0, position_m=land_ground)
     return {"result": "landed", "legs": legs, "events": timeline.events, "duration_s": timeline.time_s}
 
 
@@ -196,7 +216,7 @@ def main():
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:
         parser.exit(2, str(error) + "\n")
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0 if result["result"] == "landed" else 1
+    return 0 if result["result"] in ("landed", "handoff") else 1
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ vb09/flight/devices.py —— 飞机的输入输出: 遥测汇聚 (Telemetry) / 
   KeyReader      cbreak 读键盘, EOF = SSH 断连; _flush_stdin
 """
 import math
+import os
 import sys
 import threading
 import time
@@ -182,6 +183,57 @@ class Telemetry:
                     or not -0.05 <= (now - vins_time).to_sec() <= max_vins_age):
                 return None
             return est
+
+    def diagnose_estimate(self, now, max_vins_age=None):
+        """返回定位/高度估计当前失效的具体条目列表，便于终端与预检定位根因。"""
+        issues = []
+        with self._lock:
+            pose, vel, status = self.pose, self.velocity, self.estimator_status
+            checks = (
+                ("局部位姿接收时间", self.pose_time, 0.35),
+                ("局部速度接收时间", self.velocity_time, 0.35),
+                ("EKF 状态接收时间", self.estimator_time, 2.0),
+                ("局部位姿时间戳", pose.header.stamp if pose is not None else None, 0.35),
+                ("局部速度时间戳", vel.header.stamp if vel is not None else None, 0.35),
+            )
+            for label, stamp, max_age in checks:
+                if stamp is None or stamp.to_sec() <= 0:
+                    issues.append(f"{label}缺失")
+                else:
+                    age = (now - stamp).to_sec()
+                    if age > max_age:
+                        issues.append(f"{label}已老化 {age:.2f} s（上限 {max_age:g} s）")
+                    elif age < -0.05:
+                        issues.append(f"{label}超前当前时钟 {-age:.2f} s")
+            if status is None:
+                issues.append("未收到 /mavros/estimator_status")
+            else:
+                bad_flags = []
+                if not status.attitude_status_flag:
+                    bad_flags.append("attitude=False")
+                if not status.velocity_horiz_status_flag:
+                    bad_flags.append("vel_horiz=False")
+                if not status.velocity_vert_status_flag:
+                    bad_flags.append("vel_vert=False")
+                if not status.pos_vert_abs_status_flag:
+                    bad_flags.append("pos_vert_abs=False")
+                if not (status.pos_horiz_rel_status_flag or status.pos_horiz_abs_status_flag):
+                    bad_flags.append("pos_horiz=False")
+                if status.const_pos_mode_status_flag:
+                    bad_flags.append("const_pos_mode=True")
+                if bad_flags:
+                    issues.append("EKF 标志位异常（" + ", ".join(bad_flags) + "）")
+            if max_vins_age is not None:
+                vins_time = self.vins_odom_time
+                if vins_time is None or vins_time.to_sec() <= 0:
+                    issues.append("VINS 里程计未收到")
+                else:
+                    vins_age = (now - vins_time).to_sec()
+                    if vins_age > max_vins_age:
+                        issues.append(f"VINS 里程计已老化 {vins_age:.2f} s（上限 {max_vins_age:g} s）")
+                    elif vins_age < -0.05:
+                        issues.append(f"VINS 里程计时间戳超前 {-vins_age:.2f} s")
+        return issues
 
     def set_extended_state(self, m):
         with self._lock:
@@ -421,6 +473,8 @@ class KeyReader:
         self._select = select
         self.fd = sys.stdin.fileno()
         self._old = None
+        self._review_line = None
+        self._esc_state = 0
 
     def __enter__(self):
         self._old = self._termios.tcgetattr(self.fd)
@@ -436,37 +490,81 @@ class KeyReader:
         return False
 
     def drain(self):
-        while self._select.select([sys.stdin], [], [], 0.0)[0]:
+        while self._select.select([self.fd], [], [], 0.0)[0]:
             try:
-                if sys.stdin.read(1) == "":
+                if not os.read(self.fd, 1):
                     return
             except Exception:
                 return
+
+    def begin_review(self):
+        self.drain()
+        self._review_line = ""
+        self._esc_state = 0
+
+    def end_review(self):
+        self._review_line = None
+        self._esc_state = 0
+
+    def _review_key(self, key, flags):
+        # 吞掉方向键等 ANSI 转义序列 (\x1b[A 等)，避免污染确认输入缓冲
+        if self._esc_state == 1:
+            self._esc_state = 2 if key in ("[", "o") else 0
+            return
+        if self._esc_state == 2:
+            if key.isalpha() or key == "~":
+                self._esc_state = 0
+            return
+        if key == "\x1b":
+            self._esc_state = 1
+            return
+        if key in ("x", "l", "m"):
+            flags.add(key)
+            self._review_line = ""
+        elif key in ("\r", "\n"):
+            line = " ".join(self._review_line.strip().split())
+            if line in ("yes", "no"):
+                flags.add(f"review_{line}")
+            elif line.startswith("yes "):
+                tail = line[4:].strip()
+                if tail.isdigit():
+                    flags.add(f"review_yes:{int(tail)}")
+                else:
+                    flags.add(f"review_invalid:{line}")
+            elif line:
+                flags.add(f"review_invalid:{line}")
+            self._review_line = ""
+        elif key in ("\x7f", "\b"):
+            self._review_line = self._review_line[:-1]
+        elif " " <= key <= "~" and len(self._review_line) < 16:
+            self._review_line += key
 
     def poll(self):
         """
         读空缓冲区。返回 (move_key, flags, eof, n_read)
           move_key: 本批里最后一个方向/悬停键，没有则 None
-          flags:    集合，含本批出现过的 'x' / 'l' / 't' / 'g' / 'm' / 'y' / '1'–'5' (选点)
+          flags:    集合，含本批出现过的 'x' / 'l' / 't' / 'g' / 'm' / 'y' / 'n' / 'c' / '1'–'5' (选点)
           eof:      stdin 已关闭 (SSH 断连)
         """
         move = None
         flags = set()
         eof = False
         n = 0
-        while self._select.select([sys.stdin], [], [], 0.0)[0]:
+        while self._select.select([self.fd], [], [], 0.0)[0]:
             try:
-                ch = sys.stdin.read(1)
-            except Exception:
+                ch = os.read(self.fd, 1)
+            except OSError:
                 break
-            if ch == "":
+            if not ch:
                 eof = True
                 break
             n += 1
-            k = ch.lower()
-            if k in self.MOVE_KEYS:
+            k = ch.decode("latin-1").lower()
+            if self._review_line is not None:
+                self._review_key(k, flags)
+            elif k in self.MOVE_KEYS:
                 move = k
-            elif k in ('x', 'l', 't', 'g', 'm', 'y', '1', '2', '3', '4', '5'):    # 数字 = 选点 (2026-11-08)
+            elif k in ('x', 'l', 't', 'g', 'm', 'y', 'n', 'c', '1', '2', '3', '4', '5'):    # 数字 = 选点 (2026-11-08)
                 flags.add(k)
             if n > 256:          # 极端积压，别把这一轮卡死
                 break

@@ -17,8 +17,8 @@ function createPatrolEditor(root, schema, onChange) {
     ["look_yaw_deg", "观察起始朝向"], ["scan_step_deg", "扫描步长"], ["dwell_s", "停留时间"],
   ];
   let flag, raw, plan = null, supported = false;
-  let radius = null, takeoff = null, zoom = 1, badRows = new Set();
-  let view = null, drag = null;
+  let radius = null, takeoff = null, zoom = 1, panX = 0, panY = 0, badRows = new Set();
+  let view = null, drag = null, hover = null;
 
   const enabled = () => String(flag).toLowerCase() === "true";
   const blankPlan = () => ({version: schema.version, heading_reference: "takeoff_heading", waypoints: []});
@@ -27,6 +27,23 @@ function createPatrolEditor(root, schema, onChange) {
   const finite = Number.isFinite;
   const round = value => Number(value.toFixed(3));
   const valueOf = input => input.value === "" ? null : Number(input.value);
+  const mapSpan = () => Math.max(radius || 1, 0.1);
+  // 允许任意 xy_radius（如 50 m / 200 m）下都能放大到约 ±0.6 m 视口（每格 0.2~0.5 m），方便短距离点选
+  const maxZoom = () => Math.max(10, mapSpan() / 0.6);
+  const baseScale = (w, h) => Math.max(1, Math.min(w, h) - 44) / (2 * mapSpan());
+  function fitWaypoints() {
+    const valid = points().filter(p => finite(p.x_m) && finite(p.y_m));
+    if (!valid.length) { zoom = 1; panX = 0; panY = 0; return; }
+    let minX = 0, maxX = 0, minY = 0, maxY = 0;
+    for (const p of valid) {
+      minX = Math.min(minX, p.x_m); maxX = Math.max(maxX, p.x_m);
+      minY = Math.min(minY, p.y_m); maxY = Math.max(maxY, p.y_m);
+    }
+    const half = Math.max(1.5, (maxX - minX) / 2, (maxY - minY) / 2) * 1.25;
+    panX = (minX + maxX) / 2;
+    panY = (minY + maxY) / 2;
+    zoom = clamp(mapSpan() / half, 0.5, maxZoom());
+  }
   function decode(text) {
     const obj = JSON.parse(text);
     if (!obj || obj.version !== schema.version || !Array.isArray(obj.waypoints)
@@ -48,9 +65,9 @@ function createPatrolEditor(root, schema, onChange) {
     toggle.disabled = !supported && !active;
     get("[data-patrol-editor]").hidden = !active || !plan;
     get("[data-patrol-repair]").hidden = !active || !!plan;
-    get("[data-patrol-note]").textContent = !supported ? "适用于红点停靠档案"
+    get("[data-patrol-note]").textContent = !supported ? "适用于红点停靠 / 冲刺 / 影子档案"
       : active && !plan ? "修正档案 JSON 后载入，取消勾选即可关闭巡逻"
-      : active ? "网页配置航线，真飞在 SSH 终端启动。取消勾选时保留航点"
+      : active ? "网页配置航线，确认红点后直接进入上方所选模式。取消勾选时保留航点"
       : raw !== undefined ? "巡逻已关闭，航点已保留" : "巡逻已关闭";
   }
   function showOptions() {
@@ -66,6 +83,8 @@ function createPatrolEditor(root, schema, onChange) {
       const fallback = schema.defaults[key];
       if (fallback !== undefined && el.tagName === "INPUT") el.placeholder = "默认 " + fallback;
     }
+    get("[data-patrol-review-note]").textContent =
+      `发现红点后原位等待终端确认（每次最长 ${schema.review_timeout_s} 秒，预演超时设置不影响此时限），确认后直接进入上方所选模式。每档停留建议 ${schema.dwell_range_s.join("–")} 秒，超出仅显示警告。`;
     manual.checked = plan.select_timeout_s === null;
     get('[data-plan="select_timeout_s"]').disabled = manual.checked;
   }
@@ -139,12 +158,14 @@ function createPatrolEditor(root, schema, onChange) {
   function drawMap() {
     if (!enabled() || !plan || root.hidden || !canvas.clientWidth) return;
     const {ctx, w, h} = prep(canvas);
-    const span = Math.max(radius || 1, 0.1);
-    view = drag?.view || {x: w / 2, y: h / 2, scale: Math.max(1, Math.min(w, h) - 44) * zoom / (2 * span)};
-    const {x, y, scale} = view;
-    const sx = mx => x + mx * scale;
-    const sy = my => y - my * scale;
-    const step = niceStep(span / (3 * zoom));
+    zoom = clamp(zoom, 0.5, maxZoom());
+    const scale = baseScale(w, h) * zoom;
+    view = (drag && drag.index >= 0) ? drag.view : {x: w / 2 - panX * scale, y: h / 2 + panY * scale, scale};
+    const {x, y} = view;
+    const sc = view.scale;
+    const sx = mx => x + mx * sc;
+    const sy = my => y - my * sc;
+    const step = niceStep(56 / Math.max(sc, 1e-6));
     function line(ax, ay, bx, by) {
       ctx.moveTo(ax, ay);
       ctx.lineTo(bx, by);
@@ -152,28 +173,36 @@ function createPatrolEditor(root, schema, onChange) {
     ctx.lineWidth = 1;
     ctx.strokeStyle = C.grid;
     ctx.beginPath();
-    const gap = step * scale;
-    for (let u = x % gap; u < w; u += gap) line(u, 0, u, h);
-    for (let v = y % gap; v < h; v += gap) line(0, v, w, v);
+    const gap = step * sc;
+    if (gap >= 8) {
+      for (let u = ((x % gap) + gap) % gap; u < w; u += gap) line(u, 0, u, h);
+      for (let v = ((y % gap) + gap) % gap; v < h; v += gap) line(0, v, w, v);
+    }
     ctx.stroke();
     ctx.strokeStyle = C.line2;
     ctx.beginPath();
-    line(0, y, w, y);
-    line(x, 0, x, h);
+    if (y >= 0 && y <= h) line(0, y, w, y);
+    if (x >= 0 && x <= w) line(x, 0, x, h);
     ctx.stroke();
     ctx.font = "12px " + css("--sans");
     ctx.fillStyle = C.muted;
-    ctx.fillText("X", w - 16, y - 5);
-    ctx.fillText("Y", x + 6, 15);
+    if (y >= 16 && y <= h - 4) ctx.fillText("X", w - 16, y - 5);
+    if (x >= 0 && x <= w - 18) ctx.fillText("Y", x + 6, 15);
     ctx.beginPath();
     ctx.strokeStyle = C.muted;
     line(10, h - 10, 10 + gap, h - 10);
     ctx.stroke();
-    ctx.fillText(round(step) + " m", 10, h - 16);
+    ctx.fillText(round(step) + " m/格", 10, h - 16);
+    if (hover) {
+      const label = `X ${hover.x >= 0 ? "+" : ""}${hover.x.toFixed(2)} m, Y ${hover.y >= 0 ? "+" : ""}${hover.y.toFixed(2)} m`;
+      ctx.textAlign = "right";
+      ctx.fillText(label, w - 10, h - 10);
+      ctx.textAlign = "left";
+    }
     if (radius > 0) {
       ctx.beginPath();
       ctx.strokeStyle = C.bad;
-      ctx.arc(x, y, radius * scale, 0, 2 * Math.PI);
+      ctx.arc(x, y, radius * sc, 0, 2 * Math.PI);
       ctx.stroke();
     }
     const a = {id: "A", x_m: 0, y_m: 0};
@@ -194,7 +223,6 @@ function createPatrolEditor(root, schema, onChange) {
       ctx.setLineDash([]);
     }
     trace(route, C.sp, 4, []);
-    trace(route.slice().reverse(), C.warn, 2, [6, 5]);
     route.forEach((p, i) => {
       if (!validXY(p)) return;
       const px = sx(p.x_m), py = sy(p.y_m);
@@ -224,7 +252,13 @@ function createPatrolEditor(root, schema, onChange) {
     if (!drag || e.pointerId !== drag.id) return;
     const moved = Math.hypot(e.clientX - drag.clientX, e.clientY - drag.clientY) > 3;
     drag.moved = drag.moved || moved;
-    if (!drag.moved || drag.index < 0) return;
+    if (!drag.moved) return;
+    if (drag.index < 0) {
+      panX = drag.panX - (e.clientX - drag.clientX) / drag.view.scale;
+      panY = drag.panY + (e.clientY - drag.clientY) / drag.view.scale;
+      drawMap();
+      return;
+    }
     const {x, y} = pointerPosition(e, drag.view);
     const point = points()[drag.index];
     point.x_m = round(x + drag.dx);
@@ -246,10 +280,17 @@ function createPatrolEditor(root, schema, onChange) {
     const point = points()[index];
     drag = {id: e.pointerId, index, view, clientX: e.clientX, clientY: e.clientY,
             dx: point ? point.x_m - x : 0, dy: point ? point.y_m - y : 0,
-            original: point && [point.x_m, point.y_m], moved: false};
+            panX, panY, original: point && [point.x_m, point.y_m], moved: false};
     canvas.setPointerCapture(e.pointerId);
   });
-  canvas.addEventListener("pointermove", dragPoint);
+  canvas.addEventListener("pointermove", e => {
+    if (view) hover = pointerPosition(e, view);
+    if (drag && e.pointerId === drag.id) dragPoint(e);
+    else if (plan && view) drawMap();
+  });
+  canvas.addEventListener("pointerleave", () => {
+    if (hover) { hover = null; drawMap(); }
+  });
   canvas.addEventListener("pointerup", e => {
     if (!drag || e.pointerId !== drag.id) return;
     dragPoint(e);
@@ -268,15 +309,36 @@ function createPatrolEditor(root, schema, onChange) {
       [point.x_m, point.y_m] = drag.original;
       drawRows();
       markRows();
+    } else {
+      panX = drag.panX;
+      panY = drag.panY;
     }
     drag = null;
     drawMap();
   }
   canvas.addEventListener("pointercancel", cancelDrag);
   canvas.addEventListener("lostpointercapture", cancelDrag);
+  canvas.addEventListener("wheel", e => {
+    if (!plan || !view || drag) return;
+    e.preventDefault();
+    const box = canvas.getBoundingClientRect();
+    const cx = e.clientX - box.left, cy = e.clientY - box.top;
+    const wx = (cx - view.x) / view.scale;
+    const wy = (view.y - cy) / view.scale;
+    const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
+    zoom = clamp(zoom * factor, 0.5, maxZoom());
+    const newScale = baseScale(box.width, box.height) * zoom;
+    panX = wx - (cx - box.width / 2) / newScale;
+    panY = wy + (cy - box.height / 2) / newScale;
+    hover = {x: wx, y: wy};
+    drawMap();
+  }, {passive: false});
   for (const button of root.querySelectorAll("[data-patrol-zoom]")) button.addEventListener("click", () => {
     const op = button.dataset.patrolZoom;
-    zoom = op === "fit" ? 1 : clamp(zoom * (op === "in" ? 1.4 : 1 / 1.4), 0.5, 4);
+    if (op === "all") { zoom = 1; panX = 0; panY = 0; }
+    else if (op === "near") { panX = 0; panY = 0; zoom = clamp(mapSpan() / Math.min(5, mapSpan()), 0.5, maxZoom()); }
+    else if (op === "fit") fitWaypoints();
+    else zoom = clamp(zoom * (op === "in" ? 1.5 : 1 / 1.5), 0.5, maxZoom());
     drawMap();
   });
   for (const input of fields) input.addEventListener("input", () => {
@@ -363,7 +425,10 @@ function createPatrolEditor(root, schema, onChange) {
       flag = knobs.patrol_enabled;
       raw = knobs.patrol_plan;
       drag = null;
+      hover = null;
       zoom = 1;
+      panX = 0;
+      panY = 0;
       get("[data-patrol-east]").value = get("[data-patrol-north]").value = "";
       bearingError.textContent = "";
       loadDraft();
@@ -374,7 +439,8 @@ function createPatrolEditor(root, schema, onChange) {
       drawMap();
     },
     setContext(target, mode) {
-      supported = target === schema.target && mode === schema.mode;
+      const modes = Array.isArray(schema.modes) ? schema.modes : [schema.mode];
+      supported = target === schema.target && modes.includes(mode);
       visibility();
       drawMap();
     },
@@ -384,11 +450,17 @@ function createPatrolEditor(root, schema, onChange) {
       takeoff = route?.outbound[0]?.z_m ?? derived?.takeoff_height ?? takeoff;
       badRows = new Set(errors.map(e => /waypoints\[(\d+)\]/.exec(e)).filter(Boolean).map(m => Number(m[1]) - 1));
       markRows();
+      const modeNames = {dock: "停靠", dash: "冲刺", shadow: "影子"};
+      const nextLabel = modeNames[route?.next_mode] || route?.next_mode || "停靠";
       summary.textContent = route
         ? "去程 " + route.outbound.map(p => p.id).join(" → ") +
-          "　回程 " + route.return_route.map(p => p.id).join(" → ") + "\n" +
-          "总航程 " + fx(route.distance_m) + " m · 最大半径 " + fx(route.max_radius_m) +
+          "　·　终点原地降落（返航功能暂缓）\n" +
+          "单程航程 " + fx(route.distance_m) + " m · 最大半径 " + fx(route.max_radius_m) +
           " m · 巡航约 " + fx(route.transit_s, 1) + " s · 观察约 " + fx(route.observation_s, 1) + " s" +
+          "\n理论用时未计入稳定等待、逐次人工确认及暂停恢复。" +
+          "\n搜索转速 " + fx(route.turn_rate_deg_s, 1) + " °/s · 默认档位停留 " + fx(route.dwell_s, 1) +
+          " s · 确认后结束巡逻并进入 " + nextLabel + " 模式" +
+          "\n起飞高度 " + takeoffHeightText(derived) + " · " + takeoffTimeoutText(derived) +
           (route.terrain_clearance_checked === false ? "\n航点高度以起飞点为基准，离地净空待评估" : "")
         : "";
       drawMap();

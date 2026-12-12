@@ -46,22 +46,51 @@ def _name(value, field):
     return value
 
 
+def ground_clearance_control_limits(params):
+    """从启用的装机配置中读取可信净空范围。"""
+    if not isinstance(params, dict):
+        raise ValueError('~ground_clearance 必须是参数字典')
+    enabled = params.get('enabled', False)
+    if type(enabled) is not bool:
+        raise ValueError('ground_clearance.enabled 必须是布尔值')
+    if enabled:
+        return _limits(params.get('control_limits_m'), 'ground_clearance.control_limits_m')
+    return None
+
+
+def ground_clearance_envelope(params):
+    """解析装机净空完整包络（控制量程、静置斜距范围、近端可靠下限），供网页与预检共用。"""
+    control_limits = ground_clearance_control_limits(params)
+    enabled = bool(params.get('enabled', False))
+    ground_slant = None
+    reliable_slant = HARDWARE_MIN_DISTANCE_CM / 100
+    if enabled:
+        ground_slant = _limits(params.get('ground_slant_limits_m'), 'ground_clearance.ground_slant_limits_m')
+        raw_min = params.get('reliable_slant_min_m', reliable_slant)
+        if type(raw_min) not in (int, float) or not reliable_slant <= raw_min < float('inf'):
+            raise ValueError(f'ground_clearance.reliable_slant_min_m 须至少为 TFmini Plus 近端下限 ({reliable_slant:.2f} m)')
+        reliable_slant = float(raw_min)
+    return {
+        'enabled': enabled,
+        'control_limits': control_limits,
+        'ground_slant_limits': ground_slant,
+        'reliable_slant_min': reliable_slant,
+    }
+
+
 def start_ground_clearance(ros):
     """按任务节点的私有配置订阅消息，返回只读快照函数。"""
     params = ros.get_param('~ground_clearance', {})
-    if not isinstance(params, dict):
-        raise ValueError('~ground_clearance 必须是参数字典')
+    control_limits = ground_clearance_control_limits(params)
     settings = dict(params)
     enabled = settings.pop('enabled', False)
-    if type(enabled) is not bool:
-        raise ValueError('ground_clearance.enabled 必须是布尔值')
     if not enabled:
         return None
 
     range_topic = _name(settings.pop('range_topic', '/vb09/tfmini_plus/range'), 'range_topic')
     attitude_topic = _name(settings.pop('attitude_topic', '/mavros/imu/data'), 'attitude_topic')
     range_frame_id = _name(settings.pop('range_frame_id', 'tfmini_plus_down'), 'range_frame_id')
-    control_limits = _limits(settings.pop('control_limits_m', None), 'ground_clearance.control_limits_m')
+    settings.pop('control_limits_m', None)
     ground_slant = _limits(settings.pop('ground_slant_limits_m', None), 'ground_clearance.ground_slant_limits_m')
     minimum = HARDWARE_MIN_DISTANCE_CM / 100
     reliable_slant = settings.pop('reliable_slant_min_m', minimum)

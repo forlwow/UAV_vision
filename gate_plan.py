@@ -416,13 +416,14 @@ def pass_actual(sim, tr, p):
     return float("nan")
 
 
-def plan_dash(aim, c, n, p_now, origin, p, virtual_offset=0.0):
+def plan_dash(aim, c, n, p_now, origin, p, virtual_offset=0.0, rear_origin=None):
     """
     aim     瞄点 (红点; 没有红点就是环心)
     c, n    环心、法向 (都可以是 None; n 是 None 时按视线方向进入)
     p_now   飞机现在的位置 (决定视线方向; 也是摆位路径的起点)
-    origin  起飞点 (水平范围 GATE_XY_MAX 和 D_REAR 都相对它)
-    virtual_offset > 0: 把环平面往进近侧挪这么多米当"虚拟环", 并把真纸面当成墙 ——
+    origin  起飞点 (水平范围 GATE_XY_MAX 和高度带相对它; rear_origin 未给时 D_REAR 也相对它)
+    rear_origin 可选的后方空间参考点 (巡逻移交后按发现红点的航点计算 D_REAR)
+    virtual_offset > 0: 把环平面往进近侧挪这么多米当"虚拟环", 并把真纸面当墙 ——
                         真冲刺, 但停在纸前 (T3 虚拟环测试)。
 
     速度从 DASH_V 开始, 不可行就每次降 DASH_V_STEP, 降到 DASH_V_MIN 还不行 → ok=False。
@@ -483,8 +484,9 @@ def plan_dash(aim, c, n, p_now, origin, p, virtual_offset=0.0):
         return P
 
     fwd, right = _ring_frame(d, n)
-    # 起飞点在环系里的 x (负 = 在环前方); 后方空地从这里往后算
-    x_origin = vdot(vsub(origin, aim), fwd)
+    # 起飞点(或巡逻接敌航点)在环系里的 x (负 = 在环前方); 后方空地从这里往后算
+    rear_ref = origin if rear_origin is None else rear_origin
+    x_origin = vdot(vsub(rear_ref, aim), fwd)
     x_rear_lim = x_origin - pv.D_REAR + pv.M_WALL + pv.L_R
     y_lim = pv.D_SIDE - pv.W_HALF - pv.M_WALL
 
@@ -540,7 +542,7 @@ def plan_dash(aim, c, n, p_now, origin, p, virtual_offset=0.0):
     return P
 
 
-def preflight_check(aim, c, n, origin, p, takeoff_h, virtual_offset=0.0, p_now=None):
+def preflight_check(aim, c, n, origin, p, takeoff_h, virtual_offset=0.0, p_now=None, rear_origin=None):
     """
     起飞前 (2026-10-21): 用地面上看到的环位置先规划一遍, 假设从起飞点正上方 takeoff_h 处起跑。
     → dict
@@ -555,13 +557,15 @@ def preflight_check(aim, c, n, origin, p, takeoff_h, virtual_offset=0.0, p_now=N
     """
     if p_now is None:
         p_now = (origin[0], origin[1], origin[2] + takeoff_h)
-    P = plan_dash(aim, c, n, p_now, origin, p.copy(GATE_SLOW_POLICY=2), virtual_offset=virtual_offset)
+    P = plan_dash(aim, c, n, p_now, origin, p.copy(GATE_SLOW_POLICY=2),
+                  virtual_offset=virtual_offset, rear_origin=rear_origin)
     out = {"ok_full": bool(P.ok and not P.slow), "v_room": P.v if P.ok else None,
            "why": P.slow_why or "; ".join(P.errors), "summary": P.summary(), "xy_need": None,
            "d_back_need": dash_stop(p.DASH_V, p.copy(D_BACK=virtual_offset) if virtual_offset > 0 else p)["d_back_need"]}
     # 不限水平范围再算一次 DASH_V: 制动终点离起飞点多远 = 需要的 xy_radius
     Q = plan_dash(aim, c, n, p_now, origin,
-                  p.copy(GATE_SLOW_POLICY=0, GATE_XY_MAX=1e6, DASH_V_MIN=p.DASH_V), virtual_offset=virtual_offset)
+                  p.copy(GATE_SLOW_POLICY=0, GATE_XY_MAX=1e6, DASH_V_MIN=p.DASH_V),
+                  virtual_offset=virtual_offset, rear_origin=rear_origin)
     if Q.ok:
         out["xy_need"] = math.ceil(math.hypot(Q.E_end[0] - origin[0], Q.E_end[1] - origin[1]) * 10 + 1) / 10.0
     return out

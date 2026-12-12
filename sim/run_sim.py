@@ -28,7 +28,7 @@ from std_msgs.msg import String                   # noqa: E402
 
 G = 9.81
 scenario = sys.argv[1] if len(sys.argv) > 1 else "normal"
-patrol = scenario in ("patrol", "patrol_nav_loss", "patrol_land")
+patrol = scenario in ("patrol", "patrol_nav_loss", "patrol_land", "patrol_handoff_dock", "patrol_pause_resume")
 height_local = scenario in ("dock_height_local", "dock_height_local_estimate_loss")
 height_active = height_local or scenario in ("dock_height", "dock_height_blind", "dock_height_land_refused")
 height_blind = scenario == "dock_height_blind"
@@ -572,24 +572,41 @@ if patrol:
     progress = [t["patrol"] for t in telem if t.get("patrol")]
     assert any(p["state"] == "waiting" for p in progress), "没有进入终端待命"
     assert any(p["state"] == "patrol_transit" for p in progress), "没有收到终端 T 或没有开始巡航"
-    assert not any((t.get("gate") or {}).get("plan") for t in telem), "巡逻进入了其他任务步骤"
     assert veh.land_requests == 1 and not veh.armed and not veh.disarm_air
-    if scenario == "patrol":
+    if scenario == "patrol_handoff_dock":
+        assert any(p["state"] == "patrol_review" for p in progress), "没有进入人工确认阶段"
+        assert any(p["state"] == "patrol_handoff" and p.get("track_id") == 1 for p in progress), "没有触发巡逻移交"
+        assert tk is not None and tk.get("step") == "locked" and (tk.get("sel") or {}).get("trk_id") == 1, f"红点未锁定: {tk}"
+        assert "hold" in segs, f"停靠未进入悬停段: {segs}"
+        assert rc == 0, f"巡逻移交停靠退出码异常: {rc}"
+        assert not any(p["state"] == "patrol_return" for p in progress)
+    elif scenario in ("patrol", "patrol_pause_resume"):
+        assert not any((t.get("gate") or {}).get("plan") for t in telem), "巡逻进入了其他任务步骤"
         scans = {(p.get("waypoint_id"), p.get("sector_index")) for p in progress if p["state"] == "patrol_scan"}
-        returns = list(dict.fromkeys(p["waypoint_id"] for p in progress if p["state"] == "patrol_return"))
         assert scans == ({("P1", sector) for sector in range(1, 9)}
                          | {("P2", sector) for sector in range(1, 5)})
         at_p1 = next(t for t in telem if (t.get("patrol") or {}).get("state") == "patrol_scan")
-        expected_p1 = complex(1.2, 0.4) * complex(math.cos(math.radians(25)), math.sin(math.radians(25)))
+        rot = complex(math.cos(math.radians(25)), math.sin(math.radians(25)))
+        expected_p1 = complex(1.2, 0.4) * rot
+        expected_p2 = complex(1.9, -0.3) * rot
         sp = at_p1["setpoint"]
         assert abs(complex(sp["px"], sp["py"]) - expected_p1) < 0.02
         assert any((p.get("last_observation") or {}).get("frames", 0) > 0 for p in progress)
         observations = {tuple(p["last_observation"]["track_ids"])
                         for p in progress if p.get("last_observation")}
         assert (1,) in observations and all(3 not in ids for ids in observations)
-        assert returns == ["P1", "A"]
-        assert progress[-1]["state"] == "complete" and math.hypot(*veh.p[:2]) < 0.25
+        assert not any(p["state"] == "patrol_return" for p in progress), "当前版本不应执行返航"
+        if scenario == "patrol_pause_resume":
+            assert any(p["state"] == "paused" for p in progress), "没有记录手动暂停状态"
+        last_p = progress[-1]
+        assert last_p["state"] == "complete" and last_p.get("waypoint_id") == "P2"
+        assert last_p.get("landing_policy") == "land_in_place"
+        assert abs(complex(veh.p[0], veh.p[1]) - expected_p2) < 0.25, f"终点原地降落偏移: {veh.p[:2]}"
+        summary = last_p.get("summary") or {}
+        assert summary.get("planned_sectors") == 12 and summary.get("completed_sectors") == 12
+        assert summary.get("valid_obs_sectors", 0) > 0 and summary.get("end_reason") == "completed_land_in_place"
     else:
+        assert not any((t.get("gate") or {}).get("plan") for t in telem), "巡逻进入了其他任务步骤"
         assert progress[-1]["state"] == "aborted"
         if scenario == "patrol_nav_loss":
             assert "VINS" in progress[-1]["reason"] or "巡逻定位失效" in progress[-1]["reason"]

@@ -142,10 +142,12 @@ CORE_KNOBS = [
          warn_hi=(10.0, "超过 10m：要重新评估 VIO 高度表现 / 电池 / 法规"),
          help="瞄点允许的最高高度 (相对起飞点), 同时决定安全硬顶 (+1m)"),
     dict(key="takeoff_h", type="float", unit="m", label="起飞高度", group="高度",
-         min=0.5, min_why="0.5 以下起飞判定/离地检测不可靠", max=5.0,
+         min=0.5, min_why="0.5 以下起飞判定/离地检测不可靠", max=15.0,
          warn_hi=(2.0, "起飞段是位置阶跃(没改成斜坡)，PX4 会以最大爬升率去追。"
                        "建议 ≤2.0，再高用手动段 R 键爬升"),
          help="起飞后先升到的高度"),
+    dict(key="takeoff_max_s", type="float", unit="s", label="起飞最大时间", group="高度",
+         min=1.0, help="从开始执行起飞到达到目标高度的总时限。留空使用自动预算。"),
 
     dict(key="xy_radius", type="float", unit="m", label="水平范围", group="水平",
          # 2026-12-07: 50 -> 200。远距找窗（85~100 m）需要能表达超过 50 m 的水平范围，
@@ -741,9 +743,9 @@ def _check_safety(g, E, rules=None):
             E.append("安全项 %s=%s 不满足 %s [%s]：%s" % (p, _fmt(v), lim_s, kind, why))
 
 
-def check_effective(g, *, protected_takeoff=False):
+def check_effective(g, *, protected_takeoff=False, patrol_mode=False):
     """返回 (errors, warnings)。g = 飞行脚本的全局（含派生量）。"""
-    return _g._check_gate(g, protected_takeoff=protected_takeoff)
+    return _g._check_gate(g, protected_takeoff=protected_takeoff, patrol_mode=patrol_mode)
 
 
 def derived_snapshot(g):
@@ -773,26 +775,34 @@ def finalize(report, g):
     """
     height = HeightConfig.from_knobs(report["knobs"])
     try:
-        e, w = check_effective(g, protected_takeoff=height.active)
+        e, w = check_effective(g, protected_takeoff=height.active, patrol_mode="patrol_plan" in report)
     except Exception as ex:          # 校验自己出错 = 无法证明安全 = 拒绝起飞
         e, w = ["校验过程出错 (%s: %s) —— 两个文件版本不配套, 或参数值异常"
                 % (type(ex).__name__, ex)], []
     report["errors"] += e
     report["errors"].extend(height.errors())
     climb_budget = None
+    try:
+        climb_budget = takeoff_climb_budget_for(g["TAKEOFF_HEIGHT"], params=g, vz_max=height.takeoff_vz_max)
+    except (OverflowError, ValueError):
+        report["errors"].append("无法计算起飞爬升预算，请检查 TAKEOFF_CLIMB_MPS 和 TAKEOFF_CLIMB_PAD_S")
     if height.active:
-        if height.agl_takeoff_max_m <= g["TAKEOFF_HEIGHT"] + height.agl_margin_m:
+        if not height.takeoff_fits_clearance(g["TAKEOFF_HEIGHT"], math.inf):
             report["errors"].append("起飞净空上限须高于起飞高度与制动余量之和，并预留装机离地高度")
         if g["TAKEOFF_HEIGHT"] + height.agl_margin_m >= g["MAX_HEIGHT"]:
             report["errors"].append("受保护起飞目标高度与制动余量之和不得达到全局安全硬顶 MAX_HEIGHT")
-        reach_s = g.get("TAKEOFF_REACH_S", 0.5)
-        if not height.takeoff_fits_preflight(g["TAKEOFF_HEIGHT"], reach_s, g["TAKEOFF_TIMEOUT"]):
-            report["errors"].append("受保护起飞限速无法在起飞超时预检上限内到位")
-    # HeightControl 在未启用保护时也会构造策略，所有模式都须能计算预算。
-    try:
-        climb_budget = takeoff_climb_budget_for(g["TAKEOFF_HEIGHT"], params=g)
-    except (OverflowError, ValueError):
-        report["errors"].append("无法计算起飞爬升预算，请检查 TAKEOFF_CLIMB_MPS 和 TAKEOFF_CLIMB_PAD_S")
+        if climb_budget is not None:
+            time_warn = height.takeoff_time_warning(g["TAKEOFF_HEIGHT"], g.get("TAKEOFF_REACH_S", 0.5), climb_budget)
+            if time_warn:
+                w.append(time_warn)
+    elif height.agl_takeoff_vz_max is not None:
+        w.append("当前未启用主动高度控制，受保护起飞爬升限速不会生效。"
+                 "此时由 PX4 位置控制器执行起飞。")
+    if not height.active and height.takeoff_max_s is not None:
+        estimated_s = g["TAKEOFF_HEIGHT"] / 0.5 + 3.0
+        if height.takeoff_max_s < estimated_s:
+            w.append(f"起飞最大时间 {height.takeoff_max_s:g} s 低于参考估算 {estimated_s:g} s，"
+                     "可能在到达目标高度前超时。")
     if height.laser_landing and g["MAX_HEIGHT"] / height.agl_vz_max + 2.0 >= g["DESCEND_TIMEOUT"]:
         report["errors"].append("激光降落限速无法在下降超时 DESCEND_TIMEOUT 内覆盖最大高度")
     for x in w:
@@ -800,8 +810,12 @@ def finalize(report, g):
             report["warnings"].append(x)
     try:
         report["derived"] = derived_snapshot(g)
-        if height.active and climb_budget is not None:
-            report["derived"]["timeouts"]["TAKEOFF_CLIMB_TIMEOUT"] = climb_budget
+        if height.active:
+            report["derived"]["speeds"]["TAKEOFF_VZ_MAX"] = height.takeoff_vz_max
+            if height.takeoff_max_s is None and climb_budget is not None:
+                report["derived"]["timeouts"]["TAKEOFF_CLIMB_TIMEOUT"] = climb_budget
+        if height.takeoff_max_s is not None:
+            report["derived"]["timeouts"]["TAKEOFF_TOTAL_TIMEOUT"] = height.takeoff_max_s
         if any(k["key"] in report["knobs"] for k in HEIGHT_KNOBS):
             report["derived"]["height_protection"] = asdict(height)
     except Exception as ex:
@@ -812,15 +826,24 @@ def finalize(report, g):
             report["errors"].append(_patrol.TERMINAL_ONLY)
         elif not report["errors"]:
             try:
-                route = _patrol.profile_preview(report["patrol_plan"], g)
+                route, patrol_warns = _patrol.profile_preview(
+                    report["patrol_plan"], g, return_warnings=True
+                )
             except ValueError as ex:
                 report["errors"].append(str(ex))
             else:
+                for x in patrol_warns:
+                    if x not in report["warnings"]:
+                        report["warnings"].append(x)
                 report["derived"]["patrol"] = route
                 report["lines"].extend(_patrol.summary_lines(route))
                 if report.get("patrol_live"):
                     report["errors"].extend(_patrol.live_errors(route, g))
-                    report["lines"].append("巡逻实飞模式为定点扫视和原路回收，红点仅用于观察记录")
+                    mode_label = _patrol.MODE_LABELS.get(route.get("next_mode", "dock"), route.get("next_mode", ""))
+                    report["lines"].append(
+                        f"巡逻发现红点后原位等待终端确认（最长 {_patrol.REVIEW_TIMEOUT_S} s）。"
+                        f"确认后直接进入{mode_label}模式；全程未确认则在终点原地降落。"
+                    )
     if report["errors"]:
         _die(report, g)
     if report["dry_run"]:
@@ -854,6 +877,8 @@ def _print_json(report, g, ok):
         "derived": report.get("derived"),
         "params": _params_dict(g) if g is not None else {},
     }
+    if report.get("patrol_live"):
+        out["patrol_live"] = True
     if out["derived"] is None and g is not None:
         try:
             out["derived"] = derived_snapshot(g)
@@ -867,7 +892,7 @@ def _die(report, g=None):
         _print_json(report, g, ok=False)
         sys.exit(1)
     print("\n" + "!" * 78)
-    print("现场档案校验不通过 —— **拒绝起飞**（宁可现在尴尬 3 分钟）")
+    print("现场档案校验未通过。请根据以下错误修正档案后重新校验。")
     print("档案来源: %s" % report.get("src"))
     for e in report["errors"]:
         print("  ✗ " + e)
