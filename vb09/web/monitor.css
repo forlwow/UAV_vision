@@ -386,8 +386,7 @@ kbd{font-family:var(--mono);font-size:12px;padding:1px 6px;border:1px solid var(
 .patrol-map canvas{touch-action:none;cursor:crosshair}
 .patrol-key{display:flex;flex-wrap:wrap;gap:16px;margin-top:6px;color:var(--muted)}
 .patrol-key span::before{content:"";display:inline-block;width:14px;margin-right:5px;vertical-align:middle;border-top:2px solid var(--sp)}
-.patrol-key span:nth-child(2)::before{border-top:2px dashed var(--warn)}
-.patrol-key span:nth-child(3)::before{border-color:var(--bad)}
+.patrol-key span:nth-child(2)::before{border-color:var(--bad)}
 .patrol-table{overflow:auto;margin-bottom:6px}
 .patrol-table th,.patrol-table td{padding:4px;white-space:nowrap}
 .patrol-table input[type=number]{min-width:60px}

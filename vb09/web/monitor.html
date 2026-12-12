@@ -279,15 +279,17 @@
         </details>
         <p class="small muted" data-patrol-review-note></p>
         <div class="patrol-map-head row">
-          <span class="small muted">点击添加观察航点，拖点调整位置</span>
+          <span class="small muted">点击添加航点，拖点调位，拖空白平移，滚轮缩放</span>
           <div class="row">
             <button type="button" class="btn sm" data-patrol-zoom="out" aria-label="缩小航线图">−</button>
-            <button type="button" class="btn sm" data-patrol-zoom="fit">适配</button>
+            <button type="button" class="btn sm" data-patrol-zoom="near" title="缩放到起飞点附近 ±5 m（方便短距点选）">近距 5m</button>
+            <button type="button" class="btn sm" data-patrol-zoom="fit" title="按当前航线自动适配视野">适配航线</button>
+            <button type="button" class="btn sm" data-patrol-zoom="all" title="重置为完整水平范围">全范围</button>
             <button type="button" class="btn sm" data-patrol-zoom="in" aria-label="放大航线图">+</button>
           </div>
         </div>
         <div class="cv patrol-map"><canvas aria-label="巡逻观察航点俯视图"></canvas></div>
-        <div class="patrol-key small"><span>去程</span><span>原路回程</span><span>水平范围</span></div>
+        <div class="patrol-key small"><span>巡逻航线</span><span>水平范围</span></div>
         <div class="patrol-table">
           <table><thead><tr><th>航点</th><th>X（m）</th><th>Y（m）</th><th>高度（m）</th><th title="以所选坐标系的 X 轴正方向为 0°，留空时沿到达方向">观察朝向（°）</th><th>步长</th><th>停留（s）</th><th>顺序</th></tr></thead>
           <tbody data-patrol-points></tbody></table>

@@ -120,3 +120,90 @@ test("hint shows patrol review default track and paused/cancelled mission states
   run("updateHint({phase:'gate',gate:{seg:'manual'},mission:{state:'cancelled',stage:'patrol'}})");
   assert.match($("#hint-t").textContent, /任务已取消/);
 });
+
+test("patrol map zooms down to sub-meter grid even at large xy_radius", () => {
+  const texts = [];
+  const ctx2d = {
+    moveTo() {}, lineTo() {}, beginPath() {}, stroke() {}, fill() {}, arc() {},
+    setLineDash() {}, clearRect() {}, setTransform() {},
+    fillText(t) { texts.push(t); },
+  };
+  const buttons = ["out", "near", "fit", "all", "in"].map(op => {
+    const b = {dataset: {patrolZoom: op}, addEventListener(_ev, fn) { b._click = fn; }};
+    return b;
+  });
+  const makeEl = () => ({
+    hidden: false, checked: false, disabled: false, value: "", textContent: "",
+    clientWidth: 400, clientHeight: 280, rows: [], dataset: {},
+    classList: {toggle() {}},
+    addEventListener() {},
+    querySelector() { return makeEl(); },
+    querySelectorAll() { return []; },
+    replaceChildren() { this.rows = []; },
+    insertRow() {
+      const r = makeEl();
+      r.insertCell = () => ({append() {}});
+      this.rows.push(r);
+      return r;
+    },
+    add() {},
+    setAttribute() {},
+    getBoundingClientRect() { return {left: 0, top: 0, width: 400, height: 280}; },
+    getContext() { return ctx2d; },
+    parentElement: {},
+  });
+  const canvas = makeEl();
+  const root = {
+    hidden: false,
+    querySelector(sel) { return sel === "canvas" ? canvas : makeEl(); },
+    querySelectorAll(sel) { return sel === "[data-patrol-zoom]" ? buttons : []; },
+  };
+  const sandbox = {
+    window: {devicePixelRatio: 1, addEventListener() {}},
+    document: {createElement: makeEl},
+    Option: function(t, v) { return {text: t, value: v}; },
+    C: {grid: "#222", line2: "#444", muted: "#888", bad: "#f00", text: "#fff", sp: "#0af"},
+    css: () => "sans-serif",
+    clamp: (v, lo, hi) => Math.max(lo, Math.min(hi, v)),
+    fx: (v, d = 1) => Number(v).toFixed(d),
+    takeoffHeightText: () => "1.5m",
+    takeoffTimeoutText: () => "15s",
+    prep: () => ({ctx: ctx2d, w: 400, h: 280}),
+    niceStep: x => { const p = Math.pow(10, Math.floor(Math.log10(x))); const m = x / p; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p; },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../vb09/web/views/patrol.js"), "utf8"), sandbox);
+  const ed = sandbox.createPatrolEditor(root, {
+    version: 1, target: "红点", modes: ["dock", "dash", "shadow"],
+    defaults: {speed_mps: 0.6}, review_timeout_s: 30, dwell_range_s: [0.5, 5],
+  }, () => {});
+  ed.setContext("红点", "dock");
+  ed.setFields({
+    patrol_enabled: "true",
+    patrol_plan: JSON.stringify({version: 1, heading_reference: "takeoff_heading", waypoints: [{id: "P1", x_m: 1.2, y_m: 0.5, z_m: 1.5}]}),
+  });
+  for (const xy of [50, 200]) {
+    ed.renderPreview({
+      xy_soft: xy, takeoff_height: 1.5,
+      patrol: {
+        xy_limit_m: xy, outbound: [{id: "A", z_m: 1.5}, {id: "P1", z_m: 1.5}],
+        distance_m: 1.3, max_radius_m: 1.3, transit_s: 2, observation_s: 4,
+        turn_rate_deg_s: 30, dwell_s: 1, next_mode: "dock",
+      },
+    }, []);
+    texts.length = 0;
+    buttons.find(b => b.dataset.patrolZoom === "near")._click();
+    const nearStep = parseFloat(texts.find(t => t.endsWith(" m/格")));
+    assert.ok(nearStep <= 2, `xy=${xy} near step too large: ${nearStep}`);
+
+    texts.length = 0;
+    buttons.find(b => b.dataset.patrolZoom === "fit")._click();
+    const fitStep = parseFloat(texts.find(t => t.endsWith(" m/格")));
+    assert.ok(fitStep <= 1, `xy=${xy} fit step too large: ${fitStep}`);
+
+    const zoomIn = buttons.find(b => b.dataset.patrolZoom === "in");
+    for (let i = 0; i < 12; i++) { texts.length = 0; zoomIn._click(); }
+    const maxStep = parseFloat(texts.find(t => t.endsWith(" m/格")));
+    assert.ok(maxStep <= 0.5, `xy=${xy} max zoom step too large: ${maxStep}`);
+  }
+});
