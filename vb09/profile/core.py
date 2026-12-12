@@ -842,7 +842,7 @@ def finalize(report, g):
                     mode_label = _patrol.MODE_LABELS.get(route.get("next_mode", "dock"), route.get("next_mode", ""))
                     report["lines"].append(
                         f"巡逻发现红点后原位等待终端确认（最长 {_patrol.REVIEW_TIMEOUT_S} s）。"
-                        f"确认后直接进入{mode_label}模式；全程未确认则沿已飞航线回收。"
+                        f"确认后直接进入{mode_label}模式；全程未确认则在终点原地降落。"
                     )
     if report["errors"]:
         _die(report, g)

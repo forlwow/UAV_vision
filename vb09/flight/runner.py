@@ -245,10 +245,16 @@ def main():
 
     except HeightFault as e:
         if F.height is not None:
+            F.height.enrich_fault(e)
             F.height.fault(str(e))
             F.height.hold_for_handoff(str(e))
         F.exc_reason[0] = str(e)
         rospy.logerr(f"[高度保护] {e.terminal_message()}。已停止当前阶段，开始处理 PX4 接管。")
+        for line in e.format_report(
+            action="已停止当前阶段并保持悬停，开始请求 PX4 AUTO.LAND 接管",
+            log_dir=F.log_dir,
+        ).splitlines():
+            rospy.logerr(line)
 
     except Exception as e:
         rospy.logerr(f"[EXCEPTION] {e}")

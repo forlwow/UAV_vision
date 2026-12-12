@@ -196,7 +196,6 @@ function createPatrolEditor(root, schema, onChange) {
       ctx.setLineDash([]);
     }
     trace(route, C.sp, 4, []);
-    trace(route.slice().reverse(), C.warn, 2, [6, 5]);
     route.forEach((p, i) => {
       if (!validXY(p)) return;
       const px = sx(p.x_m), py = sy(p.y_m);
@@ -391,12 +390,12 @@ function createPatrolEditor(root, schema, onChange) {
       const nextLabel = modeNames[route?.next_mode] || route?.next_mode || "停靠";
       summary.textContent = route
         ? "去程 " + route.outbound.map(p => p.id).join(" → ") +
-          "　未交接时回程 " + route.return_route.map(p => p.id).join(" → ") + "\n" +
-          "完整往返航程 " + fx(route.distance_m) + " m · 最大半径 " + fx(route.max_radius_m) +
+          "　·　终点原地降落（返航功能暂缓）\n" +
+          "单程航程 " + fx(route.distance_m) + " m · 最大半径 " + fx(route.max_radius_m) +
           " m · 巡航约 " + fx(route.transit_s, 1) + " s · 观察约 " + fx(route.observation_s, 1) + " s" +
-          "\n理论用时未计入稳定等待和逐次人工确认。交接后不执行上述巡逻回程。" +
+          "\n理论用时未计入稳定等待、逐次人工确认及暂停恢复。" +
           "\n搜索转速 " + fx(route.turn_rate_deg_s, 1) + " °/s · 默认档位停留 " + fx(route.dwell_s, 1) +
-          " s · 确认后进入 " + nextLabel + " 模式" +
+          " s · 确认后结束巡逻并进入 " + nextLabel + " 模式" +
           "\n起飞高度 " + takeoffHeightText(derived) + " · " + takeoffTimeoutText(derived) +
           (route.terrain_clearance_checked === false ? "\n航点高度以起飞点为基准，离地净空待评估" : "")
         : "";

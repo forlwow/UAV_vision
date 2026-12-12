@@ -100,8 +100,9 @@ class PatrolPreviewTest(unittest.TestCase):
         self.assertEqual(route["heading_reference"], "site")
         self.assertEqual(route["site_yaw_enu_deg"], 90)
         self.assertEqual([p["id"] for p in route["outbound"]], ["A", "P#1", "P2"])
-        self.assertEqual(route["return_route"], route["outbound"][::-1])
-        self.assertEqual(route["distance_m"], 11)
+        self.assertEqual(route["return_route"], [])
+        self.assertEqual(route["landing_policy"], "land_in_place")
+        self.assertEqual(route["distance_m"], 5.5)
         self.assertEqual(route["max_radius_m"], 5)
         self.assertIs(route["terrain_clearance_checked"], False)
         self.assertEqual([p["scan_step_deg"] for p in route["waypoints"]], [45, 90])
@@ -111,7 +112,8 @@ class PatrolPreviewTest(unittest.TestCase):
         self.assertNotIn("command", saved)
         checked = subprocess.run(saved["dry_run_command"], shell=True, capture_output=True, text=True, timeout=10)
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        self.assertIn("总航程 11.00 m", checked.stdout)
+        self.assertIn("总航程 5.50 m", checked.stdout)
+        self.assertIn("终点原地降落", checked.stdout)
         self.assertIn("离地净空待评估", checked.stdout)
         _, listing = self.request("/api/sites")
         self.assertTrue(next(x for x in listing["sites"] if x["name"] == "route")["patrol_enabled"])
@@ -132,7 +134,7 @@ class PatrolPreviewTest(unittest.TestCase):
         route = preview["derived"]["patrol"]
         self.assertEqual(route["heading_reference"], "takeoff_heading")
         self.assertIsNone(route["site_yaw_enu_deg"])
-        self.assertEqual(route["distance_m"], 11)
+        self.assertEqual(route["distance_m"], 5.5)
 
         self.assertTrue(preview["launcher_ok"], preview)
         code, saved = self.request("/api/save", body)
@@ -145,7 +147,7 @@ class PatrolPreviewTest(unittest.TestCase):
 
     def test_multileg_profiles_preserve_waypoint_heights(self):
         # 构造相对起飞点的高度剖面，分别检查水平折线和有升降的连续航段。
-        for label, second_height, expected_distance in [("level", 1.5, 14), ("changing", 2.0, 14.0827625303)]:
+        for label, second_height, expected_distance in [("level", 1.5, 7), ("changing", 2.0, 7.0413812651)]:
             with self.subTest(profile=label):
                 plan = copy.deepcopy(PLAN)
                 plan["waypoints"][0].update(x_m=3, y_m=0, z_m=second_height)
@@ -156,7 +158,7 @@ class PatrolPreviewTest(unittest.TestCase):
                 self.assertTrue(result["ok"], result)
                 route = result["derived"]["patrol"]
                 self.assertEqual([p["z_m"] for p in route["outbound"]], [1.5, second_height, second_height])
-                self.assertEqual(route["return_route"], route["outbound"][::-1])
+                self.assertEqual(route["return_route"], [])
                 self.assertAlmostEqual(route["distance_m"], expected_distance, places=6)
                 self.assertIs(route["terrain_clearance_checked"], False)
 
@@ -308,17 +310,17 @@ class PatrolPreviewTest(unittest.TestCase):
                 result = rehearse(route, TERRAINS[terrain])
                 self.assertEqual(result["result"], "landed")
                 legs = result["legs"]
-                for direction in ("outbound", "return"):
-                    self.assertAlmostEqual(min(leg["min_clearance_m"] for leg in legs if leg["phase"] == direction),
-                                           minimum, places=6)
+                self.assertEqual({leg["phase"] for leg in legs}, {"outbound"})
+                self.assertAlmostEqual(min(leg["min_clearance_m"] for leg in legs), minimum, places=6)
                 events = result["events"]
                 self.assertEqual([events[0]["phase"], events[-2]["phase"], events[-1]["phase"]],
                                  ["takeoff", "land", "landed"])
-                self.assertEqual(events[-1]["position_m"], (0.0, 0.0, 0.0))
+                last_pt = route["waypoints"][-1]
+                self.assertEqual(events[-2]["waypoint"], last_pt["id"])
+                self.assertEqual(events[-1]["position_m"][:2], (last_pt["x_m"], last_pt["y_m"]))
                 self.assertEqual([e["waypoint"] for e in events if e["phase"] == "outbound"],
                                  [point["id"] for point in route["waypoints"]])
-                self.assertEqual([e["waypoint"] for e in events if e["phase"] == "return"],
-                                 [point["id"] for point in route["return_route"][1:]])
+                self.assertEqual([e["waypoint"] for e in events if e["phase"] == "return"], [])
                 first_scan = [e["yaw_deg"] for e in events if e["phase"] == "observe" and e["waypoint"] == "P1"]
                 self.assertEqual(first_scan, [170, 215, 260, 305, 350, 35, 80, 125])
                 self.assertEqual(len([e for e in events if e["phase"] == "observe" and e["waypoint"] == "P2"]), 4)
@@ -331,7 +333,7 @@ class PatrolPreviewTest(unittest.TestCase):
                 result = rehearse(route, TERRAINS[terrain])
                 self.assertEqual(result["result"], "route_rejected")
                 self.assertEqual(result["events"], [])
-                self.assertEqual([leg["phase"] for leg in result["legs"]], ["outbound", "return"])
+                self.assertEqual([leg["phase"] for leg in result["legs"]], ["outbound"])
                 for leg in result["legs"]:
                     self.assertAlmostEqual(leg["min_clearance_m"], expected)
 

@@ -140,7 +140,9 @@ def safety_monitor():
                 and F.phase_ref[0] in ("arm", "takeoff", "gate")):
             est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
             if est is None or est.reset_count != F.site_report["patrol_reset_count"]:
-                request_land("巡逻定位失效或局部坐标重置")
+                handed_off = bool((F.site_report or {}).get("patrol_handed_off"))
+                reason = "定位失效或局部坐标重置（巡逻移交后）" if handed_off else "巡逻定位失效或局部坐标重置"
+                request_land(reason)
         if pose_time is not None:
             age = (now - pose_time).to_sec()
             if age > C.POSE_STALE_SEC:

@@ -22,9 +22,29 @@ PX4_HEIGHT_PARAMS = ("EKF2_HGT_MODE", "EKF2_RNG_AID", "MPC_ALT_MODE", "COM_OBL_R
 
 
 class HeightFault(RuntimeError):
-    def __init__(self, reason, comparison=None):
+    _POSSIBLE_CAUSES = {
+        "takeoff_no_liftoff": "推力不足、起飞油门爬升较慢、测距静置值未离开地面基准，或飞控未响应速度指令",
+        "protected_takeoff_timeout": "实际爬升速度低于预期、目标高度偏高、或起飞爬升限速设置过低",
+        "takeoff_total_timeout": "档案显式设置的 takeoff_max_s 偏短、等待离地耗时较长或爬升偏慢",
+        "takeoff_range_stalled": "下视激光测距读数冻结、贴地进入近距盲区、下方遮挡，或飞控垂直速度估计漂移",
+        "takeoff_baseline_changed": "飞机移动、地面有反光/杂物、或装机 ground_slant_limits_m 与当前停机面不符",
+        "takeoff_range_acquire_timeout": "近距参考离地后主激光测距未按预期进入有效量程或两路读数未达成一致",
+        "takeoff_upper_limit": "起飞高度叠加静置净空与制动余量已触及 agl_takeoff_max_m，或爬升速度过快",
+        "local_z_ceiling_margin": "PX4 局部 Z 高度接近 MAX_HEIGHT 安全硬顶的制动余量区",
+        "takeoff_overshoot": "爬升过冲超过起飞目标高度允许误差",
+        "estimate_invalid": "MAVROS 位姿/速度/EKF 状态中断、时间戳过期或 EKF 标志位失效",
+        "suspected_local_reset": "VINS/EKF 发生局部坐标跳变或时间戳倒退，触发局部坐标重置保护",
+        "height_motion_disagrees": "桨叶下洗扰动气压计/EKF 高度估计、下视测距照到台阶/反光面，或两路参考系不同步（尚未确认单一根因）",
+        "height_motion_reversed": "传感器符号/安装方向异常、测距照到非水平障碍，或飞机被外力/风扰压低",
+        "laser_landing_timeout": "降落限速过低、下降高度过大或未满足近地稳定交接条件",
+        "hold_timeout": "高度保护介入后未能在 agl_hold_s 内回到安全净空带并稳定",
+        "rearm_timeout": "冲刺/制动结束后净空观测未在时限内重新稳定",
+    }
+
+    def __init__(self, reason, comparison=None, diagnostics=None):
         super().__init__(reason)
         self.comparison = comparison
+        self.diagnostics = dict(diagnostics) if isinstance(diagnostics, dict) else {}
 
     def terminal_message(self):
         reason = str(self)
@@ -39,9 +59,12 @@ class HeightFault(RuntimeError):
             "local_z_ceiling_margin": "PX4 估算高度已进入飞行高度上限的制动余量区",
             "takeoff_overshoot": "实际升高量已超出目标起飞高度的允许误差",
             "estimate_invalid": "PX4 输出的位置或速度估计当前不可用",
+            "suspected_local_reset": "检测到 PX4 局部高度或位姿发生疑似重置",
             "height_motion_disagrees": "PX4 估算高度与测距高度的变化不一致",
             "height_motion_reversed": "至少一路高度变化与当前指令方向相反",
             "laser_landing_timeout": "激光辅助降落未在时限内达到交接条件",
+            "hold_timeout": "净空保护保持超时，未能恢复到安全净空带",
+            "rearm_timeout": "冲刺/制动后净空保护重整超时",
         }
         summary = descriptions.get(reason, reason)
         if reason.startswith("range_"):
@@ -66,6 +89,77 @@ class HeightFault(RuntimeError):
         if d["takeoff_lifted"] is not None:
             parts.append("已确认离地" if d["takeoff_lifted"] else "尚未确认离地")
         return "。".join(parts) + f"（{reason}）"
+
+    def format_report(self, *, action=None, log_dir=None):
+        """生成统一结构的终端任务异常报告（区分观测事实、尚未确认的可能原因与系统当前处理）。"""
+        reason = str(self)
+        diag = self.diagnostics
+        phase = diag.get("phase") or "未上报"
+        segment = diag.get("segment")
+        stage = f"{phase} / {segment}" if segment else str(phase)
+        source = diag.get("source") or "PX4 EKF2 局部 Z 估计 + 下视激光测距（非原始气压计读数）"
+
+        obs_parts = []
+        if self.comparison:
+            d = self.comparison
+            obs_parts.append(f"局部 Z 变化 {d['estimated_height_change_m']:+.2f} m")
+            obs_parts.append(f"测距变化 {d['range_height_change_m']:+.2f} m")
+            if d.get("trigger") != "reversed":
+                obs_parts.append(f"差值 {d['difference_m']:.2f} m（门限 {d['limit_m']:.2f} m）")
+                if d.get("over_limit_s") is not None:
+                    obs_parts.append(f"持续 {d['over_limit_s']:.2f} s")
+        if diag.get("clearance_m") is not None:
+            obs_parts.append(f"当前净空 {diag['clearance_m']:.3f} m")
+        if diag.get("slant_m") is not None:
+            obs_parts.append(f"激光斜距 {diag['slant_m']:.3f} m")
+        if diag.get("local_z") is not None:
+            obs_parts.append(f"局部 Z {diag['local_z']:+.3f} m")
+        if diag.get("vz") is not None:
+            obs_parts.append(f"估算 vz {diag['vz']:+.2f} m/s")
+        if diag.get("tilt_deg") is not None:
+            obs_parts.append(f"倾角 {diag['tilt_deg']:.1f}°")
+        if diag.get("baseline") is not None:
+            obs_parts.append(f"地面基准 {diag['baseline']:.3f} m")
+        obs_text = "，".join(obs_parts) if obs_parts else "无可用数值快照"
+
+        valid_parts = []
+        if diag.get("range_valid") is not None:
+            r_why = diag.get("range_reason") or "ok"
+            valid_parts.append(f"测距={'有效' if diag['range_valid'] else '无效'}({r_why})")
+        if diag.get("estimate_valid") is not None:
+            valid_parts.append(f"估计={'有效' if diag['estimate_valid'] else '无效'}")
+        if diag.get("estimate_issues"):
+            valid_parts.append("估计细节=" + "；".join(diag["estimate_issues"]))
+        if diag.get("stamp") is not None:
+            valid_parts.append(f"记录时刻={diag['stamp']:.2f}s")
+        valid_text = "；".join(valid_parts) if valid_parts else "未上报"
+
+        if reason.startswith("range_"):
+            possible = "尚未确认：测距串口断流、测距超出可靠量程（近端盲区/超远）、信号弱或姿态倾角过大"
+        else:
+            raw_cause = self._POSSIBLE_CAUSES.get(reason)
+            possible = (f"尚未确认：{raw_cause}" if raw_cause
+                        else "尚未确认：请结合下方观测记录与高度控制日志核对具体触发条件")
+
+        action_text = action or diag.get("action") or "已中止当前高度阶段并按安全流程接管"
+        log_text = (f"{log_dir}/height_control.jsonl 与 {log_dir}/events.log"
+                    if log_dir else "见本次飞行日志目录 height_control.jsonl 与 events.log")
+        bar = "━" * 52
+        return "\n".join([
+            bar,
+            "任务异常报告（高度保护 / 预检）",
+            bar,
+            f"错误编号       {reason}",
+            f"发生阶段       {stage}",
+            f"异常摘要       {self.terminal_message()}",
+            f"数据来源       {source}",
+            f"观测记录       {obs_text}",
+            f"数据有效性     {valid_text}",
+            f"可能原因       {possible}",
+            f"当前处理       {action_text}",
+            f"详细日志       {log_text}",
+            bar,
+        ])
 
 
 class RestartMission(Exception):
@@ -286,12 +380,43 @@ class HeightControl:
         with self._lock:
             return self.policy.takeoff_lifted
 
+    def _fault_diagnostics_locked(self, phase=None, segment=None, obs=None, estimate=None):
+        latest = self.latest or {}
+        gc = asdict(obs) if obs is not None else (latest.get("ground_clearance") or {})
+        diag = {
+            "phase": phase if phase is not None else latest.get("phase"),
+            "segment": segment if segment is not None else latest.get("segment"),
+            "stamp": latest.get("stamp"),
+            "clearance_m": _finite(gc.get("clearance_m")),
+            "slant_m": _finite(gc.get("slant_m")),
+            "range_valid": gc.get("valid"),
+            "range_reason": gc.get("reason"),
+            "baseline": _finite(self.policy.baseline),
+            "estimate_valid": estimate.valid if estimate is not None else latest.get("estimate_valid"),
+        }
+        est = estimate if estimate is not None else getattr(self, "_last_estimate", None)
+        if est is not None:
+            diag["local_z"] = _finite(est.position[2])
+            diag["vz"] = _finite(est.velocity[2])
+            diag["tilt_deg"] = _finite(est.tilt_deg)
+        return diag
+
     def decision(self):
         with self._lock:
             decision = self.policy.decision
             if decision.state == "fault":
-                raise HeightFault(decision.reason, self.policy.motion_fault_details)
+                diag = self._fault_diagnostics_locked()
+                raise HeightFault(decision.reason, self.policy.motion_fault_details, diagnostics=diag)
             return decision
+
+    def enrich_fault(self, error):
+        """为阶段级抛出的 HeightFault 补齐最新传感器与估计快照。"""
+        with self._lock:
+            if not getattr(error, "diagnostics", None):
+                error.diagnostics = self._fault_diagnostics_locked()
+            if getattr(error, "comparison", None) is None and self.policy.motion_fault_details is not None:
+                error.comparison = self.policy.motion_fault_details
+        return error
 
     def hold_for_handoff(self, reason):
         with self._lock:
@@ -313,7 +438,8 @@ class HeightControl:
             estimate = self.estimate(rospy.Time.now())
             if not estimate.valid or estimate.reset_count != self.policy.reset_count:
                 self.policy.fault("estimate_invalid_at_restart")
-                raise HeightFault("estimate_invalid_at_restart")
+                raise HeightFault("estimate_invalid_at_restart",
+                                  diagnostics=self._fault_diagnostics_locked(phase="gate", estimate=estimate))
             if self.policy.decision.state != "ready":
                 return False
             setpoint.set_zhold_mode(*estimate.position, estimate.yaw)
@@ -330,6 +456,7 @@ class HeightControl:
             if passive:
                 pub.publish(requested)
             estimate = self.estimate(requested.header.stamp)
+            self._last_estimate = estimate
             checking_ground = phase == "takeoff" and not self.policy.takeoff_lifted
             obs = self.observe(allow_ground_baseline=checking_ground)
             reference = None

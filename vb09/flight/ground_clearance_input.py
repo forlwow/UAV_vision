@@ -58,6 +58,26 @@ def ground_clearance_control_limits(params):
     return None
 
 
+def ground_clearance_envelope(params):
+    """解析装机净空完整包络（控制量程、静置斜距范围、近端可靠下限），供网页与预检共用。"""
+    control_limits = ground_clearance_control_limits(params)
+    enabled = bool(params.get('enabled', False))
+    ground_slant = None
+    reliable_slant = HARDWARE_MIN_DISTANCE_CM / 100
+    if enabled:
+        ground_slant = _limits(params.get('ground_slant_limits_m'), 'ground_clearance.ground_slant_limits_m')
+        raw_min = params.get('reliable_slant_min_m', reliable_slant)
+        if type(raw_min) not in (int, float) or not reliable_slant <= raw_min < float('inf'):
+            raise ValueError(f'ground_clearance.reliable_slant_min_m 须至少为 TFmini Plus 近端下限 ({reliable_slant:.2f} m)')
+        reliable_slant = float(raw_min)
+    return {
+        'enabled': enabled,
+        'control_limits': control_limits,
+        'ground_slant_limits': ground_slant,
+        'reliable_slant_min': reliable_slant,
+    }
+
+
 def start_ground_clearance(ros):
     """按任务节点的私有配置订阅消息，返回只读快照函数。"""
     params = ros.get_param('~ground_clearance', {})

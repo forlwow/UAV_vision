@@ -194,9 +194,15 @@ def _build_gate_overrides(knobs, view):
     elif tk is not None and tk + 1.0 > cur("MAX_HEIGHT"):
         ov["MAX_HEIGHT"] = tk + 1.0
         rep.append("起飞高度高于原硬顶 → 抬高 MAX_HEIGHT")
-    if "MAX_HEIGHT" in ov:
+    height_cfg = _c.HeightConfig.from_knobs(knobs)
+    if "MAX_HEIGHT" in ov or height_cfg.laser_landing:
+        max_h = cur("MAX_HEIGHT")
         dsp = cur("DESCEND_SPEED")
-        ov["DESCEND_TIMEOUT"] = max(45.0, math.ceil(ov["MAX_HEIGHT"] / dsp * 2) + 5.0)
+        need_t = max(45.0, math.ceil(max_h / dsp * 2) + 5.0)
+        if height_cfg.laser_landing and height_cfg.agl_vz_max > 0:
+            need_t = max(need_t, math.ceil(max_h / height_cfg.agl_vz_max) + 10.0)
+        if "MAX_HEIGHT" in ov or need_t > (cur("DESCEND_TIMEOUT") or 45.0):
+            ov["DESCEND_TIMEOUT"] = need_t
 
     r = knobs.get("xy_radius")
     if r is not None:

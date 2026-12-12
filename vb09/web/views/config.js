@@ -328,6 +328,7 @@ function previewNotices(r) {
   if (sources.has("yaml")) notes.push("净空配置来自本地 YAML，未核实 ROS 实时参数。");
   if (sources.has("ros")) notes.push("净空配置读取自 ROS 参数。");
   if (sources.has("ros") && sources.has("yaml")) notes.push("预览与启动档案校验使用了不同配置来源。");
+  if (Array.isArray(r.clearance_diff) && r.clearance_diff.length) notes.push("ROS 参数与本地装机 YAML 存在差异。");
   if (sources.has("ros") || sources.has("yaml")) notes.push("尚未计入实测静置净空，现场校验可能不同。");
   return notes;
 }
@@ -401,6 +402,7 @@ function renderPreview(r) {
   } else { $("#pv-env").innerHTML = ""; prep($("#pv-top")); prep($("#pv-h")); }
   $("#pv-applied").innerHTML = (r.applied || []).map(([k, v]) => `<div>${esc(k)} = ${esc(v)}</div>`).join("") || '<span class="muted">（无，全是代码默认值）</span>';
   $("#pv-lines").innerHTML = (r.lines || []).map(l => `<li>${esc(l)}</li>`).join("");
+  if (LN) renderLauncher();
 }
 // ★2026-11-06 右侧核对表按模式的 preview 选 (mode_spec.MODE_SPECS[..].preview)。加一种预览 = 这里加一项
 const PREVIEWS = {
@@ -596,15 +598,25 @@ function renderLauncher() {
   if (LN.script_missing) bad.push("飞行脚本已不存在 —— 运行会被拒绝");
   else if (LN.script_changed) warn.push("飞行脚本在生成之后被改过");
   if (age > LN.max_age) warn.push(`已超过 ${LN.max_age} 秒`);
+  const formDigest = LAST_PV && LAST_PV.config_digest;
+  const lnDigest = LN.config_digest;
+  const formMatch = !!(formDigest && lnDigest && formDigest === lnDigest);
+  const formDiff = !!(formDigest && lnDigest && formDigest !== lnDigest);
+  if (formDiff) warn.push("当前网页表单与该启动脚本配置不一致");
   const cls = bad.length ? "bad" : warn.length ? "warn" : "ok";
   const st = bad.length ? "✗ " + bad.join("；")
-           : warn.length ? "⚠️ " + warn.join("；") + " —— 运行时会先警告，要输入 yes 才起飞"
+           : warn.length ? "⚠️ " + warn.join("；") + " —— 运行时会先警告或需重新生成"
            : `文件未检测到变更 · 剩余有效期 ${fa(LN.max_age - age)}`;
+  const matchNote = formMatch
+    ? "✓ 当前网页表单与该启动脚本配置一致（仅核对配置内容，不代表脚本正在运行）。"
+    : formDiff
+      ? "⚠️ 当前网页表单已与该启动脚本不一致，起飞前请重新生成启动脚本。"
+      : "仅核对已生成文件，不代表当前表单一致或脚本正在运行。";
   box.className = "ln " + cls;
   box.innerHTML = `<div>当前 <code>${esc(LN.command)}</code> → ${LN.temp ? "<b>临时配置</b>（没有存为档案）"
       : "档案 <b>" + esc(LN.site) + "</b>"}${LN.patrol_live ? " · 红点搜索巡逻" : ""}，${fa(age)}前生成
     （${new Date(LN.gen_ts * 1000).toLocaleTimeString()}）</div>
-    <div>仅核对已生成文件，不代表当前表单一致或脚本正在运行。</div>
+    <div>${matchNote}</div>
     <div><b class="st ${cls}">${esc(st)}</b></div>
     <div class="row"><button class="btn sm" id="ln-regen">${LN.temp ? "按这份临时配置重新生成" : "按这个档案重新生成"}</button>
       <button class="btn sm" data-copy="${esc(LN.command)}">复制命令</button></div>`;

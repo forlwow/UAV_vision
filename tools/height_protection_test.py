@@ -894,5 +894,195 @@ class TakeoffClimbBudgetTest(unittest.TestCase):
         self.assertIsNone(policy.takeoff_climb_timeout)
 
 
+class RealFlightAlignmentTest(unittest.TestCase):
+    def test_height_fault_format_report_contains_required_diagnostic_sections(self):
+        err = HeightFault(
+            "estimate_invalid",
+            diagnostics={
+                "phase": "takeoff",
+                "source": "激光 + PX4",
+                "clearance_m": 0.42,
+                "slant_m": 0.30,
+                "local_z_m": 0.25,
+                "vz_mps": 0.01,
+                "clearance_valid": True,
+                "clearance_reason": "ok",
+                "estimate_valid": False,
+                "estimate_issues": ["位置超时 (0.85s > 0.50s)"],
+            },
+        )
+        text = err.format_report(action="已保持原位安全处理", log_dir="/tmp/fake_log")
+        for token in (
+            "错误编号",
+            "estimate_invalid",
+            "发生阶段",
+            "takeoff",
+            "异常摘要",
+            "数据来源",
+            "激光 + PX4",
+            "观测记录",
+            "数据有效性",
+            "可能原因",
+            "尚未确认",
+            "当前处理",
+            "已保持原位安全处理",
+            "详细日志",
+            "/tmp/fake_log/height_control.jsonl",
+        ):
+            self.assertIn(token, text)
+
+    def test_telemetry_diagnose_estimate_reports_exact_stale_items(self):
+        tele = Telemetry()
+        issues = tele.diagnose_estimate(rospy.Time(10.0), max_vins_age=0.5)
+        self.assertTrue(any("局部位姿接收时间" in item for item in issues))
+        self.assertTrue(any("局部速度接收时间" in item for item in issues))
+        self.assertTrue(any("estimator_status" in item for item in issues))
+        self.assertTrue(any("VINS" in item for item in issues))
+
+    def test_laser_landing_auto_derives_descend_timeout_for_slow_agl_vz(self):
+        script = str(ROOT / "stage14_mission.py")
+        args = SimpleNamespace(task="gate", script=script, scripts={"gate": script}, fake=True)
+        knobs = {
+            "mode": "停靠",
+            "target": "红点",
+            "d_back": 4.0,
+            "z_low": 0.8,
+            "z_high": 2.4,
+            "takeoff_h": 1.5,
+            "agl_takeoff": "激光辅助",
+            "agl_landing": "激光辅助",
+            "agl_vz_max": 0.05,
+        }
+        preview = launcher.dry_run(args, knobs, [])
+        self.assertTrue(preview["ok"], preview.get("errors"))
+        self.assertGreaterEqual(preview["params"]["DESCEND_TIMEOUT"], 50.0)
+
+    def test_web_preview_aligns_with_airborne_installed_limits_and_ros_yaml_diff(self):
+        script = str(ROOT / "stage14_mission.py")
+        args = SimpleNamespace(task="gate", script=script, scripts={"gate": script}, fake=False)
+        base_knobs = {
+            "mode": "影子",
+            "d_back": 4.0,
+            "z_low": 0.8,
+            "z_high": 2.5,
+            "takeoff_h": 1.5,
+            "agl_mode": "启用",
+            "agl_min_enable": "启用",
+            "agl_max_enable": "启用",
+            "agl_takeoff": "激光辅助",
+            "agl_landing": "激光辅助",
+        }
+        run = subprocess.run
+        ros_yaml = (
+            "enabled: true\n"
+            "control_limits_m: [0.14, 3.0]\n"
+            "ground_slant_limits_m: [0.10, 0.25]\n"
+            "reliable_slant_min_m: 0.10\n"
+        )
+
+        def run_with_ros_params(command, **kwargs):
+            if command[:2] == ["rosparam", "get"]:
+                return SimpleNamespace(returncode=0, stdout=ros_yaml)
+            return run(command, **kwargs)
+
+        with patch.object(launcher.shutil, "which", return_value="rosparam"), \
+                patch.object(launcher.subprocess, "run", side_effect=run_with_ros_params):
+            # 1) ROS vs YAML diff triggers warning while passing
+            ok_pv = launcher.dry_run(args, base_knobs, [])
+            self.assertTrue(ok_pv["ok"], ok_pv.get("errors"))
+            self.assertEqual(ok_pv.get("clearance_source"), "ros")
+            self.assertTrue(ok_pv.get("clearance_diff"))
+            self.assertTrue(any("不一致" in w for w in ok_pv.get("warnings", [])))
+
+            # 2) handoff height below lo + 0.15 rejected in web preview
+            bad_handoff = launcher.dry_run(args, dict(base_knobs, agl_land_handoff_m=0.20), [])
+            self.assertFalse(bad_handoff["ok"])
+            self.assertTrue(any("降落交接净空" in e for e in bad_handoff["errors"]))
+
+            # 3) agl_min_m + margin below control_limits lo rejected in web preview
+            bad_min = launcher.dry_run(args, dict(base_knobs, agl_min_m=0.25, agl_margin_m=0.15), [])
+            self.assertFalse(bad_min["ok"])
+            self.assertTrue(any("飞行净空下限" in e for e in bad_min["errors"]))
+
+            # 4) ground_slant_limits: hard error when even gs_lo fails; warning when only gs_hi fails
+            hard_gs = launcher.dry_run(
+                args, dict(base_knobs, takeoff_h=2.25, agl_takeoff_max_m=2.50, agl_margin_m=0.15), []
+            )
+            self.assertFalse(hard_gs["ok"])
+            self.assertTrue(any("静置净空" in e for e in hard_gs["errors"]), hard_gs["errors"])
+
+            warn_gs = launcher.dry_run(
+                args, dict(base_knobs, takeoff_h=2.15, agl_takeoff_max_m=2.50, agl_margin_m=0.15), []
+            )
+            self.assertTrue(warn_gs["ok"], warn_gs.get("errors"))
+            self.assertTrue(any("静置净空" in w for w in warn_gs.get("warnings", [])))
+
+    def test_preflight_dock_mode_ignores_leftover_dash_v_for_mpc_xy_vel_max(self):
+        from vb09.flight import preflight as pf
+        from sensor_msgs.msg import BatteryState
+
+        orig_mode, orig_dash_v, orig_repo_v = C.MISSION_MODE, C.DASH_V, C.GATE_REPO_V
+        orig_static, orig_height, orig_report = C.STATIC_CHECK_S, F.height, F.site_report
+        orig_tele, orig_gate = F.tele, F.gate_in
+        try:
+            C.MISSION_MODE = "dock"
+            C.DASH_V = 3.5          # 隐藏遗留 dash_v，dock 不应被它误拒
+            C.GATE_REPO_V = 0.6
+            C.STATIC_CHECK_S = 0.6
+            F.height = None
+            F.site_report = None
+            tele = Telemetry()
+            now = rospy.Time.now()
+            st = State()
+            st.connected = True
+            st.armed = False
+            st.mode = "POSCTL"
+            tele.set_state(st)
+            pose = PoseStamped()
+            pose.header.stamp = now
+            pose.pose.orientation.w = 1.0
+            tele.set_pose(pose)
+            vel = TwistStamped()
+            vel.header.stamp = now
+            tele.set_velocity(vel)
+            ext = ExtendedState()
+            ext.landed_state = 1
+            tele.set_extended_state(ext)
+            tele.set_vins_odom(SimpleNamespace(header=SimpleNamespace(stamp=now)))
+            batt = BatteryState()
+            batt.voltage = 16.0
+            tele.set_battery(batt)
+            F.tele = tele
+            F.gate_in = SimpleNamespace(
+                latest=lambda: ({"t": now.to_sec(), "pose": "ok", "n": [-1.0, 0.0, 0.0]}, 0.05),
+                cam_mode=lambda: "gate_gcs",
+                n_msgs=1,
+            )
+
+            params = {"COM_OBL_ACT": 2, "MPC_TILTMAX_AIR": 25.0, "MPC_XY_VEL_MAX": 3.5}
+
+            def fake_param_get(param_id=""):
+                val = SimpleNamespace(integer=0, real=0.0)
+                if param_id not in params:
+                    return SimpleNamespace(success=False, value=val)
+                v = params[param_id]
+                if isinstance(v, float):
+                    val.real = v
+                else:
+                    val.integer = v
+                return SimpleNamespace(success=True, value=val)
+
+            with patch.object(pf.rospy, "sleep", side_effect=lambda _: None), \
+                    patch.object(pf, "preflight_plan", return_value=True):
+                ticks = iter([now + rospy.Duration(i * 0.05) for i in range(40)])
+                with patch.object(pf.rospy.Time, "now", side_effect=lambda: next(ticks, now + rospy.Duration(2.0))):
+                    ok = pf.preflight(fake_param_get, lambda custom_mode="": SimpleNamespace(mode_sent=True))
+            self.assertTrue(ok)
+        finally:
+            C.MISSION_MODE, C.DASH_V, C.GATE_REPO_V = orig_mode, orig_dash_v, orig_repo_v
+            C.STATIC_CHECK_S, F.height, F.site_report = orig_static, orig_height, orig_report
+            F.tele, F.gate_in = orig_tele, orig_gate
+
+
 if __name__ == "__main__":
     unittest.main()

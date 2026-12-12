@@ -39,11 +39,24 @@ def print_config_summary():
     W = rospy.logwarn
     route = live_route(F.site_report)
     if route:
+        spec = _ms.MODE_SPECS.get(C.MISSION_MODE, {})
+        L("=" * 64)
         L("红点搜索巡逻配置")
+        L(f"  后续模式: {spec.get('label', C.MISSION_MODE)} —— {spec.get('desc', '')}   目标: {C.TARGET_KIND}")
         for line in patrol_summary_lines(route):
             L("  " + line)
+        if F.height is not None:
+            hc = F.height.config
+            lo = f"{hc.agl_min_m:.2f}m" if hc.lower is not None else "关"
+            hi = f"{hc.agl_max_m:.2f}m" if hc.upper is not None else "关"
+            lim_s = (f"[{F.height.limits[0]:.2f}, {F.height.limits[1]:.2f}]m"
+                     if F.height.limits is not None else "未配置")
+            L(f"  离地保护: 模式={hc.agl_mode}  下限={lo}  上限={hi}  "
+              f"起飞={hc.agl_takeoff}  降落={hc.agl_landing}  标定测距={lim_s}")
+        L(f"  电池 {C.cell_count[0]}S  低压门槛 {C.CELL_MIN_FLY * C.cell_count[0]:.1f}V")
         for warning in F.site_report.get("warnings", ()):
             W("  " + warning)
+        L("=" * 64)
         return
     dash = _ms.uses(C.MISSION_MODE, "dash")       # 2026-11-06: 不冲刺的模式不念冲刺参数, 也不说"会冲刺"
     pv = gp.static_preview(gp.params_from_globals(vars(C))) if dash else {}
@@ -481,10 +494,16 @@ def preflight(param_get, set_mode, param_pull=None):
             which = "巡逻与冲刺速度" if uses_dash_v else "巡航速度"
             rospy.logerr(f"    PX4 水平限速 {vmax:.2f} m/s 不满足{which} {v_need:.2f} m/s 的预检余量 (需 ≥ {1.1 * v_need:.2f})")
             return False
-    elif vmax < 1.1 * C.DASH_V:
-        rospy.logerr(f"    MPC_XY_VEL_MAX={vmax:.2f} < 1.1×冲刺速度 {1.1 * C.DASH_V:.2f}: "
-                     f"PX4 会把速度削掉 —— 改参数或降 dash_v, 拒绝起飞")
-        return False
+    elif uses_dash_v:
+        if not math.isfinite(vmax) or vmax < 1.1 * C.DASH_V:
+            rospy.logerr(f"    MPC_XY_VEL_MAX={vmax:.2f} < 1.1×冲刺速度 {1.1 * C.DASH_V:.2f}: "
+                         f"PX4 会把速度削掉 —— 改参数或降 dash_v, 拒绝起飞")
+            return False
+    else:
+        if not math.isfinite(vmax) or vmax < 1.1 * C.GATE_REPO_V:
+            rospy.logerr(f"    MPC_XY_VEL_MAX={vmax:.2f} < 1.1×摆位速度 {1.1 * C.GATE_REPO_V:.2f}: "
+                         f"请核对 PX4 水平限速, 拒绝起飞")
+            return False
     rospy.loginfo(f"    COM_OBL_ACT={val} MPC_TILTMAX_AIR={tmax:.0f}° MPC_XY_VEL_MAX={vmax:.1f} OK")
     try:
         if F.log_dir:
@@ -498,14 +517,26 @@ def preflight(param_get, set_mode, param_pull=None):
         try:
             F.height.preflight(vals)
         except HeightFault as e:
+            e.diagnostics.setdefault("phase", "preflight")
+            est_issues = F.tele.diagnose_estimate(rospy.Time.now())
+            if est_issues:
+                e.diagnostics.setdefault("estimate_issues", est_issues)
             rospy.logerr(f"    离地高度保护预检未通过。{e.terminal_message()}")
+            for line in e.format_report(
+                action="起飞前预检拒绝，飞机未解锁",
+                log_dir=F.log_dir,
+            ).splitlines():
+                rospy.logerr("    " + line)
             return False
 
     # origin 重取一次 (静态检查期间可能微动)
     if patrol is not None:
-        est = F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S)
+        now = rospy.Time.now()
+        est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
         if est is None:
-            rospy.logerr("    巡逻需要新鲜的 VINS、PX4 局部位置、速度和有效的 EKF 状态")
+            issues = F.tele.diagnose_estimate(now, C.VISION_LOST_LAND_S)
+            detail = "；".join(issues) if issues else "请检查 /mavros/local_position、/mavros/estimator_status 与 VINS"
+            rospy.logerr(f"    巡逻预检未通过：定位估计不可用（{detail}）")
             return False
         F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z = est.position
         F.INITIAL_YAW = est.yaw

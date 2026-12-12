@@ -207,7 +207,7 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 
 档案包含可选的 `patrol_enabled` 和单行 JSON `patrol_plan`。关闭或缺省时，计划原文保留在档案里，原任务照常运行。开启的档案可通过 `stage14_mission.py --site <档案名> --dry-run` 在终端校验，网页保存时同时给出完整预览命令。
 
-`POST /api/preview` 和 `POST /api/save` 支持附加 `patrol: {enabled, plan}`，或回传 `GET /api/site` 返回的两项档案字段。开启且校验通过时，`derived.patrol` 提供航点、去程、原路回程、总里程、最大半径和时间估计。`GET /api/sites` 对这类档案标记 `patrol_enabled: true`。预览接口用 `launcher_ok` 和 `launcher_errors` 返回启动档案的静态校验结果。巡逻档案的保存接口返回 `dry_run_command` 及 `patrol_check_command`。通过启动档案校验后，网页可保存并生成、直接生成或重新生成巡逻版 `~/fly.sh`。脚本在普通 SSH 终端运行，机载预检在运行脚本时执行。使用地面参考方向的档案仍可保存和预览。
+`POST /api/preview` 和 `POST /api/save` 支持附加 `patrol: {enabled, plan}`，或回传 `GET /api/site` 返回的两项档案字段。开启且校验通过时，`derived.patrol` 提供航点、去程、单程航程、最大半径、着陆策略（`landing_policy: "land_in_place"`）和时间估计。`GET /api/sites` 对这类档案标记 `patrol_enabled: true`。预览接口同时返回 `config_digest`（配置摘要，与 `/api/launcher` 比对表单与 `~/fly.sh` 是否一致）、`launcher_ok` 和 `launcher_errors`。巡逻档案的保存接口返回 `dry_run_command` 及 `patrol_check_command`。通过启动档案校验后，网页可保存并生成、直接生成或重新生成巡逻版 `~/fly.sh`。脚本在普通 SSH 终端运行，机载预检在运行脚本时执行。使用地面参考方向的档案仍可保存和预览。
 
 `derived.patrol.terrain_clearance_checked` 当前为 `false`。网页和终端预览均提示离地净空待评估，航点高度采用相对起飞点 A 的数值。
 
@@ -218,7 +218,7 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 在「高度」中，`takeoff_max_s` 可设置从开始执行起飞到达到目标高度的总时限。受保护起飞仍单独检查是否在等待离地预算内离地，离地后使用总时限的剩余时间。留空沿用自动预算。若估算爬升时间接近或超过校验时限，仅显示警告。达到明确配置的总时限仍未到位时，进入现有的异常收尾流程。
 
 终端中的「PX4 估算高度（局部 Z）」是飞控在局部坐标系中估算的竖直位置。激光离地高度来自下视测距。
-高度变化不一致时，终端显示两路读数相对本段起点的变化量、差值和触发条件。持续判定还会显示差值连续超过门限的时长。
+高度保护预检失败与飞行中异常均按统一结构化报告输出错误编号、发生阶段、异常摘要、数据来源、观测记录、数据有效性、尚未确认的可能原因、当前处理与日志位置。
 起飞前高度保护的校验失败及飞行中的保护数据保存在 `height_control.jsonl`，终端文字保存在 `events.log`。
 
 #### 机载巡逻
@@ -232,18 +232,18 @@ python3 stage14_mission.py --site <档案名> --patrol-live --dry-run
 python3 stage14_mission.py --site <档案名> --patrol-live
 ```
 
-- 预检结束锁定 A 点和当时的机头朝向。起飞后在 A 点上方稳住，再按 `T` 开始巡逻。手动转头不会旋转已校验的航线。
+- 预检结束锁定 A 点和当时的机头朝向。起飞后在 A 点上方稳住，再按 `T` 开始巡逻（或按 `N` 直接跳过巡逻进入所选后续模式）。手动转头不会旋转已校验的航线。
 - 依次飞至航点。停稳后分档扫视。网页可设置 45° 或 90° 扫描步长、转动搜索速度以及每档稳定后的停留时间（建议 0.5–2 秒，超出建议范围仅显示警告）。各航点可覆盖档位和停留时间。
-- 扫到有效红点即暂停当前扫描，留在该航点和朝向等待确认。在终端输入 `yes`（多候选可输入 `yes <轨迹ID>`）或 `no` 后按回车。确认时需仍有同一候选的新鲜观测。输入 `no`、候选已过期或等待满 30 秒时，继续完成当前档位剩余停留并继续扫视。
-- 确认后通过 `/gate/select` 绑定选定红点轨迹，重锚悬停点并**直接移交给当前档案所选模式对应的既定步骤链**（`停靠` 走 `Detect → ApproachDock → Refine → Hold` 做完回手动段；`冲刺` 走 `Detect → ApproachDash → Refine → PlanLocked → CommitTrack → Dash` 刹停后原地降落；`影子` 走 `Detect → PlanDash → AlignHere → Shadow` 做完回手动段）。全程未确认红点则沿已飞航段返回 A 降落。
-- 巡逻期间按 `M` 或方向键回手动，需回到 A 点上方才能重新开始；移交进入后续模式后按 `M` 或完成后回手动，按 `T` 直接重试所选模式。`L` 和终端 EOF 请求降落。巡逻期间定位失效或局部坐标重置时结束巡逻并请求 PX4 降落，飞手已接管时交还控制权。
-- 网页和 `/flight_ctrl/telemetry` 的 `patrol` 对象显示当前航点、扫描档位、确认候选、倒计时和移交状态。扫视和确认结果写入 `events.log`。`select_timeout_s` 是离线演练字段。
+- 扫到有效红点即暂停当前扫描，留在该航点和朝向等待确认。在终端输入 `yes`（多候选可输入 `yes <轨迹ID>`）或 `no` 后按回车。冲突/重复输入不会自动解释为同意；确认时仅授权提示中展示的默认轨迹或显式指定轨迹，若默认轨迹已离开而候选发生变化则提示重新确认、不静默改选。输入 `no`、候选已过期或等待满 30 秒时，继续完成当前档位剩余停留并继续扫视。
+- 确认后通过 `/gate/select` 绑定选定红点轨迹，重锚悬停点并**直接移交给当前档案所选模式对应的既定步骤链**（`停靠` 走 `Detect → ApproachDock → Refine → Hold` 做完回手动段；`冲刺` 走 `Detect → ApproachDash → Refine → PlanLocked → CommitTrack → Dash` 刹停后原地降落；`影子` 走 `Detect → PlanDash → AlignHere → Shadow` 做完回手动段）。全程未确认红点则**在终点原地降落**（返航功能暂缓）。
+- 巡逻期间按 `M` 或方向键（或离地保护恢复）进入手动暂停状态，保留当前航点进度并清空残留按键/待执行选点：按 `T` 从当前位置恢复原巡逻、按 `N` 结束巡逻并直接进入所选后续模式、按 `C` 取消暂停进度并清除旧授权、按 `L` 原地降落。移交进入后续模式后按 `M` 或完成后回手动，按 `T` 直接重试所选模式。`L` 和终端 EOF 请求降落。巡逻期间定位失效或局部坐标重置时结束巡逻并请求 PX4 降落，飞手已接管时交还控制权。
+- 网页和 `/flight_ctrl/telemetry` 的 `patrol` 与 `mission` 对象显示任务生命周期状态、当前航点、扫描档位、确认候选与默认轨迹、倒计时、移交状态以及耗时/观测完整性统计（计划档位、完成档位、有效观测、缺测档位）。扫视和确认结果写入 `events.log`。`select_timeout_s` 是离线演练字段。
 - 巡航速度是位置设定点的推进上限，实际航速与位置环跟踪有关。不同高度的航段同时受设定点垂直速度限制。预览时间为估算值。
 
 #### 离线巡逻仿真
 
-`python3 sim/patrol_rehearsal.py --site <档案名> --terrain ramp` 使用同一份终端预检结果，在沿场地 X 轴变化的合成地形中回放起飞、转场、分档观察、确认、返航和降落。输出包含各航段净空和各阶段的事件、时间与坐标。航段净空为零或负值，或存在地形缺测时，仿真在起飞前拒绝执行。用 `--review P1=confirm` 注入确认，记录向当前模式移交的 `handoff` 事件并结束巡逻段。用 `--review P1=return` 直接结束搜索并回收。
+`python3 sim/patrol_rehearsal.py --site <档案名> --terrain ramp` 使用同一份终端预检结果，在沿场地 X 轴变化的合成地形中回放起飞、转场、分档观察、确认和终点原地降落。输出包含各航段净空和各阶段的事件、时间与坐标。航段净空为零或负值，或存在地形缺测时，仿真在起飞前拒绝执行。用 `--review P1=confirm` 注入确认，记录向当前模式移交的 `handoff` 事件并结束巡逻段。用 `--review P1=return` 可演练提前返航。
 
-仿真采用匀速直线运动和虚拟时钟。仓库回归入口为 `python3 tools/patrol_preview_check.py`，覆盖平地、缓坡、带台阶的通行航线、地形侵入、地形缺测、操作提前返航和超时。
+仿真采用匀速直线运动和虚拟时钟。仓库回归入口为 `python3 tools/patrol_preview_check.py`，覆盖平地、缓坡、带台阶的通行航线、地形侵入、地形缺测、提前返航演练和超时。
 
-实飞入口另有仓库自带的闭环仿真。用本机终端运行 `python3 sim/run_sim.py patrol`，在手动段提示后让模拟飞机在 A 点稳住，再按 `T`。场景 `patrol_nav_loss` 在第一段巡航中注入 VINS 断流，场景 `patrol_land` 用于在第一段按 `L` 检验降落优先。三个场景使用 ROS 桩和模拟飞行器。
+实飞入口另有仓库自带的闭环仿真。用本机终端运行 `python3 sim/run_sim.py patrol`，在手动段提示后让模拟飞机在 A 点稳住，再按 `T`。场景 `patrol_nav_loss` 在第一段巡航中注入 VINS 断流，场景 `patrol_land` 用于在第一段按 `L` 检验降落优先，场景 `patrol_handoff_dock` 验收确认移交停靠全流程，场景 `patrol_pause_resume` 验收中途 `M` 暂停后 `T` 恢复巡逻并终点原地降落。所有场景使用 ROS 桩和模拟飞行器。

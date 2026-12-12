@@ -208,10 +208,10 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
 
     if not z_min <= origin["z_m"] <= z_max:
         raise ValueError(f"patrol_plan 起飞点 A 的接入高度必须在 [{z_min:g}, {z_max:g}] m 内")
-    # 同一圆柱范围内的直线航段由端点覆盖，回程保留原航段及其高度。
+    # 当前版本正常巡逻结束统一在终点原地降落（返航功能暂缓），航程仅计去程。
     outbound = [origin] + points
     axes = [(p["x_m"], p["y_m"], p["z_m"]) for p in outbound]
-    distance = 2 * sum(math.dist(a, b) for a, b in zip(axes, axes[1:]))
+    distance = sum(math.dist(a, b) for a, b in zip(axes, axes[1:]))
     transit = distance / speed
     observation = sum(360 / rate + 360 / p["scan_step_deg"] * p["dwell_s"] for p in points)
     if not all(map(math.isfinite, (transit, observation))):
@@ -220,8 +220,9 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
         "version": SCHEMA["version"], "preview_only": True, "terrain_clearance_checked": False,
         "heading_reference": heading_reference, "site_yaw_enu_deg": yaw,
         "speed_mps": speed, "turn_rate_deg_s": rate, "select_timeout_s": timeout,
-        "review_timeout_s": REVIEW_TIMEOUT_S, "next_mode": next_mode, **scan,
-        "waypoints": points, "outbound": outbound, "return_route": list(reversed(outbound)),
+        "review_timeout_s": REVIEW_TIMEOUT_S, "next_mode": next_mode,
+        "landing_policy": "land_in_place", **scan,
+        "waypoints": points, "outbound": outbound, "return_route": [],
         "xy_limit_m": radius, "height_range_m": [z_min, z_max], "distance_m": distance,
         "max_radius_m": max(math.hypot(x, y) for x, y, _ in axes),
         "transit_s": transit, "observation_s": observation,
@@ -230,12 +231,11 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
 
 def summary_lines(route):
     outbound = " → ".join(point["id"] for point in route["outbound"])
-    inbound = " → ".join(point["id"] for point in route["return_route"])
     heading = ("起飞点静置时的机头方向" if route["heading_reference"] == "takeoff_heading"
                else f"从起飞点指向所选地面参考点（ENU {route['site_yaw_enu_deg']:g}°）")
     mode_label = MODE_LABELS.get(route.get("next_mode", "dock"), route.get("next_mode", "dock"))
     return [
-        f"巡逻路线，去程 {outbound}，回程 {inbound}",
+        f"巡逻路线（去程）：{outbound}，终点原地降落（当前版本暂不返航）",
         f"航点使用起飞点局部坐标系。X 轴正方向是{heading}，面向该方向时左侧为 Y 轴正方向。",
         f"总航程 {route['distance_m']:.2f} m，最大半径 {route['max_radius_m']:.2f} m，"
         f"巡航约 {route['transit_s']:.1f} s，观察约 {route['observation_s']:.1f} s",

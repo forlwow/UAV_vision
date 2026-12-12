@@ -99,3 +99,24 @@ test("disconnect, abort and takeover override landing reports", () => {
   run("lastOkMs-=5000; updateHint({phase:'auto_land',land:true})");
   assert.match($("#hint-t").textContent, /断开/);
 });
+
+test("launcher status compares current form config_digest and preview reports ROS/YAML diff", () => {
+  const {$, run} = view();
+  run("renderPreview({ok:true,monitor_mode:'ros',clearance_source:'ros',clearance_diff:['control_limits_m'],config_digest:'abc123'})");
+  assert.match($("#pv-verdict").textContent, /差异/);
+  run("lnFetchMs=Date.now(); LN={exists:true,command:'~/fly.sh',site:'demo',gen_ts:Date.now()/1000,now:Date.now()/1000,max_age:60,config_digest:'abc123'}; renderLauncher()");
+  assert.match($("#ln-box").innerHTML, /一致/);
+  run("LN.config_digest='def456'; renderLauncher()");
+  assert.match($("#ln-box").innerHTML, /不一致/);
+});
+
+test("hint shows patrol review default track and paused/cancelled mission states", () => {
+  const {$, run} = view();
+  run("S.mode='ros'; isGatePhase = p => p === 'gate'; SEG = {}; PHASE = {};");
+  run("updateHint({phase:'gate',gate:{seg:'patrol_review'},patrol:{state:'patrol_review',waypoint_id:'P1',default_track_id:9,remaining_s:25}})");
+  assert.match($("#hint-t").textContent, /默认轨迹 9.*25 秒/);
+  run("updateHint({phase:'gate',gate:{seg:'manual'},mission:{state:'paused',stage:'patrol',paused_waypoint:'P1'}})");
+  assert.match($("#hint-t").textContent, /巡逻已暂停.*P1.*T = 恢复.*N = 结束巡逻/);
+  run("updateHint({phase:'gate',gate:{seg:'manual'},mission:{state:'cancelled',stage:'patrol'}})");
+  assert.match($("#hint-t").textContent, /任务已取消/);
+});

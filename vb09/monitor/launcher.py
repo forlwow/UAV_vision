@@ -5,6 +5,7 @@ vb09/monitor/launcher.py —— 配置页: dry-run / 写档案 / 生成启动脚
 2026-10-30 第 5 步从 flight_monitor.py 原样搬来 (tools/dev/split_monitor.py)。
 """
 
+import hashlib
 import json
 import math
 import os
@@ -18,7 +19,7 @@ import threading
 import time
 from datetime import datetime
 
-from vb09.flight.ground_clearance_input import ground_clearance_control_limits
+from vb09.flight.ground_clearance_input import ground_clearance_envelope
 from vb09.flight.height_config import HeightConfig
 from vb09.monitor.common import SCRIPT_NODE, _no_script_msg, fp, script_for
 from vb09.monitor.store import STORE
@@ -34,6 +35,14 @@ launcher_write_lock = threading.Lock()
 #   表单被静默清空成代码默认值)。不许: 路径分隔符、空白、引号等 shell 特殊字符、以 . 或 - 开头、".."
 NAME_RE = re.compile(r"^(?![.\-])(?!.*\.\.)[\w一-鿿\-.]{1,40}$")
 SET_RE = re.compile(r"^[A-Z][A-Z0-9_]*=[^\s]+$")
+
+
+def config_digest(knobs, sets):
+    """对归一化后的旋钮与 set 覆盖生成稳定摘要（不含注释时间戳），用于核对网页表单与启动脚本是否一致。"""
+    if fp is None:
+        return None
+    canonical = fp.format_conf(knobs or {}, header=None, sets=list(sets or ()))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 def normalize_knobs(raw):
@@ -98,36 +107,61 @@ def normalize_config(body):
 
 
 def _installed_ground_clearance(script, *, offline=False):
-    """优先核对 ROS 中已加载的装机范围，离线时读取脚本随附的配置。"""
+    """优先核对 ROS 中已加载的装机范围，离线时读取脚本随附的配置，并比对两份配置的关键差异。"""
     try:
         import yaml
     except ImportError as exc:
         raise ValueError("需要 PyYAML 才能核对离地观测装机配置") from exc
 
-    source = f"{SCRIPT_NODE}/ground_clearance"
-    contents = None
+    ros_source = f"{SCRIPT_NODE}/ground_clearance"
+    yaml_source = os.path.join(os.path.dirname(os.path.realpath(script)), "config", "ground_clearance.yaml")
+    ros_contents = None
     if not offline and shutil.which("rosparam"):
         try:
-            result = subprocess.run(["rosparam", "get", source], capture_output=True,
+            result = subprocess.run(["rosparam", "get", ros_source], capture_output=True,
                                     encoding="utf-8", timeout=2)
             if result.returncode == 0:
-                contents = result.stdout
+                ros_contents = result.stdout
         except (OSError, subprocess.TimeoutExpired):
             pass
-    if contents is None:
-        source = os.path.join(os.path.dirname(os.path.realpath(script)), "config", "ground_clearance.yaml")
-        try:
-            with open(source, encoding="utf-8") as file:
-                contents = file.read()
-        except OSError as exc:
-            raise ValueError(f"无法读取离地观测装机配置 {source}") from exc
+
+    yaml_contents = None
     try:
-        limits = ground_clearance_control_limits(yaml.safe_load(contents))
+        with open(yaml_source, encoding="utf-8") as file:
+            yaml_contents = file.read()
+    except OSError:
+        yaml_contents = None
+
+    if ros_contents is not None:
+        source, contents = ros_source, ros_contents
+    elif yaml_contents is not None:
+        source, contents = yaml_source, yaml_contents
+    else:
+        raise ValueError(f"无法读取离地观测装机配置 {yaml_source}")
+
+    try:
+        env = ground_clearance_envelope(yaml.safe_load(contents))
     except (yaml.YAMLError, ValueError) as exc:
         raise ValueError(f"离地观测装机配置 {source} 无效：{exc}") from exc
-    if limits is None:
+    if not env["enabled"] or env["control_limits"] is None:
         raise ValueError(f"{source} 须启用离地观测并配置装机实测 control_limits_m")
-    return limits, source
+
+    diffs = []
+    if ros_contents is not None and yaml_contents is not None:
+        try:
+            yaml_env = ground_clearance_envelope(yaml.safe_load(yaml_contents))
+        except (yaml.YAMLError, ValueError):
+            yaml_env = None
+        if yaml_env is not None:
+            for key, label in (
+                ("enabled", "enabled"),
+                ("control_limits", "control_limits_m"),
+                ("ground_slant_limits", "ground_slant_limits_m"),
+                ("reliable_slant_min", "reliable_slant_min_m"),
+            ):
+                if env[key] is not None and yaml_env[key] is not None and env[key] != yaml_env[key]:
+                    diffs.append(f"{label}: ROS={env[key]} ≠ YAML={yaml_env[key]}")
+    return env, source, diffs
 
 
 def dry_run(args, knobs, sets, *, for_launcher=False):
@@ -165,14 +199,54 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
             height = HeightConfig.from_knobs(res.get("knobs", knobs))
             if height.active:
                 try:
-                    (_, upper), source = _installed_ground_clearance(script, offline=getattr(args, "fake", False))
+                    env, source, diffs = _installed_ground_clearance(script, offline=getattr(args, "fake", False))
+                    lo, upper = env["control_limits"]
                     res["clearance_source"] = "ros" if source == f"{SCRIPT_NODE}/ground_clearance" else "yaml"
+                    if diffs:
+                        res["clearance_diff"] = diffs
+                        res.setdefault("warnings", []).append(
+                            "ROS 实时净空参数与本地 config/ground_clearance.yaml 不一致：" + "；".join(diffs)
+                        )
                     takeoff_h = (res.get("derived") or {}).get("takeoff_height")
                     if not isinstance(takeoff_h, (float, int)) or not math.isfinite(takeoff_h):
                         raise ValueError("校验脚本未返回有效的起飞高度")
                     if not height.takeoff_fits_clearance(takeoff_h, upper):
                         raise ValueError(f"起飞高度 {takeoff_h:g} m 与制动余量 {height.agl_margin_m:g} m "
                                          f"之和须低于装机净空上限 {upper:g} m（{source}），并预留实测静置净空")
+                    gs = env.get("ground_slant_limits")
+                    if gs is not None:
+                        gs_lo, gs_hi = gs
+                        if not height.takeoff_fits_clearance(takeoff_h, upper, baseline_m=gs_lo):
+                            raise ValueError(
+                                f"计入装机最低静置净空 {gs_lo:g} m 后，起飞高度 {takeoff_h:g} m 与制动余量 "
+                                f"{height.agl_margin_m:g} m 之和将触及起飞净空上限（{min(upper, height.agl_takeoff_max_m):g} m），"
+                                "现场预检必然拒绝"
+                            )
+                        if not height.takeoff_fits_clearance(takeoff_h, upper, baseline_m=gs_hi):
+                            res.setdefault("warnings", []).append(
+                                f"起飞高度 {takeoff_h:g} m 叠加制动余量后接近上限，若现场静置净空接近 "
+                                f"{gs_hi:g} m 可能被机载预检拒绝，建议适当提高 agl_takeoff_max_m"
+                            )
+                    if height.agl_mode == "启用":
+                        _, targets = height.recovery()
+                        for side, bound, target in zip(("下限", "上限"), (height.lower, height.upper), targets):
+                            if bound is None:
+                                continue
+                            if not lo + height.agl_margin_m < bound < upper - height.agl_margin_m:
+                                raise ValueError(
+                                    f"飞行净空{side} {bound:g} m 与制动余量 {height.agl_margin_m:g} m "
+                                    f"超出装机可靠测距范围 [{lo:g}, {upper:g}] m（{source}）"
+                                )
+                            if not lo < target < upper:
+                                raise ValueError(
+                                    f"飞行净空{side}恢复目标 {target:.3f} m 须位于装机可靠测距范围 "
+                                    f"({lo:.3f}, {upper:.3f}) m 内（{source}）"
+                                )
+                    if height.laser_landing and not lo + 0.15 <= height.agl_land_handoff_m < upper - 0.10:
+                        raise ValueError(
+                            f"降落交接净空 {height.agl_land_handoff_m:g} m 须高于装机近距下限至少 0.15 m"
+                            f"（≥ {lo + 0.15:.2f} m）并低于远端上限至少 0.10 m（{source}）"
+                        )
                 except ValueError as exc:
                     res["ok"] = False
                     res["errors"] = [str(exc)]
@@ -190,6 +264,7 @@ def preview_config(args, knobs, sets):
     result = dry_run(args, knobs, sets)
     result["validation_mode"] = "dry-run"
     result["monitor_mode"] = "fake" if getattr(args, "fake", False) else "ros"
+    result["config_digest"] = config_digest(knobs, sets)
     if result.get("ok") and patrol.enabled(knobs):
         live = dry_run(args, knobs, sets, for_launcher=True)
         result["launcher_ok"] = bool(live.get("ok"))
@@ -414,6 +489,14 @@ def launcher_status(args):
     st["script_missing"] = not os.path.exists(scr)
     st["script_changed"] = (not st["script_missing"]) and _sha256(scr) != meta.get("SCRIPT_SHA")
     st["script"] = scr
+    if not st["conf_missing"] and fp is not None:
+        try:
+            with open(conf, encoding="utf-8") as cf:
+                k_conf, s_conf, e_conf = fp.parse_conf_text(cf.read(), conf)
+            if not e_conf:
+                st["config_digest"] = config_digest(k_conf, s_conf)
+        except OSError:
+            pass
     return st
 
 

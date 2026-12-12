@@ -184,9 +184,12 @@ class PatrolLiveTest(unittest.TestCase):
                 self.assertTrue(reviewed_holds)
                 self.assertEqual(set(reviewed_holds), {goal})
                 if response == "yes":
-                    self.assertEqual(handoff, {
-                        "goal": goal, "waypoint_id": "P1", "sector_index": 1, "trk_id": 7, "z_ground": 0.0,
-                    })
+                    self.assertEqual(handoff["goal"], goal)
+                    self.assertEqual(handoff["waypoint_id"], "P1")
+                    self.assertEqual(handoff["sector_index"], 1)
+                    self.assertEqual(handoff["trk_id"], 7)
+                    self.assertEqual(handoff["z_ground"], 0.0)
+                    self.assertEqual(handoff["summary"]["end_reason"], "handoff")
                     self.assertEqual(ctx.gate_in.selected, [({"mode": "track", "trk_id": 7}, "巡逻终端确认")])
                     self.assertEqual(ctx.holds[-1], goal)
                     states = [call.args[1] for call in telemetry.call_args_list]
@@ -195,7 +198,15 @@ class PatrolLiveTest(unittest.TestCase):
                     self.assertIsNone(handoff)
                     self.assertEqual(ctx.gate_in.selected, [])
                     self.assertAlmostEqual(max(p[0] for p in ctx.holds), 2.0)
-                    self.assertEqual(ctx.holds[-1], (0.0, 0.0, 1.5))
+                    # 当前版本正常结束统一在终点 P2 原地降落，不再回飞 A 点
+                    self.assertEqual(ctx.holds[-1], (2.0, 0.0, 1.5))
+                    states = [call.args[1] for call in telemetry.call_args_list]
+                    complete = [s for s in states if s.get("state") == "complete"]
+                    self.assertTrue(complete)
+                    self.assertEqual(complete[-1]["waypoint_id"], "P2")
+                    self.assertEqual(complete[-1]["landing_policy"], "land_in_place")
+                    self.assertEqual(complete[-1]["summary"]["planned_sectors"], 8)
+                    self.assertEqual(complete[-1]["summary"]["completed_sectors"], 8)
                 if response == "timeout":
                     states = [call.args[1] for call in telemetry.call_args_list]
                     self.assertIn(0, [v.get("remaining_s") for v in states])
@@ -627,6 +638,190 @@ class PatrolLiveTest(unittest.TestCase):
         self.assertFalse(cm.exception.retry)
         self.assertIn("超时", str(cm.exception))
         self.assertTrue(F.land_flag.is_set())
+
+    def test_review_rejects_conflict_and_escape_and_invalid_and_drains_stale(self):
+        reader_fd, writer_fd = os.pipe()
+        try:
+            with patch("sys.stdin", SimpleNamespace(fileno=lambda: reader_fd)):
+                keys = KeyReader()
+            # 进入确认前已有残留输入，必须被清空，不能自动授权
+            os.write(writer_fd, b"yes\n")
+            keys.begin_review()
+            self.assertEqual(keys.poll()[:2], (None, set()))
+            # ANSI 方向键转义序列不应污染后续 yes 输入
+            os.write(writer_fd, b"\x1b[Ayes\n")
+            self.assertEqual(keys.poll()[:2], (None, {"review_yes"}))
+            # 无效输入应给出 review_invalid 标记而不是静默吞掉
+            os.write(writer_fd, b"ok\n")
+            self.assertEqual(keys.poll()[:2], (None, {"review_invalid:ok"}))
+            keys.end_review()
+            # 非确认模式下 n / c 控制键可识别
+            os.write(writer_fd, b"nc")
+            self.assertEqual(keys.poll()[:2], (None, {"n", "c"}))
+        finally:
+            os.close(writer_fd)
+            os.close(reader_fd)
+
+        # 冲突输入（yes + no 或多个 yes:<id>）绝不自动解释为同意
+        self.assertEqual(patrol_step.PatrolObserve._parse_review({"review_yes", "review_no"})[0], "conflict")
+        self.assertEqual(patrol_step.PatrolObserve._parse_review({"review_yes:3", "review_yes:9"})[0], "conflict")
+        self.assertEqual(patrol_step.PatrolObserve._parse_review({"review_invalid:y"})[0], "invalid")
+
+    def test_review_does_not_silently_swap_default_track_when_candidates_change(self):
+        goal = (1.0, 0.0, 1.5)
+        route = {"speed_mps": 0.5, "turn_rate_deg_s": 30.0, "outbound": []}
+        clock = _StepClock(dt=0.05)
+        # 提示时默认选 9（分数最高），但用户按 yes 时 9 已消失、只剩 3：
+        # 第一次 yes 不得静默改选 3，应刷新提示并等待再次确认；第二次 yes 才绑定 3。
+        flag_seq = [
+            {"review_yes", "review_no"},   # 冲突输入 → 忽略
+            {"review_yes"},                 # 默认 9 已消失 → 不静默选 3，刷新默认=3
+            {"review_yes"},                 # 再次确认新默认 3 → 成功绑定 3
+        ]
+        ctx = _FakeCtx((0., 0., 0.), clock, lambda: (
+            {"t": clock.t, "pose": "ok", "cands": [
+                {"id": 3, "hits": 5, "score": 0.70, "n_st": 3, "age": 0.0},
+            ]}, 0.0
+        ))
+        ctx.keys = Mock()
+
+        def tick():
+            dt = clock.step()
+            ctx.flags = flag_seq.pop(0) if flag_seq else set()
+            return dt
+
+        ctx.tick = tick
+        step = patrol_step.PatrolObserve(route, reset_count=0, heading=0.0)
+        with patch.object(rospy.Time, "now", side_effect=clock.now), \
+                patch.object(patrol_step, "navigation_estimate",
+                             return_value=Estimate(goal, (0., 0., 0.), 0., 0., True, 0)), \
+                patch.object(patrol_step, "time", SimpleNamespace(monotonic=lambda: clock.t)), \
+                patch.object(patrol_step, "telem_put"):
+            chosen = step._review(ctx, goal, "P1", 1, {3, 9}, scores={3: 0.70, 9: 0.95})
+        self.assertEqual(chosen, 3)
+        self.assertEqual(flag_seq, [])
+        self.assertEqual(ctx.gate_in.selected, [({"mode": "track", "trk_id": 3}, "巡逻终端确认")])
+
+    def test_patrol_pause_and_resume_continues_without_returning_to_origin(self):
+        from vb09.flight.steps.base import StepBack
+
+        route = {
+            "speed_mps": 0.5, "turn_rate_deg_s": 30.0,
+            "outbound": [
+                {"id": "A", "x_m": 0., "y_m": 0., "z_m": 1.5},
+                {"id": "P1", "x_m": 1., "y_m": 0., "z_m": 1.5, "scan_step_deg": 90, "dwell_s": 0.5},
+                {"id": "P2", "x_m": 2., "y_m": 0., "z_m": 1.5, "scan_step_deg": 90, "dwell_s": 0.5},
+            ],
+        }
+        clock = _StepClock(dt=0.05)
+        position = [0., 0., 1.5]
+        ctx = _FakeCtx((0., 0., 0.), clock, lambda: (None, float("inf")))
+        paused_once = [False]
+
+        def hold(point):
+            position[:] = point
+            ctx.holds.append(tuple(point))
+
+        def tick():
+            dt = clock.step()
+            # 刚到达 P1 后按 M 暂停
+            if not paused_once[0] and position[0] >= 0.99:
+                paused_once[0] = True
+                raise StepBack("操作员按了 M")
+            return dt
+
+        ctx.hold, ctx.tick = hold, tick
+        step = patrol_step.PatrolObserve(route, reset_count=0, heading=0.0)
+        with patch.object(rospy.Time, "now", side_effect=clock.now), \
+                patch.object(patrol_step, "navigation_estimate",
+                             side_effect=lambda _: Estimate(tuple(position), (0., 0., 0.), ctx.yaw_sp, 0., True, 0)), \
+                patch.object(patrol_step, "telem_put"):
+            with self.assertRaises(StepBack):
+                step.run(ctx, None)
+            self.assertTrue(step.has_progress())
+            self.assertEqual(step.paused_waypoint(), "P1")
+            # 保持在 P1 附近（不回 A），直接恢复巡逻并走完 P2 原地降落
+            handoff = step.run(ctx, None, resume=True)
+        self.assertIsNone(handoff)
+        self.assertFalse(step.has_progress())
+        self.assertEqual(ctx.outcome, "patrol_complete")
+        self.assertEqual(ctx.holds[-1], (2.0, 0.0, 1.5))
+
+    def test_run_mission_manual_switch_mode_and_restart_clears_stale_auth(self):
+        from vb09.flight import mission
+        from vb09.flight.height_control import RestartMission
+        from vb09.flight.steps.base import Step
+
+        goal = (4.0, 1.0, 1.5)
+        mode_runs = []
+
+        class _FakePatrol(Step):
+            name = "patrol"
+
+            def __init__(self):
+                self.reset_called = False
+                self._paused = False
+
+            def has_progress(self):
+                return self._paused
+
+            def paused_waypoint(self):
+                return "P1" if self._paused else None
+
+            def reset_progress(self):
+                self.reset_called = True
+                self._paused = False
+
+            def run(self, ctx, lock, *, resume=False):
+                self._paused = True
+                raise RestartMission()
+
+        class _FakeModeStep(Step):
+            name = "hold"
+            vel_lim = "pre"
+
+            def run(self, ctx, lock):
+                mode_runs.append((ctx.p_hover, ctx.rear_origin, ctx.patrol))
+                return lock
+
+        clock = _StepClock(start=800.0, dt=0.05)
+        pose = PoseStamped()
+        pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = goal
+        pose.pose.orientation.w = 1.0
+        tele = Telemetry()
+        tele.set_pose(pose)
+        tele.set_velocity(TwistStamped())
+
+        actions = ["start", "switch_mode"]
+        fake_gate_in = Mock(tracked=True)
+        fake_gate_in.latest_valid.return_value = None
+        fake_gate_in.counters.return_value = (0, 0, {})
+        fake_gate_in.latest.return_value = (None, float("inf"))
+        fake_gate_in.take_web_select.return_value = {"mode": "track", "trk_id": 99}
+        site_report = {"patrol_live": True}
+        patrol_obj = _FakePatrol()
+
+        with patch.multiple(F, tele=tele, setpoint=Mock(), gate_in=fake_gate_in,
+                            site_report=site_report, INITIAL_X=0.0, INITIAL_Y=0.0, INITIAL_Z=0.0,
+                            INITIAL_YAW=0.0, takeover=[None], height=None, writer_gate=None,
+                            dash_tilt_on=[False], sub_mode_ref=["gate"],
+                            abort_flag=Mock(is_set=lambda: False),
+                            land_flag=Mock(is_set=lambda: False)), \
+                patch.object(C, "GATE_HOLD_S", 0.0), \
+                patch.object(mission, "set_phase"), \
+                patch.object(mission, "stop_requested", return_value=True), \
+                patch.object(mission.MissionCtx, "manual", lambda self, why="": actions.pop(0)), \
+                patch.object(mission.sys.stdin, "isatty", return_value=True), \
+                patch.object(mission, "KeyReader", return_value=Mock(__enter__=lambda s: s, __exit__=lambda *a: False)), \
+                patch.object(rospy.Time, "now", side_effect=clock.now):
+            mission.run_mission(1.5, [_FakeModeStep()], patrol={"speed_mps": 1.0}, patrol_step=patrol_obj)
+
+        # RestartMission 后清空了待执行的网页旧选点，且 switch_mode 结束巡逻并清旧选点进入后续模式
+        self.assertTrue(patrol_obj.reset_called)
+        self.assertTrue(site_report["patrol_handed_off"])
+        self.assertGreaterEqual(fake_gate_in.take_web_select.call_count, 1)
+        self.assertTrue(any(call.args[0] == {"mode": "none"} for call in fake_gate_in.send_select.call_args_list))
+        self.assertEqual(mode_runs, [(goal, goal, False)])
 
     def test_platform_modules_do_not_import_patrol_step(self):
         for rel in ("vb09/flight/preflight.py", "vb09/flight/runner.py", "vb09/flight/safety.py"):

@@ -176,11 +176,22 @@ function updateHint(t) {
   } else if (isGatePhase(t.phase)) {
     // 穿环段: 文字只说"现在处于哪一段 / 还能不能中止", 具体按键以飞行终端里的提示为准
     const g = t.gate || {}, cm = g.commit || {}, seg = g.seg;
+    const ms = t.mission || {}, pt = t.patrol || {};
     const segTxt = SEG[seg] || seg || PHASE[t.phase] || t.phase;
     if (cm.passed || (cm.abort_ok === false)) {
       cls = "warn";
       txt = `穿环 · ${segTxt} · ★ 已过提交点: 不再中止, 只剩 X 停桨` +
             (t.shadow ? "（影子模式: 指令不下发）" : "");
+    } else if (pt.state === "patrol_review") {
+      cls = "warn";
+      const defTxt = pt.default_track_id != null ? `（默认轨迹 ${pt.default_track_id}）` : "";
+      txt = `巡逻 · 航点 ${pt.waypoint_id || "?"} 等待终端人工确认${defTxt} · 剩余 ${pt.remaining_s ?? "?"} 秒 —— 终端输入 yes 结束巡逻进入后续模式 / no 继续巡逻`;
+    } else if (seg === "manual" && ms.state === "paused" && ms.stage === "patrol") {
+      cls = "warn";
+      txt = `巡逻已暂停${ms.paused_waypoint ? `（航点 ${ms.paused_waypoint}）` : ""} · 手动接管 —— 飞行终端 T = 恢复原巡逻 · N = 结束巡逻进入后续模式 · C = 取消进度 · L = 原地降落`;
+    } else if (seg === "manual" && ms.state === "cancelled") {
+      cls = "warn";
+      txt = `任务已取消（旧授权已清除） · 手动悬停 —— 飞行终端按 N 切后续模式 / T 重新开始 / L 原地降落`;
     } else if (seg === "manual") {
       // ★2026-10-21 上一次为什么放弃 (比如"按设定 2.5 m/s 不可行 … 最高能冲 2.2") 直接写在提示行
       const pr = g.pre;
