@@ -104,10 +104,36 @@ test("launcher status compares current form config_digest and preview reports RO
   const {$, run} = view();
   run("renderPreview({ok:true,monitor_mode:'ros',clearance_source:'ros',clearance_diff:['control_limits_m'],config_digest:'abc123'})");
   assert.match($("#pv-verdict").textContent, /差异/);
-  run("lnFetchMs=Date.now(); LN={exists:true,command:'~/fly.sh',site:'demo',gen_ts:Date.now()/1000,now:Date.now()/1000,max_age:60,config_digest:'abc123'}; renderLauncher()");
-  assert.match($("#ln-box").innerHTML, /一致/);
+  run("lnFetchMs=Date.now(); LN={exists:true,command:'~/fly.sh',site:'demo',gen_ts:Date.now()/1000,now:Date.now()/1000,max_age:60,conf_missing:false,conf_changed:false,script_missing:false,script_changed:false,config_digest:'abc123'}; renderLauncher()");
+  assert.match($("#ln-box").innerHTML, /✓ 当前网页表单与该启动脚本配置一致/);
+  assert.equal($("#ln-box").className, "ln ok");
   run("LN.config_digest='def456'; renderLauncher()");
-  assert.match($("#ln-box").innerHTML, /不一致/);
+  assert.match($("#ln-box").innerHTML, /与磁盘配置不一致/);
+  assert.doesNotMatch($("#ln-box").innerHTML, /✓/);
+  run("LN.config_digest='abc123'; LN.conf_changed=true; renderLauncher()");
+  assert.match($("#ln-box").innerHTML, /生成之后被改过/);
+  assert.doesNotMatch($("#ln-box").innerHTML, /✓/);
+  run("LN.conf_changed=false; LAST_PV.ok=false; renderLauncher()");
+  assert.equal($("#ln-box").className, "ln bad");
+  assert.doesNotMatch($("#ln-box").innerHTML, /✓/);
+  run("LAST_PV.ok=true; LAST_PV.launcher_ok=false; renderLauncher()");
+  assert.equal($("#ln-box").className, "ln bad");
+  run("LAST_PV.launcher_ok=true; delete LN.config_digest; renderLauncher()");
+  assert.match($("#ln-box").innerHTML, /摘要不完整/);
+  assert.equal($("#ln-box").className, "ln warn");
+});
+
+test("second-pass warnings and differences are visible, duplicates show both sources once", () => {
+  const {$, run} = view();
+  run("renderPreview({ok:true,warnings:['shared'],launcher_warnings:['shared','extra'],launcher_clearance_diff:['field']})");
+  assert.match($("#pv-verdict").textContent, /存在差异/);
+  const list = $("#pv-warn").innerHTML;
+  assert.equal(list.match(/shared/g).length, 1);
+  assert.match(list, /档案预览、启动档案：shared/);
+  assert.match(list, /启动档案：extra/);
+  run("renderPreview({ok:true,clearance_comparison:'equal',launcher_clearance_comparison:'unavailable'})");
+  assert.match($("#pv-verdict").textContent, /无法完成/);
+  assert.doesNotMatch($("#pv-verdict").textContent, /字段相同/);
 });
 
 test("hint shows patrol review default track and paused/cancelled mission states", () => {

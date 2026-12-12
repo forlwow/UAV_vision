@@ -300,6 +300,7 @@ function schedulePreview(ms) {
   clearTimeout(pvTimer);
   const seq = ++pvSeq;
   LAST_PV = null;
+  if (LN) renderLauncher();
   lastPreviewOk = false;
   setSaveEnabled(false);
   $("#pv-verdict").className = "verdict busy"; $("#pv-verdict").textContent = "校验中…";
@@ -328,9 +329,28 @@ function previewNotices(r) {
   if (sources.has("yaml")) notes.push("净空配置来自本地 YAML，未核实 ROS 实时参数。");
   if (sources.has("ros")) notes.push("净空配置读取自 ROS 参数。");
   if (sources.has("ros") && sources.has("yaml")) notes.push("预览与启动档案校验使用了不同配置来源。");
-  if (Array.isArray(r.clearance_diff) && r.clearance_diff.length) notes.push("ROS 参数与本地装机 YAML 存在差异。");
+  const comparisons = new Set([r.clearance_comparison, r.launcher_clearance_comparison]);
+  if (r.clearance_diff?.length || r.launcher_clearance_diff?.length || comparisons.has("different"))
+    notes.push("ROS 参数与本地装机 YAML 存在差异。");
+  else if (comparisons.has("equal") && !comparisons.has("unavailable") && !comparisons.has("not_compared"))
+    notes.push("ROS 与 YAML 已比对的净空字段相同。");
+  if (comparisons.has("unavailable")) notes.push("无法完成 ROS 与 YAML 比对。");
+  if (comparisons.has("not_compared")) notes.push("未比对 ROS 与 YAML。");
   if (sources.has("ros") || sources.has("yaml")) notes.push("尚未计入实测静置净空，现场校验可能不同。");
   return notes;
+}
+function previewWarnings(r) {
+  const messages = new Map();
+  function add(label, items) {
+    for (const message of items || []) {
+      if (!messages.has(message)) messages.set(message, new Set());
+      messages.get(message).add(label);
+    }
+  }
+  add("档案预览", r.warnings);
+  add("启动档案", r.launcher_warnings);
+  add("启动档案校验错误", r.launcher_errors);
+  return [...messages].map(([message, labels]) => [...labels].join("、") + "：" + message);
 }
 function renderPreview(r) {
   loadColors();
@@ -348,8 +368,7 @@ function renderPreview(r) {
   } else v.textContent = r.ok ? "✓ 档案静态校验通过" : "✗ 档案静态校验未通过";
   $("#pv-err").innerHTML = (r.errors || []).map(e => `<li>${esc(e)}</li>`).join("");
   v.textContent += " · " + previewNotices(r).join(" ");
-  const launchWarnings = (r.launcher_errors || []).map(e => "巡逻启动档案：" + e);
-  $("#pv-warn").innerHTML = [...(r.warnings || []), ...launchWarnings].map(e => `<li>${esc(e)}</li>`).join("");
+  $("#pv-warn").innerHTML = previewWarnings(r).map(e => `<li>${esc(e)}</li>`).join("");
   if (!r.ok && r.stderr) $("#pv-err").innerHTML += `<li><pre class="small">${esc(r.stderr)}</pre></li>`;
   patrolEditor?.renderPreview(r.derived, r.errors || []);
   // 标出出错的旋钮: 旋钮级错误带键名, 生效值级错误带中文名 (如"停靠距离")
@@ -600,18 +619,22 @@ function renderLauncher() {
   if (age > LN.max_age) warn.push(`已超过 ${LN.max_age} 秒`);
   const formDigest = LAST_PV && LAST_PV.config_digest;
   const lnDigest = LN.config_digest;
-  const formMatch = !!(formDigest && lnDigest && formDigest === lnDigest);
-  const formDiff = !!(formDigest && lnDigest && formDigest !== lnDigest);
-  if (formDiff) warn.push("当前网页表单与该启动脚本配置不一致");
+  const checked = LAST_PV?.ok && LAST_PV.launcher_ok !== false &&
+    (!patrolEditor?.enabled() || (isPatrolPreview(LAST_PV) && LAST_PV.launcher_ok === true));
+  if (LAST_PV && !checked) bad.push("当前表单或启动档案校验未通过");
+  if (!LAST_PV) warn.push("等待当前表单校验");
+  else if (!formDigest || !lnDigest) warn.push("配置摘要不完整，无法核对");
+  else if (formDigest !== lnDigest) warn.push("当前网页表单与磁盘配置不一致");
+  if (![LN.conf_changed, LN.conf_missing, LN.script_changed, LN.script_missing]
+      .every(value => typeof value === "boolean")) warn.push("文件核对状态不完整");
+  if (!Number.isFinite(age) || !Number.isFinite(LN.max_age) || age < 0)
+    warn.push("脚本有效期未知");
   const cls = bad.length ? "bad" : warn.length ? "warn" : "ok";
-  const st = bad.length ? "✗ " + bad.join("；")
-           : warn.length ? "⚠️ " + warn.join("；") + " —— 运行时会先警告或需重新生成"
-           : `文件未检测到变更 · 剩余有效期 ${fa(LN.max_age - age)}`;
-  const matchNote = formMatch
+  const st = cls === "ok" ? `文件未检测到变更 · 剩余有效期 ${fa(LN.max_age - age)}`
+           : (bad.length ? "✗ " : "⚠️ ") + [...bad, ...warn].join("；");
+  const matchNote = cls === "ok"
     ? "✓ 当前网页表单与该启动脚本配置一致（仅核对配置内容，不代表脚本正在运行）。"
-    : formDiff
-      ? "⚠️ 当前网页表单已与该启动脚本不一致，起飞前请重新生成启动脚本。"
-      : "仅核对已生成文件，不代表当前表单一致或脚本正在运行。";
+    : "尚未通过生成时配置核对。";
   box.className = "ln " + cls;
   box.innerHTML = `<div>当前 <code>${esc(LN.command)}</code> → ${LN.temp ? "<b>临时配置</b>（没有存为档案）"
       : "档案 <b>" + esc(LN.site) + "</b>"}${LN.patrol_live ? " · 红点搜索巡逻" : ""}，${fa(age)}前生成

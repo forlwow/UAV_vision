@@ -106,6 +106,23 @@ def normalize_config(body):
     return knobs, normalize_sets(body.get("sets"))
 
 
+def _compare_clearance_fields(ros, local, ros_env, local_env):
+    """Compare explicit presence as well as normalized values for the displayed fields."""
+    diffs = []
+    for key, label in (
+        ("enabled", "enabled"),
+        ("control_limits", "control_limits_m"),
+        ("ground_slant_limits", "ground_slant_limits_m"),
+        ("reliable_slant_min", "reliable_slant_min_m"),
+    ):
+        if (label in ros) != (label in local):
+            missing = "YAML" if label in ros else "ROS"
+            diffs.append(f"{label} 在 {missing} 中缺失")
+        elif ros_env[key] != local_env[key]:
+            diffs.append(f"{label}: ROS={ros_env[key]} ≠ YAML={local_env[key]}")
+    return diffs
+
+
 def _installed_ground_clearance(script, *, offline=False):
     """优先核对 ROS 中已加载的装机范围，离线时读取脚本随附的配置，并比对两份配置的关键差异。"""
     try:
@@ -129,7 +146,7 @@ def _installed_ground_clearance(script, *, offline=False):
     try:
         with open(yaml_source, encoding="utf-8") as file:
             yaml_contents = file.read()
-    except OSError:
+    except (OSError, UnicodeError):
         yaml_contents = None
 
     if ros_contents is not None:
@@ -140,28 +157,24 @@ def _installed_ground_clearance(script, *, offline=False):
         raise ValueError(f"无法读取离地观测装机配置 {yaml_source}")
 
     try:
-        env = ground_clearance_envelope(yaml.safe_load(contents))
+        params = yaml.safe_load(contents)
+        env = ground_clearance_envelope(params)
     except (yaml.YAMLError, ValueError) as exc:
         raise ValueError(f"离地观测装机配置 {source} 无效：{exc}") from exc
     if not env["enabled"] or env["control_limits"] is None:
         raise ValueError(f"{source} 须启用离地观测并配置装机实测 control_limits_m")
 
-    diffs = []
-    if ros_contents is not None and yaml_contents is not None:
-        try:
-            yaml_env = ground_clearance_envelope(yaml.safe_load(yaml_contents))
-        except (yaml.YAMLError, ValueError):
-            yaml_env = None
-        if yaml_env is not None:
-            for key, label in (
-                ("enabled", "enabled"),
-                ("control_limits", "control_limits_m"),
-                ("ground_slant_limits", "ground_slant_limits_m"),
-                ("reliable_slant_min", "reliable_slant_min_m"),
-            ):
-                if env[key] is not None and yaml_env[key] is not None and env[key] != yaml_env[key]:
-                    diffs.append(f"{label}: ROS={env[key]} ≠ YAML={yaml_env[key]}")
-    return env, source, diffs
+    if ros_contents is None:
+        return env, source, [], "not_compared"
+    if yaml_contents is None:
+        return env, source, [], "unavailable"
+    try:
+        local = yaml.safe_load(yaml_contents)
+        local_env = ground_clearance_envelope(local)
+    except (yaml.YAMLError, ValueError):
+        return env, source, [], "unavailable"
+    diffs = _compare_clearance_fields(params, local, env, local_env)
+    return env, source, diffs, "different" if diffs else "equal"
 
 
 def dry_run(args, knobs, sets, *, for_launcher=False):
@@ -199,9 +212,12 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
             height = HeightConfig.from_knobs(res.get("knobs", knobs))
             if height.active:
                 try:
-                    env, source, diffs = _installed_ground_clearance(script, offline=getattr(args, "fake", False))
+                    env, source, diffs, comparison = _installed_ground_clearance(script, offline=getattr(args, "fake", False))
                     lo, upper = env["control_limits"]
                     res["clearance_source"] = "ros" if source == f"{SCRIPT_NODE}/ground_clearance" else "yaml"
+                    res["clearance_comparison"] = comparison
+                    if comparison == "unavailable":
+                        res.setdefault("warnings", []).append("本地 YAML 无法读取或解析，无法与 ROS 参数比对。")
                     if diffs:
                         res["clearance_diff"] = diffs
                         res.setdefault("warnings", []).append(
@@ -269,8 +285,9 @@ def preview_config(args, knobs, sets):
         live = dry_run(args, knobs, sets, for_launcher=True)
         result["launcher_ok"] = bool(live.get("ok"))
         result["launcher_errors"] = live.get("errors", [])
-        if "clearance_source" in live:
-            result["launcher_clearance_source"] = live["clearance_source"]
+        for key in ("warnings", "clearance_source", "clearance_diff", "clearance_comparison"):
+            if key in live:
+                result["launcher_" + key] = live[key]
     return result
 
 
