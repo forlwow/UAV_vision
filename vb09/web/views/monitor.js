@@ -54,7 +54,7 @@ function renderPatrol(p) {
   const labels = {preflight: "预检", preflight_failed: "预检未通过", waiting: "等待终端 T",
     paused: "已暂停（手动接管）", cancelled: "已取消",
     patrol_transit: "前往航点", patrol_scan: "定点扫视", patrol_review: "原位等待终端确认",
-    patrol_handoff: "已确认，移交后续模式", patrol_return: "原路回收",
+    patrol_handoff: "已确认，移交后续模式", patrol_return: "原路回收（旧版状态）",
     complete: "巡逻完成（终点原地降落）", aborted: "巡逻已结束"};
   const modeNames = {dock: "停靠", dash: "冲刺", shadow: "影子"};
   const obs = p.last_observation;

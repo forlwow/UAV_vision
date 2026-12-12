@@ -18,7 +18,7 @@ function createPatrolEditor(root, schema, onChange) {
   ];
   let flag, raw, plan = null, supported = false;
   let radius = null, takeoff = null, zoom = 1, panX = 0, panY = 0, badRows = new Set();
-  let view = null, drag = null, hover = null;
+  let view = null, drag = null, pointer = null;
 
   const enabled = () => String(flag).toLowerCase() === "true";
   const blankPlan = () => ({version: schema.version, heading_reference: "takeoff_heading", waypoints: []});
@@ -193,8 +193,10 @@ function createPatrolEditor(root, schema, onChange) {
     line(10, h - 10, 10 + gap, h - 10);
     ctx.stroke();
     ctx.fillText(round(step) + " m/格", 10, h - 16);
-    if (hover) {
-      const label = `X ${hover.x >= 0 ? "+" : ""}${hover.x.toFixed(2)} m, Y ${hover.y >= 0 ? "+" : ""}${hover.y.toFixed(2)} m`;
+    if (pointer && pointer.cx >= 0 && pointer.cx <= w && pointer.cy >= 0 && pointer.cy <= h) {
+      const hx = (pointer.cx - x) / sc;
+      const hy = (y - pointer.cy) / sc;
+      const label = `X ${hx >= 0 ? "+" : ""}${hx.toFixed(2)} m, Y ${hy >= 0 ? "+" : ""}${hy.toFixed(2)} m`;
       ctx.textAlign = "right";
       ctx.fillText(label, w - 10, h - 10);
       ctx.textAlign = "left";
@@ -243,10 +245,14 @@ function createPatrolEditor(root, schema, onChange) {
       }
     });
   }
-  function pointerPosition(e, transform) {
+  function canvasCoords(e) {
     const box = canvas.getBoundingClientRect();
-    return {x: (e.clientX - box.left - transform.x) / transform.scale,
-            y: (transform.y - (e.clientY - box.top)) / transform.scale};
+    return {cx: e.clientX - box.left, cy: e.clientY - box.top, w: box.width, h: box.height};
+  }
+  function pointerPosition(e, transform) {
+    const {cx, cy} = canvasCoords(e);
+    return {x: (cx - transform.x) / transform.scale,
+            y: (transform.y - cy) / transform.scale};
   }
   function dragPoint(e) {
     if (!drag || e.pointerId !== drag.id) return;
@@ -270,6 +276,8 @@ function createPatrolEditor(root, schema, onChange) {
   }
   canvas.addEventListener("pointerdown", e => {
     if (!plan || !view || drag || e.button !== 0) return;
+    const {cx, cy} = canvasCoords(e);
+    pointer = {cx, cy};
     const {x, y} = pointerPosition(e, view);
     let index = -1, nearest = 13 / view.scale;
     points().forEach((p, i) => {
@@ -278,21 +286,27 @@ function createPatrolEditor(root, schema, onChange) {
       if (distance < nearest) { index = i; nearest = distance; }
     });
     const point = points()[index];
-    drag = {id: e.pointerId, index, view, clientX: e.clientX, clientY: e.clientY,
+    drag = {id: e.pointerId, pointerType: e.pointerType || "mouse", index, view,
+            clientX: e.clientX, clientY: e.clientY,
             dx: point ? point.x_m - x : 0, dy: point ? point.y_m - y : 0,
             panX, panY, original: point && [point.x_m, point.y_m], moved: false};
     canvas.setPointerCapture(e.pointerId);
   });
   canvas.addEventListener("pointermove", e => {
-    if (view) hover = pointerPosition(e, view);
+    if (view) {
+      const {cx, cy} = canvasCoords(e);
+      pointer = {cx, cy};
+    }
     if (drag && e.pointerId === drag.id) dragPoint(e);
     else if (plan && view) drawMap();
   });
   canvas.addEventListener("pointerleave", () => {
-    if (hover) { hover = null; drawMap(); }
+    if (pointer) { pointer = null; drawMap(); }
   });
   canvas.addEventListener("pointerup", e => {
     if (!drag || e.pointerId !== drag.id) return;
+    const {cx, cy} = canvasCoords(e);
+    pointer = (e.pointerType || drag.pointerType) === "touch" ? null : {cx, cy};
     dragPoint(e);
     const end = drag;
     drag = null;
@@ -300,6 +314,8 @@ function createPatrolEditor(root, schema, onChange) {
     else if (end.index < 0 && !end.moved) {
       const {x, y} = pointerPosition(e, end.view);
       addPoint(round(x), round(y));
+    } else {
+      drawMap();
     }
   });
   function cancelDrag(e) {
@@ -313,6 +329,11 @@ function createPatrolEditor(root, schema, onChange) {
       panX = drag.panX;
       panY = drag.panY;
     }
+    if ((e.pointerType || drag.pointerType) === "touch") pointer = null;
+    else if (finite(e.clientX) && finite(e.clientY)) {
+      const {cx, cy} = canvasCoords(e);
+      pointer = {cx, cy};
+    }
     drag = null;
     drawMap();
   }
@@ -321,16 +342,16 @@ function createPatrolEditor(root, schema, onChange) {
   canvas.addEventListener("wheel", e => {
     if (!plan || !view || drag) return;
     e.preventDefault();
-    const box = canvas.getBoundingClientRect();
-    const cx = e.clientX - box.left, cy = e.clientY - box.top;
+    const {cx, cy, w, h} = canvasCoords(e);
+    const vw = w || canvas.clientWidth, vh = h || canvas.clientHeight;
     const wx = (cx - view.x) / view.scale;
     const wy = (view.y - cy) / view.scale;
     const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
     zoom = clamp(zoom * factor, 0.5, maxZoom());
-    const newScale = baseScale(box.width, box.height) * zoom;
-    panX = wx - (cx - box.width / 2) / newScale;
-    panY = wy + (cy - box.height / 2) / newScale;
-    hover = {x: wx, y: wy};
+    const newScale = baseScale(vw, vh) * zoom;
+    panX = wx - (cx - vw / 2) / newScale;
+    panY = wy + (cy - vh / 2) / newScale;
+    pointer = {cx, cy};
     drawMap();
   }, {passive: false});
   for (const button of root.querySelectorAll("[data-patrol-zoom]")) button.addEventListener("click", () => {
@@ -425,7 +446,7 @@ function createPatrolEditor(root, schema, onChange) {
       flag = knobs.patrol_enabled;
       raw = knobs.patrol_plan;
       drag = null;
-      hover = null;
+      pointer = null;
       zoom = 1;
       panX = 0;
       panY = 0;

@@ -15,7 +15,7 @@ function store(k, v) { try { if (v === undefined) return localStorage.getItem(k)
 
 const PHASE = {idle:"空闲", init:"初始化", preflight:"起飞前检查", preflight_failed:"检查未通过",
   prime:"预热设定点", offboard_switch:"切 OFFBOARD", arm:"解锁", takeoff:"起飞", hover:"悬停",
-  teleop:"手动", return_home:"返航", descend:"下降", auto_land:"自动降落",
+  teleop:"手动", return_home:"返航（历史）", descend:"下降", auto_land:"自动降落",
   cleanup:"结束", handover:"飞手接管"};
 const PHASE_HINT = {
   init: "飞行脚本初始化…",
@@ -25,7 +25,7 @@ const PHASE_HINT = {
   takeoff: "起飞中  ·  L = 就地降落  X = 停桨",
   hover: "悬停  ·  L = 就地降落   X = 停桨",
   teleop: "手动段  ·  WASD 平移  R/F 升降  Q/E 转向  空格 悬停  ·  L = 降落   X = 停桨",
-  return_home: "返航中（遇到缓降请求会就地降落）", descend: "下降中", auto_land: "PX4 自动降落中，等落地上锁",
+  return_home: "返航中（历史任务；当前版本已改为原地降落）", descend: "下降中", auto_land: "PX4 自动降落中，等落地上锁",
   cleanup: "飞行结束", handover: "飞手接管中 —— 脚本只看不动"};
 const FLYING = new Set(["takeoff","hover","teleop","return_home","descend","auto_land","handover"]);
 // ★2026-10-19 穿环: 新 stage 用 phase "gate" + 遥测 gate.seg 区分段;

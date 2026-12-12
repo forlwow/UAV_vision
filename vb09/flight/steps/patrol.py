@@ -509,4 +509,3 @@ class PatrolObserve(Step):
             f"航行 {summary['transit_s']:.1f}s / 扫视 {summary['scan_s']:.1f}s / 确认等待 {summary['review_wait_s']:.1f}s"
         )
         return None
-

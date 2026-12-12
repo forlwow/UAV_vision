@@ -147,22 +147,27 @@ test("hint shows patrol review default track and paused/cancelled mission states
   assert.match($("#hint-t").textContent, /任务已取消/);
 });
 
-test("patrol map zooms down to sub-meter grid even at large xy_radius", () => {
-  const texts = [];
+function patrolEditorHarness({width = 400, height = 280, radius = 10} = {}) {
+  const state = {width, height, texts: [], changes: 0};
   const ctx2d = {
     moveTo() {}, lineTo() {}, beginPath() {}, stroke() {}, fill() {}, arc() {},
     setLineDash() {}, clearRect() {}, setTransform() {},
-    fillText(t) { texts.push(t); },
+    fillText(t) { state.texts.push(String(t)); },
   };
   const buttons = ["out", "near", "fit", "all", "in"].map(op => {
     const b = {dataset: {patrolZoom: op}, addEventListener(_ev, fn) { b._click = fn; }};
     return b;
   });
+  const canvasListeners = {};
+  const winListeners = {};
   const makeEl = () => ({
     hidden: false, checked: false, disabled: false, value: "", textContent: "",
-    clientWidth: 400, clientHeight: 280, rows: [], dataset: {},
+    get clientWidth() { return state.width; },
+    get clientHeight() { return state.height; },
+    rows: [], dataset: {},
     classList: {toggle() {}},
-    addEventListener() {},
+    addEventListener(ev, fn) { (canvasListeners[ev] ||= []).push(fn); },
+    setPointerCapture() {},
     querySelector() { return makeEl(); },
     querySelectorAll() { return []; },
     replaceChildren() { this.rows = []; },
@@ -174,7 +179,7 @@ test("patrol map zooms down to sub-meter grid even at large xy_radius", () => {
     },
     add() {},
     setAttribute() {},
-    getBoundingClientRect() { return {left: 0, top: 0, width: 400, height: 280}; },
+    getBoundingClientRect() { return {left: 0, top: 0, width: state.width, height: state.height}; },
     getContext() { return ctx2d; },
     parentElement: {},
   });
@@ -185,7 +190,10 @@ test("patrol map zooms down to sub-meter grid even at large xy_radius", () => {
     querySelectorAll(sel) { return sel === "[data-patrol-zoom]" ? buttons : []; },
   };
   const sandbox = {
-    window: {devicePixelRatio: 1, addEventListener() {}},
+    window: {
+      devicePixelRatio: 1,
+      addEventListener(ev, fn) { (winListeners[ev] ||= []).push(fn); },
+    },
     document: {createElement: makeEl},
     Option: function(t, v) { return {text: t, value: v}; },
     C: {grid: "#222", line2: "#444", muted: "#888", bad: "#f00", text: "#fff", sp: "#0af"},
@@ -194,7 +202,7 @@ test("patrol map zooms down to sub-meter grid even at large xy_radius", () => {
     fx: (v, d = 1) => Number(v).toFixed(d),
     takeoffHeightText: () => "1.5m",
     takeoffTimeoutText: () => "15s",
-    prep: () => ({ctx: ctx2d, w: 400, h: 280}),
+    prep: () => { state.texts.length = 0; return {ctx: ctx2d, w: state.width, h: state.height}; },
     niceStep: x => { const p = Math.pow(10, Math.floor(Math.log10(x))); const m = x / p; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p; },
   };
   vm.createContext(sandbox);
@@ -202,34 +210,140 @@ test("patrol map zooms down to sub-meter grid even at large xy_radius", () => {
   const ed = sandbox.createPatrolEditor(root, {
     version: 1, target: "红点", modes: ["dock", "dash", "shadow"],
     defaults: {speed_mps: 0.6}, review_timeout_s: 30, dwell_range_s: [0.5, 5],
-  }, () => {});
+  }, () => { state.changes += 1; });
   ed.setContext("红点", "dock");
   ed.setFields({
     patrol_enabled: "true",
     patrol_plan: JSON.stringify({version: 1, heading_reference: "takeoff_heading", waypoints: [{id: "P1", x_m: 1.2, y_m: 0.5, z_m: 1.5}]}),
   });
+  const setRadius = xy => ed.renderPreview({
+    xy_soft: xy, takeoff_height: 1.5,
+    patrol: {
+      xy_limit_m: xy, outbound: [{id: "A", z_m: 1.5}, {id: "P1", z_m: 1.5}],
+      distance_m: 1.3, max_radius_m: 1.3, transit_s: 2, observation_s: 4,
+      turn_rate_deg_s: 30, dwell_s: 1, next_mode: "dock",
+    },
+  }, []);
+  setRadius(radius);
+  const fire = (ev, payload = {}) => {
+    for (const fn of (canvasListeners[ev] || [])) fn({preventDefault() {}, ...payload});
+  };
+  const resize = (w, h) => {
+    state.width = w;
+    state.height = h;
+    for (const fn of (winListeners.resize || [])) fn();
+  };
+  const hoverLabel = () => state.texts.find(t => /^X [+-]\d+\.\d+ m, Y [+-]\d+\.\d+ m$/.test(t)) || null;
+  const gridStep = () => parseFloat(state.texts.find(t => t.endsWith(" m/格")));
+  const clickZoom = op => buttons.find(b => b.dataset.patrolZoom === op)._click();
+  return {ed, state, setRadius, fire, resize, hoverLabel, gridStep, clickZoom};
+}
+
+test("patrol map zooms down to sub-meter grid even at large xy_radius", () => {
+  const h = patrolEditorHarness();
   for (const xy of [50, 200]) {
-    ed.renderPreview({
-      xy_soft: xy, takeoff_height: 1.5,
-      patrol: {
-        xy_limit_m: xy, outbound: [{id: "A", z_m: 1.5}, {id: "P1", z_m: 1.5}],
-        distance_m: 1.3, max_radius_m: 1.3, transit_s: 2, observation_s: 4,
-        turn_rate_deg_s: 30, dwell_s: 1, next_mode: "dock",
-      },
-    }, []);
-    texts.length = 0;
-    buttons.find(b => b.dataset.patrolZoom === "near")._click();
-    const nearStep = parseFloat(texts.find(t => t.endsWith(" m/格")));
-    assert.ok(nearStep <= 2, `xy=${xy} near step too large: ${nearStep}`);
+    h.setRadius(xy);
+    h.clickZoom("near");
+    assert.ok(h.gridStep() <= 2, `xy=${xy} near step too large: ${h.gridStep()}`);
 
-    texts.length = 0;
-    buttons.find(b => b.dataset.patrolZoom === "fit")._click();
-    const fitStep = parseFloat(texts.find(t => t.endsWith(" m/格")));
-    assert.ok(fitStep <= 1, `xy=${xy} fit step too large: ${fitStep}`);
+    h.clickZoom("fit");
+    assert.ok(h.gridStep() <= 1, `xy=${xy} fit step too large: ${h.gridStep()}`);
 
-    const zoomIn = buttons.find(b => b.dataset.patrolZoom === "in");
-    for (let i = 0; i < 12; i++) { texts.length = 0; zoomIn._click(); }
-    const maxStep = parseFloat(texts.find(t => t.endsWith(" m/格")));
-    assert.ok(maxStep <= 0.5, `xy=${xy} max zoom step too large: ${maxStep}`);
+    for (let i = 0; i < 12; i++) h.clickZoom("in");
+    assert.ok(h.gridStep() <= 0.5, `xy=${xy} max zoom step too large: ${h.gridStep()}`);
   }
+});
+
+test("patrol map hover coordinates stay synced across pan, release, wheel zoom, cancel drag, resize and touch", () => {
+  const h = patrolEditorHarness({width: 400, height: 280, radius: 10});
+
+  // 1) 平移后保持鼠标静止 + 平移后直接释放鼠标：读数应与新视图一致且无滞后跳变，且不误加航点
+  h.fire("pointermove", {pointerId: 1, clientX: 100, clientY: 140});
+  const grabLabel = h.hoverLabel();
+  assert.ok(grabLabel, "initial hover label should exist");
+  h.fire("pointerdown", {pointerId: 1, button: 0, pointerType: "mouse", clientX: 100, clientY: 140});
+  h.fire("pointermove", {pointerId: 1, pointerType: "mouse", clientX: 150, clientY: 140});
+  const afterPanStill = h.hoverLabel();
+  // 拖动画布平移时，光标正下方的世界坐标应始终跟手（保持抓住时的世界坐标），不能滞后跳变
+  assert.equal(afterPanStill, grabLabel);
+  h.fire("pointerup", {pointerId: 1, pointerType: "mouse", clientX: 150, clientY: 140});
+  const afterRelease = h.hoverLabel();
+  assert.equal(afterRelease, grabLabel);
+  // 同一像素再次触发 pointermove，坐标不能跳变
+  h.fire("pointermove", {pointerId: 1, pointerType: "mouse", clientX: 150, clientY: 140});
+  assert.equal(h.hoverLabel(), afterRelease);
+  assert.equal(JSON.parse(h.ed.readFields().patrol_plan).waypoints.length, 1);
+
+  // 2) 滚轮缩放后坐标显示（包括撞到 maxZoom 上限后）
+  h.fire("pointermove", {pointerId: 1, clientX: 260, clientY: 100});
+  const beforeWheel = h.hoverLabel();
+  h.fire("wheel", {clientX: 260, clientY: 100, deltaY: -120});
+  const afterWheel = h.hoverLabel();
+  assert.equal(afterWheel, beforeWheel);
+  h.fire("pointermove", {pointerId: 1, clientX: 260, clientY: 100});
+  assert.equal(h.hoverLabel(), afterWheel);
+  // 连续放大到上限后，悬浮读数仍与后续同位 pointermove 一致
+  for (let i = 0; i < 25; i++) h.fire("wheel", {clientX: 260, clientY: 100, deltaY: -120});
+  const atMaxWheel = h.hoverLabel();
+  h.fire("pointermove", {pointerId: 1, clientX: 260, clientY: 100});
+  assert.equal(h.hoverLabel(), atMaxWheel);
+
+  // 3) 取消拖动后坐标恢复到拖动前视图下的当前光标位置
+  h.clickZoom("all");
+  h.fire("pointermove", {pointerId: 2, clientX: 180, clientY: 140});
+  const expectedAt180 = h.hoverLabel();
+  h.fire("pointerdown", {pointerId: 2, button: 0, pointerType: "mouse", clientX: 120, clientY: 140});
+  h.fire("pointermove", {pointerId: 2, pointerType: "mouse", clientX: 180, clientY: 140});
+  h.fire("pointercancel", {pointerId: 2, pointerType: "mouse", clientX: 180, clientY: 140});
+  assert.equal(h.hoverLabel(), expectedAt180);
+  h.fire("pointermove", {pointerId: 2, clientX: 180, clientY: 140});
+  assert.equal(h.hoverLabel(), expectedAt180);
+
+  // 4) 改变窗口大小后坐标按新画布尺寸重算，且光标落到画布外时隐藏
+  h.fire("pointermove", {pointerId: 2, clientX: 250, clientY: 100});
+  const beforeResize = h.hoverLabel();
+  h.resize(300, 200);
+  const afterResize = h.hoverLabel();
+  assert.notEqual(afterResize, beforeResize);
+  h.fire("pointermove", {pointerId: 2, clientX: 250, clientY: 100});
+  assert.equal(h.hoverLabel(), afterResize);
+  h.resize(200, 150);
+  assert.equal(h.hoverLabel(), null);
+
+  // 5) 触摸结束后清除悬浮提示（含正常松手与取消拖动）
+  h.resize(400, 280);
+  h.fire("pointerdown", {pointerId: 9, button: 0, pointerType: "touch", clientX: 120, clientY: 140});
+  h.fire("pointermove", {pointerId: 9, pointerType: "touch", clientX: 160, clientY: 140});
+  assert.ok(h.hoverLabel());
+  h.fire("pointerup", {pointerId: 9, pointerType: "touch", clientX: 160, clientY: 140});
+  assert.equal(h.hoverLabel(), null);
+
+  h.fire("pointerdown", {pointerId: 10, button: 0, pointerType: "touch", clientX: 120, clientY: 140});
+  h.fire("pointermove", {pointerId: 10, pointerType: "touch", clientX: 160, clientY: 140});
+  h.fire("pointercancel", {pointerId: 10, pointerType: "touch", clientX: 160, clientY: 140});
+  assert.equal(h.hoverLabel(), null);
+});
+
+test("legacy return states are explicitly marked as historical without dropping compatibility", () => {
+  const elements = new Map();
+  const $ = id => {
+    if (!elements.has(id)) elements.set(id, {hidden: true, textContent: ""});
+    return elements.get(id);
+  };
+  const sandbox = vm.createContext({
+    document: {querySelector: $, querySelectorAll: () => [], documentElement: {}},
+    getComputedStyle: () => ({getPropertyValue: () => ""}),
+    localStorage: {getItem: () => null, setItem() {}},
+    $, $$: () => [],
+  });
+  for (const file of ["core.js", "views/monitor.js"]) {
+    const filename = path.join(__dirname, "../vb09/web", file);
+    vm.runInContext(fs.readFileSync(filename, "utf8"), sandbox, {filename});
+  }
+  assert.match(vm.runInContext("PHASE.return_home", sandbox), /历史/);
+  assert.match(vm.runInContext("PHASE_HINT.return_home", sandbox), /历史任务/);
+  vm.runInContext("renderPatrol({state:'patrol_return', waypoint_id:'P1'})", sandbox);
+  assert.equal($("#patrol-status").hidden, false);
+  assert.match($("#patrol-status").textContent, /原路回收（旧版状态）/);
+  assert.match($("#patrol-status").textContent, /P1/);
 });
