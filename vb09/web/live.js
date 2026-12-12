@@ -143,18 +143,36 @@ const gotoCfg = () => document.querySelector('.tabs button[data-tab="cfg"]').cli
 $("#c-cfg").addEventListener("click", gotoCfg);
 $("#c-sw").addEventListener("click", gotoCfg);
 
+// Display reported state only. A request or script exit is not touchdown evidence.
+function landingSummary(t) {
+  if (!t) return "";
+  let stage;
+  if (t.phase === "descend") stage = "遥测阶段：下降";
+  else if (t.phase === "auto_land") stage = "遥测阶段：自动降落";
+  else if (t.phase === "cleanup") stage = "脚本结束阶段";
+  else if (t.land) stage = "已请求降落，尚未确认进入降落阶段";
+  else return "";
+  const reason = typeof t.land_reason === "string" ? t.land_reason.trim() : "";
+  return stage + " · 落地状态未核实" +
+    (reason ? " · 上报原因：" + reason : t.land ? " · 未上报请求原因" : "");
+}
+
 function updateHint(t) {
   let cls = "dim", txt;
   const age = (Date.now() - lastOkMs) / 1000;
+  const landing = landingSummary(t);
   if (!lastOkMs) txt = "连接中…";
   else if (age > 2) { cls = "bad"; txt = `与飞机上的监控服务断开 ${age.toFixed(0)}s —— 检查 SSH 端口映射 / flight_monitor.py`; }
   else if (t && t.abort) { cls = "bad"; txt = "★ FATAL 停桨：" + (t.abort_reason || ""); }
   else if (t && t.takeover) { cls = "warn";
     txt = `★ 控制权被接管（飞控模式 ${t.takeover}）—— 脚本不切模式、不停桨，等飞机落地上锁。只有 X 还有效`; }
-  else if (t && t.land) { cls = "warn"; txt = "★ 缓降中：" + (t.land_reason || ""); }
+  else if (landing) { cls = t.land ? "warn" : "info"; txt = landing; }
   else if (!t) {
-    if (S && S.pose && S.pose.age < 1) txt = "未收到新鲜脚本遥测，运行状态未知";
-    else { cls = "warn"; txt = "没有位姿数据 —— mavros / VINS 没起来？（看「机况检查」）"; }
+    cls = "warn";
+    const elapsed = S?.telemetry_age;
+    const last = Number.isFinite(elapsed) && elapsed >= 0
+      ? "上次遥测距今 " + elapsed.toFixed(1) + " 秒" : "无可用遥测时间";
+    txt = "运行状态未知 · " + last + (S?.pose?.age < 1 ? " · 仅有位姿更新" : " · 无新鲜位姿");
   } else if (isGatePhase(t.phase)) {
     // 穿环段: 文字只说"现在处于哪一段 / 还能不能中止", 具体按键以飞行终端里的提示为准
     const g = t.gate || {}, cm = g.commit || {}, seg = g.seg;
@@ -199,6 +217,7 @@ function updateHint(t) {
     txt = `起飞前检查：按设定 ${fx(pr.v_set, 1)} m/s 放不下（${pr.why || "?"}）· 最高 ${fx(pr.v_room, 1)} m/s` +
           (nz(pr.xy_need) ? ` · 要满速需 xy_radius ≥ ${fx(pr.xy_need, 1)}` : "") + " —— 飞行终端里 c = 照样起飞 / 其它 = 退出改档案";
   } else txt = PHASE_HINT[t.phase] || (PHASE[t.phase] || t.phase);
+  if (S?.mode === "fake") txt = "【模拟】" + txt;
   const el = $("#hint");
   el.className = cls;
   $("#hint-t").textContent = txt;

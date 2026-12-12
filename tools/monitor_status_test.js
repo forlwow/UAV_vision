@@ -58,3 +58,44 @@ test("missing, failed or expired launcher status is unknown", () => {
     assert.match($("#ln-box").textContent, /未知/);
   }
 });
+
+test("simulated request, descent, automatic landing and cleanup are distinct", () => {
+  const {$, run} = view();
+  for (const [phase, expected] of [
+    ["hover", "已请求降落"], ["descend", "遥测阶段：下降"],
+    ["auto_land", "遥测阶段：自动降落"], ["cleanup", "脚本结束阶段"],
+  ]) {
+    run(`updateHint({phase:"${phase}",land:true,land_reason:"示例事件"})`);
+    const text = $("#hint-t").textContent;
+    for (const part of ["【模拟】", expected, "落地状态未核实", "示例事件"])
+      assert.ok(text.includes(part), text);
+    assert.equal($("#hint").title, text);
+  }
+});
+
+test("phase without request and request without reason do not invent data", () => {
+  const {$, run} = view();
+  run("S.mode='ros'; updateHint({phase:'auto_land',land:false})");
+  assert.equal($("#hint-t").textContent, "遥测阶段：自动降落 · 落地状态未核实");
+  run("updateHint({phase:'hover',land:true,land_reason:'  '})");
+  assert.match($("#hint-t").textContent, /未上报请求原因/);
+  assert.doesNotMatch($("#hint-t").textContent, /缓降中|已落地/);
+});
+
+test("missing telemetry replaces previous landing message without guessing a cause", () => {
+  const {$, run} = view();
+  run("updateHint({phase:'descend'}); S={mode:'ros',telemetry_age:7.5,pose:{age:0.1}}; updateHint(null)");
+  assert.match($("#hint-t").textContent, /状态未知.*7.5 秒.*仅有位姿/);
+  run("S.telemetry_age=null; S.pose=null; updateHint(null)");
+  assert.match($("#hint-t").textContent, /无可用遥测时间.*无新鲜位姿/);
+});
+
+test("disconnect, abort and takeover override landing reports", () => {
+  const {$, run} = view();
+  run("updateHint({phase:'auto_land',land:true,takeover:'test'})");
+  assert.match($("#hint-t").textContent, /接管/);
+  run("updateHint({phase:'auto_land',land:true,abort:true})");
+  assert.match($("#hint-t").textContent, /FATAL/);
+  run("lastOkMs-=5000; updateHint({phase:'auto_land',land:true})");
+  assert.match($("#hint-t").textContent, /断开/);
+});
