@@ -81,10 +81,16 @@ function linkTick() {
   const age = (Date.now() - lastOkMs) / 1000;
   const el = $("#link");
   if (!lastOkMs) { el.textContent = "连接中…"; el.className = "pill"; }
-  else if (age > 2) { el.textContent = `与飞机断开 ${age.toFixed(0)}s`; el.className = "pill bad"; }
-  else { el.textContent = "已连接"; el.className = "pill ok"; }
+  else if (age > 2) { el.textContent = `监控连接中断 ${age.toFixed(0)}s`; el.className = "pill bad"; }
+  else if (S?.mode === "fake") { el.textContent = "模拟"; el.className = "pill warn"; }
+  else { el.textContent = "监控已连接"; el.className = "pill ok"; }
   document.body.classList.toggle("stale", !!lastOkMs && age > 2);
-  if (lastOkMs && age > 2) updateHint(null);
+  if (lastOkMs && age > 2) {
+    $("#mode-tag").textContent = " · 监控中断，以下为历史数据";
+    document.title = "VB09 监控中断";
+    setChip("#c-data", "已过期", "bad", "上次监控快照");
+    updateHint(null);
+  }
   setTimeout(linkTick, 500);
 }
 
@@ -108,7 +114,7 @@ function mergeSwitchChip() {
     const c = chipCls(id);
     if (best === null || RANK[c] > RANK[best]) best = c;
   }
-  const sim = chipCls("#c-sim") === "bad" ? "假数据可驱动!" : "SIM拦截";
+  const sim = !tel() ? "SIM 状态未知" : chipCls("#c-sim") === "bad" ? "假数据可驱动!" : "SIM拦截";
   const txt = `${$("#c-loop b").textContent} · ${sim} · Z${$("#c-z b").textContent}`;
   setChip("#c-sw", txt, best || "", "配置 " + $("#c-cfg b").textContent);
 }
@@ -147,7 +153,7 @@ function updateHint(t) {
     txt = `★ 控制权被接管（飞控模式 ${t.takeover}）—— 脚本不切模式、不停桨，等飞机落地上锁。只有 X 还有效`; }
   else if (t && t.land) { cls = "warn"; txt = "★ 缓降中：" + (t.land_reason || ""); }
   else if (!t) {
-    if (S && S.pose && S.pose.age < 1) txt = "飞行脚本未运行  ·  起飞前看「机况检查」，配置在「起飞配置」，流程见「帮助」";
+    if (S && S.pose && S.pose.age < 1) txt = "未收到新鲜脚本遥测，运行状态未知";
     else { cls = "warn"; txt = "没有位姿数据 —— mavros / VINS 没起来？（看「机况检查」）"; }
   } else if (isGatePhase(t.phase)) {
     // 穿环段: 文字只说"现在处于哪一段 / 还能不能中止", 具体按键以飞行终端里的提示为准
@@ -199,21 +205,27 @@ function updateHint(t) {
   el.title = txt;
 }
 
+function monitorSource(s) {
+  if (s.mode === "fake") return "FAKE 模拟数据";
+  if (s.mode !== "ros") return "数据来源未知";
+  return s.script_alive && s.telemetry ? "ROS 脚本遥测" : "ROS · 无新鲜脚本遥测";
+}
+
 function onState() {
   const t = tel();
   // 飞机主机名: 同时开两条隧道 (8080 / 8081) 时一眼看出这一页是哪架
-  const tag = (S.host ? "· " + S.host : "") + (S.mode === "fake" ? " · FAKE 模拟数据" : "");
+  const tag = (S.host ? "· " + S.host : "") + " · " + monitorSource(S);
   if ($("#mode-tag").textContent !== tag) {
     $("#mode-tag").textContent = tag;
-    document.title = "VB09 飞行监控" + (S.host ? " · " + S.host : "");
+    document.title = "VB09 飞行监控 " + tag;
   }
   // 数据新鲜度: 脚本在跑看遥测, 否则看 mavros 位姿
-  if (S.script_alive) {
+  if (t && Number.isFinite(S.telemetry_age)) {
     const a = S.telemetry_age;
-    setChip("#c-data", a < 0.6 ? `实时 ${a.toFixed(1)}s` : `延迟 ${a.toFixed(1)}s`,
-            a < 0.6 ? "ok" : "warn", "飞行脚本遥测");
+    setChip("#c-data", (S.mode === "fake" ? "模拟 " : "遥测 ") + a.toFixed(1) + "s",
+            a < 0.6 ? "ok" : "warn", monitorSource(S));
   } else if (S.pose && S.pose.age < 1) {
-    setChip("#c-data", "脚本未运行", "info",
+    setChip("#c-data", "无新鲜遥测", "info",
             S.telemetry_age ? `上次遥测 ${S.telemetry_age.toFixed(0)}s 前` : "仅 mavros 数据");
   } else {
     setChip("#c-data", "无数据", "bad", S.pose ? `位姿 ${S.pose.age.toFixed(0)}s 前` : "mavros/VINS 没起?");
@@ -230,17 +242,14 @@ function onState() {
               past ? "warn" : t.shadow ? "info" : "ok", past ? "已过提交点" : "穿环段");
     }
     else setChip("#c-sub", isFlying(t.phase) ? "脚本/人工" : "—", "", "");
-    setChip("#c-loop", t.shadow ? "影子模式" : (t.mode && !modeDrives(t.mode)) ? modeLabel(t.mode) + " (实闭环)" : "实闭环",
+    setChip("#c-loop", S.mode === "fake" ? "模拟数据" : t.shadow ? "影子模式" : "脚本遥测",
             t.shadow ? "ok" : "warn");
     setChip("#c-sim", t.sim_drive ? "假数据可驱动!" : "假数据拦截", t.sim_drive ? "bad" : "ok");
     setChip("#c-z", "—", "", "穿环没有 z 跟踪环");
   } else {
     setChip("#c-phase", "—", "dim", ""); setChip("#c-sub", "—", "dim", "");
-    const p = P();
-    const shadow = p.GATE_SHADOW, simd = p.GATE_ALLOW_SIM_DRIVE;
-    setChip("#c-loop", shadow ? "影子模式" : (p.MISSION_MODE && !modeDrives(p.MISSION_MODE))
-            ? modeLabel(p.MISSION_MODE) + " (实闭环)" : "实闭环", "dim");
-    setChip("#c-sim", simd ? "假数据可驱动!" : "假数据拦截", simd ? "bad" : "dim");
+    setChip("#c-loop", S.mode === "fake" ? "模拟数据" : "运行状态未知", "dim");
+    setChip("#c-sim", "未知", "dim");
     setChip("#c-z", "—", "dim");
   }
   // 飞控
@@ -260,12 +269,12 @@ function onState() {
   const cs = cfgSrc();
   if (cs) {
     const name = c => (String(c.src || "").split("/").pop() || "默认值").replace(/\.conf$/, "");
-    if (cs.kind === "live") setChip("#c-cfg", name(cs.c), "", "脚本实际生效");
+    if (cs.kind === "live") setChip("#c-cfg", name(cs.c), "", S.mode === "fake" ? "模拟配置" : "脚本上报配置");
     else if (cs.kind === "ref") setChip("#c-cfg", cs.c.label, cs.c.stale ? "warn" : cs.c.dirty ? "info" : "",
                                        cs.c.stale ? "配置页当前那套没通过校验 · 这里画的是上一套通过的"
                                                   : "配置页预览 · 起飞后以脚本实际为准");
     else if (cs.kind === "last") setChip("#c-cfg", "上次: " + name(cs.c), "dim",
-                                        "上次飞行生效 · 点这里去配置页选这次的");
+                                        "上次上报的配置");
     else setChip("#c-cfg", "代码默认值", "dim", "点这里去配置页载入档案");
   }
   mergeSwitchChip();

@@ -166,6 +166,7 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
             if height.active:
                 try:
                     (_, upper), source = _installed_ground_clearance(script, offline=getattr(args, "fake", False))
+                    res["clearance_source"] = "ros" if source == f"{SCRIPT_NODE}/ground_clearance" else "yaml"
                     takeoff_h = (res.get("derived") or {}).get("takeoff_height")
                     if not isinstance(takeoff_h, (float, int)) or not math.isfinite(takeoff_h):
                         raise ValueError("校验脚本未返回有效的起飞高度")
@@ -187,10 +188,14 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
 
 def preview_config(args, knobs, sets):
     result = dry_run(args, knobs, sets)
+    result["validation_mode"] = "dry-run"
+    result["monitor_mode"] = "fake" if getattr(args, "fake", False) else "ros"
     if result.get("ok") and patrol.enabled(knobs):
         live = dry_run(args, knobs, sets, for_launcher=True)
         result["launcher_ok"] = bool(live.get("ok"))
         result["launcher_errors"] = live.get("errors", [])
+        if "clearance_source" in live:
+            result["launcher_clearance_source"] = live["clearance_source"]
     return result
 
 

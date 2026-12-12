@@ -569,7 +569,7 @@ function renderGate(t, G) {
   // 控制段 (飞行脚本)
   const cmt = tg.commit || {};
   const past = cmt.passed || cmt.abort_ok === false;
-  setTile("#g-seg", t ? (SEG[tg.seg] || tg.seg || PHASE[t.phase] || t.phase) : "脚本未运行",
+  setTile("#g-seg", t ? (SEG[tg.seg] || tg.seg || PHASE[t.phase] || t.phase) : "脚本遥测不可用",
           !t ? "" : past ? "warn" : isGatePhase(t.phase) ? "ok" : "",
           nz(cmt.d) ? `提交点 ${fx(cmt.d, 1)} m` + (past ? " · 已过, 不可中止" : " · 可中止") :
           t && !isGatePhase(t.phase) ? "还没进穿环段" : "");

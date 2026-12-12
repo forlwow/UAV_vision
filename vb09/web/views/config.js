@@ -291,6 +291,11 @@ function schedulePreview(ms) {
   // 这一下点击就被吞了。内容和刚排过的一样 (input 事件已经排过) → 不重跑。
   const key = JSON.stringify([readKnobs(), normSets($("#cfg-sets").value)]);
   if (ms === undefined && key === pvKey) return;
+  if (pvKey !== null && key !== pvKey && $("#sv-cmds").childElementCount) {
+    $("#sv-cmds").replaceChildren();
+    $("#sv-msg").className = "small warn";
+    $("#sv-msg").textContent = "表单已变更，之前生成的文件不会自动更新。";
+  }
   pvKey = key;
   clearTimeout(pvTimer);
   const seq = ++pvSeq;
@@ -316,6 +321,16 @@ async function runPreview(seq) {
   renderPreview(r);
 }
 let LAST_PV = null;       // 最近一次预览结果, 窗口尺寸变化时重画用
+function previewNotices(r) {
+  const notes = ["仅做静态校验（dry-run），未执行实机预检。"];
+  if (r.monitor_mode === "fake") notes.push("监控服务使用模拟数据。");
+  const sources = new Set([r.clearance_source, r.launcher_clearance_source]);
+  if (sources.has("yaml")) notes.push("净空配置来自本地 YAML，未核实 ROS 实时参数。");
+  if (sources.has("ros")) notes.push("净空配置读取自 ROS 参数。");
+  if (sources.has("ros") && sources.has("yaml")) notes.push("预览与启动档案校验使用了不同配置来源。");
+  if (sources.has("ros") || sources.has("yaml")) notes.push("尚未计入实测静置净空，现场校验可能不同。");
+  return notes;
+}
 function renderPreview(r) {
   loadColors();
   LAST_PV = r;
@@ -331,6 +346,7 @@ function renderPreview(r) {
       : "✓ 航线预览通过，可保存档案";
   } else v.textContent = r.ok ? "✓ 档案静态校验通过" : "✗ 档案静态校验未通过";
   $("#pv-err").innerHTML = (r.errors || []).map(e => `<li>${esc(e)}</li>`).join("");
+  v.textContent += " · " + previewNotices(r).join(" ");
   const launchWarnings = (r.launcher_errors || []).map(e => "巡逻启动档案：" + e);
   $("#pv-warn").innerHTML = [...(r.warnings || []), ...launchWarnings].map(e => `<li>${esc(e)}</li>`).join("");
   if (!r.ok && r.stderr) $("#pv-err").innerHTML += `<li><pre class="small">${esc(r.stderr)}</pre></li>`;
@@ -353,7 +369,7 @@ function renderPreview(r) {
     mi.support && mi.support[0] === "experimental" ? `<span class="sw warnn">目标 + 模式：实验性</span>` : "",
     `<span class="sw ${sw.GATE_ALLOW_SIM_DRIVE ? "danger" : "okk"}">${sw.GATE_ALLOW_SIM_DRIVE ? "SIM 识别可驱动！" : "SIM 识别拦截"}</span>`,
     `<span class="sw">${sw.GATE_REQUIRE_NORMAL ? "必须有法向 n" : "无法向按视线进入"}</span>`].join("") : [
-    `<span class="sw ${sw.GATE_SHADOW ? "okk" : "danger"}">${sw.GATE_SHADOW ? "影子模式（不摆位不冲刺）" : "实飞：锁定后会冲刺"}</span>`,
+    `<span class="sw ${sw.GATE_SHADOW ? "okk" : "danger"}">${sw.GATE_SHADOW ? "影子模式（不摆位不冲刺）" : "配置含冲刺动作（仅预览）"}</span>`,
     `<span class="sw ${sw.GATE_SLOW_POLICY === 2 ? "danger" : "okk"}">${
       {0: "场地不够：不降速（回手动段）", 1: "场地不够：降速要按 Y 确认", 2: "场地不够：自动降速"}[sw.GATE_SLOW_POLICY ?? 1]}</span>`,
     nz(sw.GATE_VIRTUAL_OFFSET) && sw.GATE_VIRTUAL_OFFSET > 0
@@ -509,7 +525,7 @@ async function genTemp() {
     $("#sv-cmds").innerHTML = ""; return;
   }
   msg.className = "small ok";
-  msg.textContent = `✓ 已生成 ${r.launcher.command}（临时配置「${refLabel(st)}」，没有存为档案）`;
+  msg.textContent = `✓ 仅生成脚本，未启动飞行 ${r.launcher.command}（临时配置「${refLabel(st)}」，没有存为档案）`;
   $("#sv-cmds").innerHTML = cmdRow("起飞：笔记本新开普通 SSH 窗口（tmux / VSCode 终端会被拒绝），登录飞机后直接运行",
                                    r.launcher.command);
   pollLauncher(true).then(renderLauncher);
@@ -536,12 +552,12 @@ async function save(withLauncher) {
     $("#sv-cmds").innerHTML = ""; return;
   }
   msg.className = "small ok";
-  msg.textContent = "✓ 已保存 " + r.path + (r.launcher ? "，并生成启动脚本 " + r.launcher.command : "");
+  msg.textContent = "✓ 已保存 " + r.path + (r.launcher ? "，已生成脚本，未启动飞行 " + r.launcher.command : "");
   $("#sv-cmds").innerHTML = r.launcher
     ? cmdRow("起飞：笔记本新开普通 SSH 窗口（tmux / VSCode 终端会被拒绝），登录飞机后直接运行", r.launcher.command)
-    : r.patrol_enabled ? cmdRow("终端预览", r.dry_run_command) +
-      (r.patrol_check_command ? cmdRow("终端实飞档案检查", r.patrol_check_command) : "")
-    : cmdRow("1. 先核对（哪里都能跑）", r.dry_run_command) +
+    : r.patrol_enabled ? cmdRow("终端预览（dry-run）", r.dry_run_command) +
+      (r.patrol_check_command ? cmdRow("启动档案静态检查（dry-run）", r.patrol_check_command) : "")
+    : cmdRow("1. 静态核对（dry-run）", r.dry_run_command) +
       cmdRow("2. 起飞 —— 必须在笔记本新开的普通 SSH 窗口里（tmux / VSCode 终端会被拒绝）", r.command);
   if (r.launcher) pollLauncher(true);
   baseName = name; baseKnobs = knobs; baseSets = sets; markChanged(); refreshSites();
@@ -554,13 +570,17 @@ async function save(withLauncher) {
 let LN = null, lnFetchMs = 0;
 async function pollLauncher(once) {
   if (activeTab === "cfg" || once) {
-    try { LN = await getJSON("/api/launcher"); lnFetchMs = Date.now(); } catch (e) {}
+    try { LN = await getJSON("/api/launcher"); lnFetchMs = Date.now(); } catch (e) { LN = null; }
   }
   if (!once) setTimeout(pollLauncher, 3000);
 }
 function renderLauncher() {
   const box = $("#ln-box");
-  if (!LN) { box.textContent = ""; return; }
+  if (!LN || LN.error || typeof LN.exists !== "boolean" || Date.now() - lnFetchMs > 10000) {
+    box.className = "ln warn";
+    box.textContent = "启动脚本状态未知" + (LN?.error ? " · " + LN.error : "");
+    return;
+  }
   if (!LN.exists) {
     box.className = "ln";
     box.innerHTML = `<span class="muted">还没有启动脚本 ${esc(LN.command)} —— 点「生成启动脚本」</span>`;
@@ -579,11 +599,12 @@ function renderLauncher() {
   const cls = bad.length ? "bad" : warn.length ? "warn" : "ok";
   const st = bad.length ? "✗ " + bad.join("；")
            : warn.length ? "⚠️ " + warn.join("；") + " —— 运行时会先警告，要输入 yes 才起飞"
-           : `✓ 新鲜 —— ${fa(LN.max_age - age)} 内运行不会提示`;
+           : `文件未检测到变更 · 剩余有效期 ${fa(LN.max_age - age)}`;
   box.className = "ln " + cls;
   box.innerHTML = `<div>当前 <code>${esc(LN.command)}</code> → ${LN.temp ? "<b>临时配置</b>（没有存为档案）"
       : "档案 <b>" + esc(LN.site) + "</b>"}${LN.patrol_live ? " · 红点搜索巡逻" : ""}，${fa(age)}前生成
     （${new Date(LN.gen_ts * 1000).toLocaleTimeString()}）</div>
+    <div>仅核对已生成文件，不代表当前表单一致或脚本正在运行。</div>
     <div><b class="st ${cls}">${esc(st)}</b></div>
     <div class="row"><button class="btn sm" id="ln-regen">${LN.temp ? "按这份临时配置重新生成" : "按这个档案重新生成"}</button>
       <button class="btn sm" data-copy="${esc(LN.command)}">复制命令</button></div>`;

@@ -41,7 +41,7 @@ function renderDetail() {
   loadColors();
   const t = tel(), p = P(), d = D() || {};
   const W = detWin;
-  $("#det-info").textContent = t ? `阶段 ${PHASE[t.phase] || t.phase}` + (t.log_dir ? `  ·  日志 ${t.log_dir}` : "") : "飞行脚本未运行（只有 mavros 的曲线）";
+  $("#det-info").textContent = t ? `阶段 ${PHASE[t.phase] || t.phase}` + (t.log_dir ? `  ·  日志 ${t.log_dir}` : "") : "飞行脚本遥测不可用（只有 mavros 的曲线）";
   setDetLabels();
   renderDetailGate(t, d, W);
   renderRaw(t);
