@@ -183,7 +183,7 @@ def main():
         r = set_mode(custom_mode="OFFBOARD")
         if not r.mode_sent:
             raise RuntimeError("SetMode OFFBOARD not sent")
-        t_end = rospy.Time.now() + rospy.Duration(C.OFFBOARD_TIMEOUT)
+        t_end = rospy.Time.now() + rospy.Duration(max(C.OFFBOARD_TIMEOUT, 3.0))
         while rospy.Time.now() < t_end:
             check_abort()
             if F.tele.state and F.tele.state.mode == "OFFBOARD":
@@ -198,9 +198,24 @@ def main():
         set_phase("arm")
         if patrol is not None:
             def verify_patrol_arm():
-                est = F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S)
-                if est is None or est.reset_count != F.site_report["patrol_reset_count"]:
-                    raise RuntimeError("巡逻解锁前定位失效或局部坐标重置")
+                now = rospy.Time.now()
+                est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
+                if est is None:
+                    issues = F.tele.diagnose_estimate(now, C.VISION_LOST_LAND_S)
+                    detail = "；".join(issues) if issues else "位姿/速度或 EKF 状态无效"
+                    raise RuntimeError(f"巡逻解锁前定位不可用（{detail}）")
+                if est.reset_count != F.site_report["patrol_reset_count"]:
+                    rospy.logwarn(
+                        f"[arm] 地面未解锁期间检测到局部坐标重置 "
+                        f"({F.site_report['patrol_reset_count']} -> {est.reset_count})，"
+                        f"已重新锚定起飞原点 ({est.position[0]:+.3f}, {est.position[1]:+.3f}, {est.position[2]:+.3f})"
+                    )
+                    F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z = est.position
+                    F.INITIAL_YAW = est.yaw
+                    F.site_report["patrol_reset_count"] = est.reset_count
+                    if F.height is not None:
+                        F.height.policy.reset_count = est.reset_count
+                    F.setpoint.set_zhold_mode(F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z, F.INITIAL_YAW, 0.0, 0.0)
 
             arm_with_confirm(arm_srv, verify=verify_patrol_arm)
         else:

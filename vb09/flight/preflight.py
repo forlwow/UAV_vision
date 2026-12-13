@@ -448,17 +448,20 @@ def preflight(param_get, set_mode, param_pull=None):
         rospy.logerr("    静置位姿样本不足。请检查位姿话题是否持续更新。")
         return False
     if max(tilts) > C.STATIC_TILT_MAX_DEG:
-        rospy.logerr(f"    静置倾角 {max(tilts):.1f}° 超过允许值 {C.STATIC_TILT_MAX_DEG:.1f}°。")
+        rospy.logerr(f"    静置倾角 {max(tilts):.1f}° 超过允许值 {C.STATIC_TILT_MAX_DEG:.1f}°"
+                     "（若室外草地/斜坡属正常，可在网页「高级」调大「起飞前静置倾角容忍」）。")
         return False
     xy_std = math.hypot(statistics.stdev(xs), statistics.stdev(ys))
     z_std = statistics.stdev(zs)
     rospy.loginfo(f"    xy_std={xy_std*100:.2f}cm  z_std={z_std*100:.2f}cm  "
                   f"(z peak-to-peak={((max(zs)-min(zs))*100):.1f}cm)")
     if xy_std > C.STATIC_XY_STD_MAX:
-        rospy.logerr(f"    静置水平位置波动超过 {C.STATIC_XY_STD_MAX*100:.1f} cm。")
+        rospy.logerr(f"    静置水平位置波动 {xy_std*100:.2f} cm 超过 {C.STATIC_XY_STD_MAX*100:.1f} cm"
+                     "（如确认定位正常，可在网页「高级」调大「起飞前水平波动容忍」）。")
         return False
     if z_std > C.STATIC_Z_STD_MAX:
-        rospy.logerr(f"    PX4 估算高度的静置波动超过 {C.STATIC_Z_STD_MAX*100:.1f} cm。请检查定位状态。")
+        rospy.logerr(f"    PX4 估算高度的静置波动 {z_std*100:.2f} cm 超过 {C.STATIC_Z_STD_MAX*100:.1f} cm。"
+                     "请检查定位状态（如确认气压/定位正常，可在网页「高级」调大「起飞前高度波动容忍」）。")
         return False
 
     rospy.loginfo("[6/6] PX4 参数 (COM_OBL_ACT / MPC_TILTMAX_AIR / MPC_XY_VEL_MAX)...")

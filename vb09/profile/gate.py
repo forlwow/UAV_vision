@@ -51,11 +51,18 @@ GATE_KNOBS = [
          help="飞行脚本按哪种目标判定识别结果 (→ TARGET_KIND, vb09/perception/registry.py)。"
               "桥 (run_vision.py --target) 要用同一种, 不一致会被强制 SIM。不填 = 环"),
     dict(key="dock_dist", tasks=["gate"], section="dock", type="float", unit="m", label="停靠距离", group="穿环",
-         min=0.8, max=8.0,
+         min=0.8, max=20.0,
+         warn_hi=(8.0, "超过建议停靠距离 8 m，远处双目深度 σ 增大，可能较难收敛"),
          help="停靠点离目标多远 (水平, 沿目标法向; 没有法向沿视线)。红点最小 0.8 m，环最小 1.8 m；不填 = 3.0 (GATE_DOCK_D_AUTO)"),
     dict(key="dock_hold", tasks=["gate"], section="dock", type="float", unit="s", label="停靠悬停", group="穿环",
-         min=3.0, max=300.0,
+         min=1.0, max=600.0,
+         warn_lo=(3.0, "短于建议停靠悬停 3 s，统计帧数偏少"),
+         warn_hi=(300.0, "超过建议停靠悬停 300 s，请核对电池续航"),
          help="在停靠点悬停多久 (默认 20), 期间 gate.csv 照常记录; 结束打印停靠误差和 aim 抖动"),
+    dict(key="repo_v", tasks=["gate"], adv=True, type="float", unit="m/s", label="抵近与摆位速度", group="穿环",
+         min=0.2, max=2.5,
+         warn_hi=(1.2, "超过建议抵近与摆位速度 1.2 m/s，请核对对正收敛与刹车距离"),
+         help="目标抵近和摆位阶段的移动速度（留空默认 0.6 m/s）"),
     dict(key="vscan", tasks=["gate"], section="scan", type="float", unit="m", label="上下扫描", group="穿环",
          min=0.0, max=0.6,
          help="到位后先降、再升这么多、回停靠点 (只改高度, 不横移), 给识别换视角定法向 "
@@ -116,7 +123,8 @@ GATE_KNOB_PARAM = {
     "v_tear_min": "V_TEAR_MIN", "entry_ang_max": "ENTRY_ANG_MAX", "d_straight": "D_STRAIGHT",
     "run_max": "D_RUN_MAX",
     "pass_run": "PASS_RUN", "back_margin": "M_BACK", "brake_over": "BRAKE_OVER_T",
-    "dock_dist": "GATE_DOCK_D_STOP", "dock_hold": "GATE_DOCK_HOLD_S", "vscan": "GATE_VSCAN_DZ",
+    "dock_dist": "GATE_DOCK_D_STOP", "dock_hold": "GATE_DOCK_HOLD_S", "repo_v": "GATE_REPO_V",
+    "vscan": "GATE_VSCAN_DZ",
     "refine_dy": "GATE_REFINE_DY", "appr_k": "GATE_APPR_K", "relock_cm": "GATE_RELOCK_CM",
 }
 
@@ -257,6 +265,15 @@ def _build_gate_overrides(knobs, view):
             ov[k] = v
         rep.append("场景 %s (%s)" % (sc, ", ".join(
             "%s=%g" % kv for kv in sorted(_c.SCENE_TABLE[sc].items()))))
+    if knobs.get("static_tilt_max") is not None:
+        ov["STATIC_TILT_MAX_DEG"] = knobs["static_tilt_max"]
+        rep.append("起飞前静置倾角容忍 %.1f°" % knobs["static_tilt_max"])
+    if knobs.get("static_xy_std") is not None:
+        ov["STATIC_XY_STD_MAX"] = knobs["static_xy_std"] / 100.0
+        rep.append("起飞前水平波动容忍 %.1f cm" % knobs["static_xy_std"])
+    if knobs.get("static_z_std") is not None:
+        ov["STATIC_Z_STD_MAX"] = knobs["static_z_std"] / 100.0
+        rep.append("起飞前高度波动容忍 %.1f cm" % knobs["static_z_std"])
     return ov, rep, warns
 
 
@@ -695,7 +712,10 @@ def _gate_lines(g, d):
     if "TAKEOFF_TOTAL_TIMEOUT" in timeouts:
         L.append("起飞总时限    %.1f s（从开始执行起飞到达到目标高度）" % timeouts["TAKEOFF_TOTAL_TIMEOUT"])
         if vz_max is not None:
-            wait_limit = min(timeouts["TAKEOFF_TIMEOUT"], timeouts["TAKEOFF_TOTAL_TIMEOUT"])
+            t_base = timeouts["TAKEOFF_TIMEOUT"]
+            t_total = timeouts["TAKEOFF_TOTAL_TIMEOUT"]
+            base_wait = max(t_base, 0.5 * t_total) if (t_base >= 10.0 and t_total > t_base) else t_base
+            wait_limit = min(base_wait, t_total)
             L.append("等待离地上限  %.1f s" % wait_limit)
     elif "TAKEOFF_CLIMB_TIMEOUT" in timeouts:
         L.append("起飞超时      等待离地 %.1f s  爬升 %.1f s"

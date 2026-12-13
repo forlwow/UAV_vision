@@ -158,6 +158,19 @@ CORE_KNOBS = [
          warn_hi=(50.0, "超过 50m：没有 GPS，纯 VIO 漂移 / 图传距离 / 电池都要重新评估"),
          help="允许离起飞点多远(软限)；硬围栏 = 软限 + 自动余量"),
 
+    dict(key="static_tilt_max", type="float", unit="°", label="起飞前静置倾角容忍", group="现场", adv=True,
+         min=1.0, max=15.0,
+         warn_hi=(5.0, "超过 5°：请确认地面坡度不会影响起飞离地姿态"),
+         help="起飞前静置检查允许的最大倾角（留空默认 3°；室外草地或斜坡可适当调大）"),
+    dict(key="static_xy_std", type="float", unit="cm", label="起飞前水平波动容忍", group="现场", adv=True,
+         min=0.5, max=10.0,
+         warn_hi=(2.0, "超过 2 cm：请确认起飞前定位未发散"),
+         help="起飞前静置检查允许的水平位置标准差（留空默认 1.5 cm）"),
+    dict(key="static_z_std", type="float", unit="cm", label="起飞前高度波动容忍", group="现场", adv=True,
+         min=1.0, max=15.0,
+         warn_hi=(4.0, "超过 4 cm：请确认起飞前气压计/视觉高度正常"),
+         help="起飞前静置检查允许的竖直高度标准差（留空默认 3.0 cm）"),
+
 ]
 # 穿环旋钮在 vb09/profile/gate.py (GATE_KNOBS), 表顺序 = 共用在前、穿环在后 (和拆分前同一个顺序)
 KNOBS = CORE_KNOBS + HEIGHT_KNOBS + _g.GATE_KNOBS
@@ -817,7 +830,7 @@ def finalize(report, g):
         if height.takeoff_max_s is not None:
             report["derived"]["timeouts"]["TAKEOFF_TOTAL_TIMEOUT"] = height.takeoff_max_s
         if any(k["key"] in report["knobs"] for k in HEIGHT_KNOBS):
-            report["derived"]["height_protection"] = asdict(height)
+            report["derived"]["height_protection"] = asdict(height.with_takeoff_defaults(g["TAKEOFF_HEIGHT"]))
     except Exception as ex:
         report["derived"] = None
         report["errors"].append("生成包络摘要出错 (%s: %s)" % (type(ex).__name__, ex))

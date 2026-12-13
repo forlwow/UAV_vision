@@ -179,6 +179,9 @@ class MissionCtx:
     def hold(self, p):
         F.setpoint.set_zhold_mode(p[0], p[1], p[2], self.yaw_sp, 0.0, 0.0)
 
+    def move_sp(self, p, vx_ff=0.0, vy_ff=0.0):
+        F.setpoint.set_zhold_mode(p[0], p[1], p[2], self.yaw_sp, vx_ff, vy_ff)
+
     def fail(self, why):
         raise GateStop(why)
 

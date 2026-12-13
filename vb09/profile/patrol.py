@@ -126,8 +126,8 @@ def profile_preview(text, cfg, *, return_warnings=False):
     route = preview(
         text,
         radius=cfg["GATE_XY_MAX"],
-        height_range=(max(cfg["GATE_Z_MIN_DZ"], cfg["TELEOP_DZ_MIN"]),
-                      min(cfg["GATE_Z_MAX_DZ"], cfg["TELEOP_DZ_MAX"])),
+        height_range=(cfg["TELEOP_DZ_MIN"], cfg["TELEOP_DZ_MAX"]),
+        target_height_range=(cfg["GATE_Z_MIN_DZ"], cfg["GATE_Z_MAX_DZ"]),
         takeoff_height=cfg["TAKEOFF_HEIGHT"],
         speed_limit=speed_warn_limit,
         rate_limit=math.degrees(cfg["GATE_YAW_RATE"]),
@@ -138,7 +138,7 @@ def profile_preview(text, cfg, *, return_warnings=False):
 
 
 def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_limit,
-            next_mode="dock", warnings=None):
+            next_mode="dock", warnings=None, target_height_range=None):
     """编译场地坐标下的去程、原路回程和时间估计。"""
     if not text:
         raise ValueError("patrol_enabled=true 需要填写 patrol_plan")
@@ -201,6 +201,12 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
             raise ValueError(f"{name} 超出 A 周围 {radius:g} m 的水平范围")
         if not z_min <= point["z_m"] <= z_max:
             raise ValueError(f"{name}.z_m 必须在 [{z_min:g}, {z_max:g}] m 内")
+        if (warnings is not None and target_height_range is not None
+                and not target_height_range[0] <= point["z_m"] <= target_height_range[1]):
+            warnings.append(
+                f"{name}.z_m={point['z_m']:g} m 超出目标瞄点高度带 "
+                f"[{target_height_range[0]:g}, {target_height_range[1]:g}] m（巡航允许，但交接后的目标识别仍按瞄点高度带过滤）"
+            )
         point.update(id=ident, **_scan_fields(entry, scan, name, warnings=warnings))
         if "look_yaw_deg" in entry:
             point["look_yaw_deg"] = _number(entry["look_yaw_deg"], f"{name}.look_yaw_deg") % 360
@@ -208,6 +214,12 @@ def preview(text, *, radius, height_range, takeoff_height, speed_limit, rate_lim
 
     if not z_min <= origin["z_m"] <= z_max:
         raise ValueError(f"patrol_plan 起飞点 A 的接入高度必须在 [{z_min:g}, {z_max:g}] m 内")
+    if (warnings is not None and target_height_range is not None
+            and not target_height_range[0] <= origin["z_m"] <= target_height_range[1]):
+        warnings.append(
+            f"起飞点 A 高度 {origin['z_m']:g} m 超出目标瞄点高度带 "
+            f"[{target_height_range[0]:g}, {target_height_range[1]:g}] m（巡航允许，后续目标识别仍按瞄点高度带过滤）"
+        )
     # 当前版本正常巡逻结束统一在终点原地降落（返航功能暂缓），航程仅计去程。
     outbound = [origin] + points
     axes = [(p["x_m"], p["y_m"], p["z_m"]) for p in outbound]

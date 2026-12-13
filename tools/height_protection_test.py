@@ -513,25 +513,25 @@ class FlightIntegrationTest(unittest.TestCase):
             control.preflight(PX4_SETTINGS)
 
     def test_static_slant_at_spec_minimum_allows_projected_ground_clearance(self):
-        slant = struct.unpack("f", struct.pack("f", .08))[0]
-        samples = Mock(side_effect=[observation(t, .078735, slant) for t in (0, .25, .50, .55)])
-        source = GroundClearanceInput(samples, (.08, 12.0), (.08, .12))
+        slant = struct.unpack("f", struct.pack("f", .05))[0]
+        samples = Mock(side_effect=[observation(t, .0492, slant) for t in (0, .25, .50, .55)])
+        source = GroundClearanceInput(samples, (.05, 12.0), (.05, .20))
         control = HeightControl(HeightConfig(agl_takeoff="激光辅助"), source, lambda _: estimate(z=0))
         with patch("vb09.flight.height_control.time.sleep"):
             control.preflight(PX4_SETTINGS)
-        self.assertAlmostEqual(control.policy.baseline, .078735)
+        self.assertAlmostEqual(control.policy.baseline, .0492)
         control.prepare_stage((0.0, 0.0, 0.0))
         control.publish(self.pub, self.sp, "takeoff", "", None, False, 3.5)
         self.assertEqual(control.latest["decision"]["state"], "laser_takeoff")
         self.assertEqual(control.latest["effective"]["vz"], .45)
 
     def test_slant_rounding_does_not_allow_blind_range_or_bypass_flight_limits(self):
-        for slant, clearance, reason in ((.07, .08, "below_reliable_slant"),
-                                          (.08, .078735, "below_calibrated_range")):
-            source = GroundClearanceInput(lambda: observation(0, clearance, slant), (.08, 12.0), (.08, .12))
+        for slant, clearance, reason in ((.04, .05, "below_reliable_slant"),
+                                          (.05, .0492, "below_calibrated_range")):
+            source = GroundClearanceInput(lambda: observation(0, clearance, slant), (.05, 12.0), (.05, .20))
             control = HeightControl(HeightConfig(agl_takeoff="激光辅助"), source, lambda _: estimate(z=0))
             self.assertEqual(control.observe().reason, reason)
-            if slant < .08:
+            if slant < .05:
                 self.assertEqual(control.observe(allow_ground_baseline=True).reason, reason)
 
     def test_takeoff_reuses_preflight_float_rounding_at_static_window_upper_edge(self):
@@ -1082,6 +1082,65 @@ class RealFlightAlignmentTest(unittest.TestCase):
             C.MISSION_MODE, C.DASH_V, C.GATE_REPO_V = orig_mode, orig_dash_v, orig_repo_v
             C.STATIC_CHECK_S, F.height, F.site_report = orig_static, orig_height, orig_report
             F.tele, F.gate_in = orig_tele, orig_gate
+
+    def test_agl_takeoff_max_auto_derives_and_liftoff_timeout_scales(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = str(ROOT / "stage14_mission.py")
+            args = SimpleNamespace(sites_dir=tmp, script=script, scripts={"gate": script}, task="gate", fake=True)
+            knobs = {"mode": "影子", "d_back": 4.0, "agl_takeoff": "激光辅助", "takeoff_h": 3.0}
+            preview = launcher.dry_run(args, knobs, [])
+            self.assertTrue(preview["ok"], preview)
+            self.assertEqual(preview["derived"]["height_protection"]["agl_takeoff_max_m"], 3.75)
+
+        p_long = HeightPolicy(HeightConfig(agl_takeoff="激光辅助", takeoff_max_s=30.0), 1.5, 0.2, 0.5, 10.0)
+        self.assertEqual(p_long.liftoff_timeout_s, 15.0)
+        p_long.initialize(estimate(z=0), 0.12)
+        self.assertEqual(p_long.update(0.0, "takeoff", "", observation(0.0, 0.12, 0.12), estimate(z=0)).state,
+                         "laser_takeoff")
+        self.assertEqual(p_long.update(12.0, "takeoff", "", observation(12.0, 0.12, 0.12), estimate(z=0)).reason,
+                         "waiting_for_liftoff")
+        self.assertEqual(p_long.update(15.0, "takeoff", "", observation(15.0, 0.12, 0.12), estimate(z=0)).reason,
+                         "takeoff_no_liftoff")
+
+        p_slow = HeightPolicy(HeightConfig(agl_takeoff="激光辅助", agl_takeoff_vz_max=0.05), 1.5, 0.2, 0.5, 10.0)
+        self.assertEqual(p_slow.liftoff_timeout_s, 12.0)
+
+    def test_flexible_web_knobs_static_preflight_dock_and_reddot_close_range(self):
+        from vb09.perception.reddot.judge import RedDotJudge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = str(ROOT / "stage14_mission.py")
+            args = SimpleNamespace(sites_dir=tmp, script=script, scripts={"gate": script}, task="gate", fake=True)
+            knobs = {
+                "target": "红点", "mode": "停靠", "xy_radius": 25.0,
+                "dock_dist": 12.0, "dock_hold": 1.5, "repo_v": 1.5,
+                "static_tilt_max": 8.0, "static_xy_std": 3.0, "static_z_std": 5.0,
+            }
+            preview = launcher.dry_run(args, knobs, [])
+            self.assertTrue(preview["ok"], preview)
+            params = preview["params"]
+            self.assertEqual(params["STATIC_TILT_MAX_DEG"], 8.0)
+            self.assertAlmostEqual(params["STATIC_XY_STD_MAX"], 0.03)
+            self.assertAlmostEqual(params["STATIC_Z_STD_MAX"], 0.05)
+            self.assertEqual(params["GATE_REPO_V"], 1.5)
+            self.assertGreaterEqual(params["GATE_PRE_VEL_LIM"], 2.25)
+            warn_text = " ".join(preview["warnings"])
+            self.assertIn("dock_dist", warn_text)
+            self.assertIn("dock_hold", warn_text)
+            self.assertIn("repo_v", warn_text)
+            self.assertIn("static_tilt_max", warn_text)
+
+        judge = RedDotJudge(C)
+        for dist, expect_ok in ((0.8, True), (1.0, True), (0.4, False)):
+            st = {
+                "target": [dist, 0.0, 1.5], "dist": dist, "pose": "ok", "sim": False,
+                "src": "dot_stereo", "t": 100.0, "age_ms": 20.0,
+                "sd_cm": [2.0, 2.0, 3.0], "sel": {"state": "bound", "trk_id": 1},
+            }
+            sample, reason = judge.judge(st, 100.05, (0.0, 0.0, 1.5))
+            self.assertEqual(sample is not None, expect_ok, (dist, reason))
+            if not expect_ok:
+                self.assertEqual(reason, "dist")
 
 
 if __name__ == "__main__":

@@ -55,7 +55,8 @@ class RedDotJudge(object):
             dist = st.get("dist")
             if not isinstance(dist, (int, float)):
                 dist = geom.vnorm(geom.vsub(c, p_now)) if p_now else float("nan")
-            if not (C.GATE_D_MIN <= dist <= self._g("DOT_D_MAX", 14.0)):     # 发现级: 远处也要 (抵近靠它)
+            d_min = self._g("DOT_D_MIN", min(0.5, C.GATE_D_MIN))
+            if not (d_min <= dist <= self._g("DOT_D_MAX", 14.0)):     # 发现级: 红点支持近距停靠 (0.8 m)
                 return None, "dist"
             # 选了点 (桥只发布选中的那条): 是人 / 飞行脚本选的, 不再按分数 / 命中数 / 多候选拒绝
             sel = st.get("sel") or {}

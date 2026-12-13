@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """现场档案和飞行任务共用的离地高度配置。"""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from math import isfinite
 from typing import Optional
 
@@ -35,7 +35,7 @@ class HeightConfig:
     agl_takeoff: str = "局部 Z"
     agl_landing: str = "局部 Z"
     agl_px4_height_source: str = "任一非测距"
-    agl_takeoff_max_m: float = 2.50
+    agl_takeoff_max_m: Optional[float] = None
     agl_land_handoff_m: float = 0.40
     agl_margin_m: float = 0.15
     agl_trigger_s: float = 0.15
@@ -74,6 +74,16 @@ class HeightConfig:
     def takeoff_vz_max(self):
         return self.agl_vz_max if self.agl_takeoff_vz_max is None else self.agl_takeoff_vz_max
 
+    def resolved_takeoff_max_m(self, height_m):
+        if self.agl_takeoff_max_m is not None:
+            return self.agl_takeoff_max_m
+        return round(max(2.50, float(height_m) + self.agl_margin_m + 0.60), 3)
+
+    def with_takeoff_defaults(self, height_m):
+        if self.agl_takeoff_max_m is not None:
+            return self
+        return replace(self, agl_takeoff_max_m=self.resolved_takeoff_max_m(height_m))
+
     def takeoff_time_warning(self, height_m, reach_s, climb_budget_s):
         limit_s = climb_budget_s if self.takeoff_max_s is None else self.takeoff_max_s
         minimum_s = height_m / self.takeoff_vz_max + reach_s + 2.0
@@ -89,7 +99,7 @@ class HeightConfig:
 
     def takeoff_fits_clearance(self, height_m, upper_m, *, baseline_m=0.0):
         target_with_margin = baseline_m + height_m + self.agl_margin_m
-        return target_with_margin < min(upper_m, self.agl_takeoff_max_m)
+        return target_with_margin < min(upper_m, self.resolved_takeoff_max_m(height_m))
 
     def recovery(self):
         """返回恢复边界和修正目标，每对数值按下限、上限排列。"""
@@ -142,7 +152,8 @@ HEIGHT_KNOBS = [
          help="局部 Z 是 PX4 估算的竖直位置。激光辅助使用下视测距提供的离地高度。"),
     _choice("agl_px4_height_source", "预期 PX4 主高度源", ["任一非测距", *PX4_HEIGHT_SOURCES]),
     dict(_number("agl_takeoff_max_m", "起飞净空上限", "m", 0.20, 20.0),
-         warn_hi=(12.0, "超过 TFmini Plus 12.0 m 标称量程")),
+         warn_hi=(12.0, "超过 TFmini Plus 12.0 m 标称量程"),
+         help="受保护起飞的离地高度上限。留空时自动按起飞高度 + 制动余量 + 0.6 m（最低 2.5 m）推导。"),
     dict(_number("agl_land_handoff_m", "降落交接净空", "m", 0.10, 3.0),
          warn_lo=(0.20, "低于建议降落交接净空 0.20 m"),
          warn_hi=(1.50, "高于建议降落交接净空 1.50 m")),

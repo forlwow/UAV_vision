@@ -440,7 +440,10 @@ function takeoffTimeoutText(d) {
   const active = hc && (hc.agl_mode === "启用" || hc.agl_takeoff === "激光辅助" || hc.agl_landing === "激光辅助");
   if (t.TAKEOFF_TOTAL_TIMEOUT != null) {
     const total = `起飞总时限 ${fx(t.TAKEOFF_TOTAL_TIMEOUT, 1)} s`;
-    const wait = Math.min(t.TAKEOFF_TIMEOUT, t.TAKEOFF_TOTAL_TIMEOUT);
+    const baseWait = (t.TAKEOFF_TIMEOUT >= 10 && t.TAKEOFF_TOTAL_TIMEOUT > t.TAKEOFF_TIMEOUT)
+      ? Math.max(t.TAKEOFF_TIMEOUT, 0.5 * t.TAKEOFF_TOTAL_TIMEOUT)
+      : t.TAKEOFF_TIMEOUT;
+    const wait = Math.min(baseWait, t.TAKEOFF_TOTAL_TIMEOUT);
     return active ? `${total} · 等待离地最多 ${fx(wait, 1)} s` : total;
   }
   const climb = fx(t.TAKEOFF_CLIMB_TIMEOUT ?? t.TAKEOFF_TIMEOUT, 1);

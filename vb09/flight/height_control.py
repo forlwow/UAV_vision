@@ -306,7 +306,8 @@ class HeightControl:
             if self.bootstrap is None:
                 raise HeightFault("静置距离进入近端盲区，自动离地需已验证的独立近距参考")
             boot = self.bootstrap.config
-            if (not lo + boot.agreement_m < boot.max_clearance_m < min(hi, c.agl_takeoff_max_m - c.agl_margin_m)
+            takeoff_max = c.resolved_takeoff_max_m(C.TAKEOFF_HEIGHT)
+            if (not lo + boot.agreement_m < boot.max_clearance_m < min(hi, takeoff_max - c.agl_margin_m)
                     or boot.max_vz_mps > c.takeoff_vz_max
                     or not c.agl_stable_s < boot.timeout_s < min(
                         C.TAKEOFF_TIMEOUT, c.takeoff_max_s if c.takeoff_max_s is not None else math.inf)):

@@ -16,12 +16,14 @@ from vb09.profile.patrol import REVIEW_TIMEOUT_S
 
 XY_TOL = 0.25
 Z_TOL = 0.15
-STILL_SPEED = 0.15
-STILL_S = 0.5
+STILL_SPEED = 0.25
+STILL_S = 0.35
 YAW_RATE_WINDOW_S = 0.25
-YAW_STILL_RATE_DEG = 8.0
-YAW_SWING_MAX_DEG = 2.0
-UNSETTLE_GRACE_S = 0.20
+YAW_STILL_RATE_DEG = 12.0
+YAW_SWING_MAX_DEG = 4.0
+UNSETTLE_GRACE_S = 0.35
+PATROL_DRIFT_MAX_M = 0.80
+PATROL_Z_SPEED_MAX = 1.0
 
 
 def _land(reason):
@@ -118,24 +120,39 @@ class PatrolObserve(Step):
         unit = vmul(d, 1.0 / length) if length else (0.0, 0.0, 0.0)
         speed = self.max_speed
         if abs(unit[2]) > 0:
-            speed = min(speed, C.TELEOP_Z_SPEED / abs(unit[2]))
-        # 斜坡推进位置设定值，领先量按飞机在审核航段上的投影限制。
-        # 任何航点转弯都需要先稳定在该航点附近。
-        leash = min(C.GATE_REPO_LEASH, 0.5)
-        # 无速度前馈，实际航速也受位置环增益及领先量约束。
+            z_cap = PATROL_Z_SPEED_MAX
+            if F.height is not None and F.height.config.active:
+                z_cap = min(z_cap, F.height.config.agl_vz_max)
+            speed = min(speed, max(0.15, z_cap) / abs(unit[2]))
+        # 领先量随设定巡逻速度自适应放大，并配合限加速度的水平速度前馈让较高巡逻速度平稳飞出来；
+        # 起步平滑加速、临近航点自动衰减，避免大幅俯仰冲击 VINS 或触发倾角保护。
+        leash = max(min(C.GATE_REPO_LEASH, 0.5), min(1.5, 0.5 * speed + 0.3))
+        cross_lim = max(PATROL_DRIFT_MAX_M, 0.5 * leash + 0.4)
+        brake_dist = max(0.35, 0.50 * speed)
+        a_max = 1.8
         t_start = rospy.Time.now().to_sec()
-        end = t_start + length / min(speed, 0.5 * leash) + C.GATE_REPO_TIMEOUT
-        progress, settle_s, unsteady_since = 0.0, 0.0, None
+        end = t_start + length / max(min(speed, 0.5 * leash), 0.1) + C.GATE_REPO_TIMEOUT
+        progress, v_ff_cur, settle_s, unsteady_since = 0.0, 0.0, 0.0, None
         try:
             while True:
                 now, dt, est = self._tick(ctx)
                 offset = vsub(est.position, start)
                 actual = clamp(vdot(offset, unit), 0.0, length)
                 cross_track = vnorm(vsub(offset, vmul(unit, actual)))
-                if cross_track > 0.5 or progress - actual > 2.0 * leash:
+                if cross_track > cross_lim or progress - actual > 2.0 * leash:
                     _land(f"巡逻航段 {waypoint_id} 跟踪偏差超限")
-                progress = min(length, progress + speed * dt, actual + leash)
-                ctx.hold(vadd(start, vmul(unit, progress)))
+                rem = max(0.0, length - actual)
+                dv_max = a_max * max(dt, 1e-3)
+                v_target = speed * min(1.0, rem / brake_dist) if rem > 0.15 else 0.0
+                v_ff_cur = clamp(v_target, max(0.0, v_ff_cur - dv_max), min(speed, v_ff_cur + dv_max))
+                v_step = max(min(speed, 0.35), v_ff_cur)
+                progress = min(length, progress + v_step * dt, actual + leash)
+                sp = vadd(start, vmul(unit, progress))
+                if progress < length and rem > 0.15 and (progress - actual) < 0.95 * leash and hasattr(ctx, "move_sp"):
+                    ctx.move_sp(sp, unit[0] * v_ff_cur, unit[1] * v_ff_cur)
+                else:
+                    v_ff_cur = 0.0
+                    ctx.hold(sp)
                 if progress == length and settled(est, goal):
                     if unsteady_since is not None and now - unsteady_since > UNSETTLE_GRACE_S:
                         settle_s = 0.0
@@ -172,7 +189,7 @@ class PatrolObserve(Step):
                 step = self.yaw_rate * dt
                 ctx.yaw_sp = wrap_pi(ctx.yaw_sp + clamp(wrap_pi(yaw - ctx.yaw_sp), -step, step))
                 ctx.hold(goal)
-                if vnorm(vsub(est.position, goal)) > 0.5:
+                if vnorm(vsub(est.position, goal)) > PATROL_DRIFT_MAX_M:
                     _land("巡逻扫视期间悬停漂移")
                 yaw_hist.append((now, est.yaw))
                 while len(yaw_hist) > 2 and now - yaw_hist[1][0] >= YAW_RATE_WINDOW_S:
@@ -254,7 +271,7 @@ class PatrolObserve(Step):
 
     def _tick_hold(self, ctx, goal):
         now, _, est = self._tick(ctx)
-        if vnorm(vsub(est.position, goal)) > 0.5:
+        if vnorm(vsub(est.position, goal)) > PATROL_DRIFT_MAX_M:
             _land("巡逻原位悬停期间位置偏差超限")
         ctx.hold(goal)
         return now

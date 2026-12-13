@@ -122,15 +122,18 @@ def phase_takeoff():
     mode = "激光辅助" if laser else "PX4 估算高度（局部 Z）"
     t_end_budget = C.TAKEOFF_TIMEOUT
     timeout = f"{t_end_budget:g} s"
+    liftoff_wait = F.height.policy.liftoff_timeout_s if managed else C.TAKEOFF_TIMEOUT
+    if liftoff_wait is None:
+        liftoff_wait = C.TAKEOFF_TIMEOUT
     if total_limit is not None:
         t_end_budget = total_limit
         timeout = f"总时限 {total_limit:g} s"
         if managed:
-            timeout += f"（等待离地最多 {min(C.TAKEOFF_TIMEOUT, total_limit):g} s）"
+            timeout += f"（等待离地最多 {min(liftoff_wait, total_limit):g} s）"
     elif managed:
         climb_budget = F.height.takeoff_climb_timeout
-        timeout = f"等待离地 {C.TAKEOFF_TIMEOUT:g} s + 离地后爬升 {climb_budget:g} s"
-        t_end_budget += climb_budget
+        timeout = f"等待离地 {liftoff_wait:g} s + 离地后爬升 {climb_budget:g} s"
+        t_end_budget = liftoff_wait + climb_budget
     speed = f"爬升限速 {F.height.config.takeoff_vz_max:g} m/s。" if managed else ""
     rospy.loginfo(f"[起飞] 以{mode}为高度参照，在起飞点上方升高 {C.TAKEOFF_HEIGHT:g} m。"
                   f"{speed}{timeout}。")
@@ -610,7 +613,7 @@ def arm_with_confirm(arm_srv, verify=None):
         r = arm_srv(True)
 
         if r.success:
-            t_end = rospy.Time.now() + rospy.Duration(C.ARM_TIMEOUT)
+            t_end = rospy.Time.now() + rospy.Duration(max(C.ARM_TIMEOUT, 3.0))
             while rospy.Time.now() < t_end:
                 check_abort()
                 if F.tele.state and F.tele.state.armed:

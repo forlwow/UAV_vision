@@ -418,7 +418,7 @@ class PatrolLiveTest(unittest.TestCase):
             jitter_yaw = math.radians(0.25 if idx % 2 == 0 else -0.25)
             # 观察中段注入 3 帧（0.10 s <= UNSETTLE_GRACE_S）短时阵风
             in_gust[0] = 35 <= idx < 38
-            vx = 0.22 if in_gust[0] else 0.02
+            vx = (patrol_step.STILL_SPEED + 0.10) if in_gust[0] else 0.02
             return Estimate((1.0, 0.0, 1.5), (vx, 0.0, 0.0), jitter_yaw, 2.0, True, 0)
 
         def latest_status():
@@ -447,12 +447,12 @@ class PatrolLiveTest(unittest.TestCase):
         def nav_est(_now):
             idx = tick_idx[0]
             tick_idx[0] += 1
-            # 12 帧（0.40 s > UNSETTLE_GRACE_S）持续扰动，必须清空扰动前的观测
-            vx = 0.30 if 30 <= idx < 42 else 0.0
+            # 15 帧（0.50 s > UNSETTLE_GRACE_S）持续扰动，必须清空扰动前的观测
+            vx = (patrol_step.STILL_SPEED + 0.10) if 20 <= idx < 35 else 0.0
             return Estimate((1.0, 0.0, 1.5), (vx, 0.0, 0.0), 0.0, 1.0, True, 0)
 
         def latest_status():
-            tid = 7 if tick_idx[0] < 30 else 2
+            tid = 7 if tick_idx[0] < 20 else 2
             st = {
                 "t": clock.t, "pose": "ok", "sim": False,
                 "cands": [{"id": tid, "hits": 10, "score": 0.9, "n_st": 5, "age": 0.05}],
@@ -468,10 +468,11 @@ class PatrolLiveTest(unittest.TestCase):
         self.assertGreater(frames, 0)
         self.assertEqual(tracks, [2])
 
-        # 悬停漂移超 0.5 m 立即请求降落
+        # 悬停漂移超 PATROL_DRIFT_MAX_M 立即请求降落
         clock2 = _StepClock(start=200.0, dt=1.0 / 30.0)
         ctx2 = _FakeCtx((0.0, 0.0, 0.0), clock2, lambda: (None, float("inf")))
-        drifted = Estimate((1.6, 0.0, 1.5), (0.0, 0.0, 0.0), 0.0, 1.0, True, 0)
+        drifted = Estimate((1.0 + patrol_step.PATROL_DRIFT_MAX_M + 0.1, 0.0, 1.5),
+                           (0.0, 0.0, 0.0), 0.0, 1.0, True, 0)
         with patch.object(rospy.Time, "now", side_effect=clock2.now), \
                 patch.object(patrol_step, "navigation_estimate", return_value=drifted):
             with self.assertRaises(StepFail) as cm:
@@ -552,7 +553,7 @@ class PatrolLiveTest(unittest.TestCase):
             in_gust = 35 <= idx < 38
             if idx == 36:
                 gust_capture_t[0] = clock.t
-            vx = 0.25 if in_gust else 0.0
+            vx = (patrol_step.STILL_SPEED + 0.10) if in_gust else 0.0
             return Estimate((1.0, 0.0, 1.5), (vx, 0.0, 0.0), 0.0, 1.0, True, 0)
 
         def latest_status():
@@ -590,19 +591,19 @@ class PatrolLiveTest(unittest.TestCase):
         self.assertGreaterEqual(frames, 20)
         self.assertEqual(tracks, [1])
 
-        # P2-b：0.219 s 扰动（7 帧 * 0.03125s = 0.21875s）在恢复首帧才跨过 0.20s，必须清空旧观测
+        # P2-b：0.375 s 扰动（12 帧 * 0.03125s = 0.375s）在恢复首帧跨过 UNSETTLE_GRACE_S，必须清空旧观测
         clock2 = _StepClock(start=600.0, dt=0.03125)
         idx2 = [0]
 
         def nav_est2(_now):
             i = idx2[0]
             idx2[0] += 1
-            # 25~31 共 7 帧不稳，第 32 帧恢复时 now - unsteady_since == 7 * 0.03125 == 0.21875s > 0.20s
-            vx = 0.25 if 25 <= i < 32 else 0.0
+            # 18~29 共 12 帧不稳，第 30 帧恢复时 now - unsteady_since == 12 * 0.03125 == 0.375s > 0.35s
+            vx = (patrol_step.STILL_SPEED + 0.10) if 18 <= i < 30 else 0.0
             return Estimate((1.0, 0.0, 1.5), (vx, 0.0, 0.0), 0.0, 1.0, True, 0)
 
         def latest_status2():
-            tid = 7 if idx2[0] <= 25 else 2
+            tid = 7 if idx2[0] <= 18 else 2
             st = {
                 "t": clock2.t, "pose": "ok", "sim": False,
                 "cands": [{"id": tid, "hits": 10, "score": 0.9, "n_st": 5, "age": 0.05}],
@@ -832,6 +833,79 @@ class PatrolLiveTest(unittest.TestCase):
                         node.module.startswith("vb09.flight.steps"),
                         f"{rel} 不应反向依赖步骤插件 {node.module}",
                     )
+
+    def test_fast_patrol_leg_uses_velocity_feedforward_and_faster_climb(self):
+        clock = _StepClock(start=900.0, dt=0.05)
+        pos = [0.0, 0.0, 1.5]
+        move_calls = []
+
+        class _FFCtx(_FakeCtx):
+            def move_sp(self, p, vx_ff=0.0, vy_ff=0.0):
+                move_calls.append((p, vx_ff, vy_ff))
+                # 模拟飞控在 0.05 s 内朝 setpoint 推进（含速度前馈）
+                pos[0] += max(-0.15, min(0.15, (p[0] - pos[0]) * 0.6 + vx_ff * 0.05))
+                pos[1] += max(-0.15, min(0.15, (p[1] - pos[1]) * 0.6 + vy_ff * 0.05))
+                pos[2] += max(-0.08, min(0.08, (p[2] - pos[2]) * 0.8))
+                self.hold(p)
+
+        def nav_est(_now):
+            return Estimate(tuple(pos), (0.0, 0.0, 0.0), 0.0, 2.0, True, 0)
+
+        route = {"speed_mps": 2.0, "turn_rate_deg_s": 45.0, "outbound": []}
+        step = patrol_step.PatrolObserve(route, reset_count=0, heading=0.0)
+        ctx = _FFCtx((0.0, 0.0, 0.0), clock, lambda: (None, float("inf")))
+        with patch.object(rospy.Time, "now", side_effect=clock.now), \
+                patch.object(patrol_step, "navigation_estimate", side_effect=nav_est):
+            step._leg(ctx, (0.0, 0.0, 1.5), (4.0, 0.0, 2.3), "P1")
+        self.assertTrue(any(vx > 0.5 for _, vx, _ in move_calls), "快巡逻航段应输出水平速度前馈")
+        # 临近航点前速度前馈应已明显衰减，并在到位前切回零速 hold
+        self.assertLess(move_calls[-1][1], max(vx for _, vx, _ in move_calls) * 0.5)
+        self.assertEqual(ctx.holds[-1], (4.0, 0.0, 2.3))
+        # 4 m 水平 + 0.8 m 爬升在 2.0 m/s 下远快于旧 0.3 m/s 竖直爬升（旧逻辑仅爬升就要 >2.7 s + 慢拉绳）
+        self.assertLess(clock.t - 900.0, 4.5)
+
+    def test_patrol_outdoor_yaw_swing_and_height_decoupling(self):
+        import json
+        from vb09.profile import patrol as patrol_profile
+
+        clock = _StepClock(start=950.0, dt=1.0 / 30.0)
+        idx = [0]
+
+        def nav_est(_now):
+            i = idx[0]
+            idx[0] += 1
+            # 室外 ±1.5°（总摆动 3.0° <= YAW_SWING_MAX_DEG=4.0°）慢速偏航漂移不应反复重置停留
+            yaw = math.radians(1.5 * math.sin(i * 0.08))
+            return Estimate((1.0, 0.0, 1.5), (0.05, 0.0, 0.0), yaw, 2.0, True, 0)
+
+        def latest_status():
+            return {"t": clock.t, "pose": "ok", "sim": False,
+                    "cands": [{"id": 5, "hits": 10, "score": 0.9, "n_st": 5, "age": 0.02}]}, 0.02
+
+        step = patrol_step.PatrolObserve({"speed_mps": 1.0, "turn_rate_deg_s": 30.0, "outbound": []}, 0, 0.0)
+        ctx = _FakeCtx((0.0, 0.0, 0.0), clock, latest_status)
+        with patch.object(rospy.Time, "now", side_effect=clock.now), \
+                patch.object(patrol_step, "navigation_estimate", side_effect=nav_est):
+            frames, tracks = step._look(ctx, (1.0, 0.0, 1.5), 0.0, 0.5)
+        self.assertGreaterEqual(frames, 12)
+        self.assertEqual(tracks, [5])
+
+        # 起飞点 A = 1.5 m 与目标瞄点高度带 [1.8, 3.0] m 不同时应软警告放行，不再硬报错
+        cfg = {
+            "TARGET_KIND": "reddot", "MISSION_MODE": "dock", "GATE_XY_MAX": 10.0,
+            "TELEOP_DZ_MIN": 0.5, "TELEOP_DZ_MAX": 3.5,
+            "GATE_Z_MIN_DZ": 1.8, "GATE_Z_MAX_DZ": 3.0,
+            "TAKEOFF_HEIGHT": 1.5, "GATE_PRE_VEL_LIM": 1.2, "GATE_YAW_RATE": math.radians(17.2),
+        }
+        plan_json = json.dumps({"version": 1, "heading_reference": "takeoff_heading",
+                                "waypoints": [{"id": "P1", "x_m": 2, "y_m": 0, "z_m": 2.2}]})
+        route, warns = patrol_profile.profile_preview(plan_json, cfg, return_warnings=True)
+        self.assertEqual(route["height_range_m"], [0.5, 3.5])
+        self.assertTrue(any("起飞点 A" in w and "瞄点高度带" in w for w in warns), warns)
+        bad_json = json.dumps({"version": 1, "heading_reference": "takeoff_heading",
+                               "waypoints": [{"id": "P1", "x_m": 2, "y_m": 0, "z_m": 0.3}]})
+        with self.assertRaises(ValueError):
+            patrol_profile.profile_preview(bad_json, cfg)
 
 
 if __name__ == "__main__":

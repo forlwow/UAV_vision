@@ -232,16 +232,17 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
                     gs = env.get("ground_slant_limits")
                     if gs is not None:
                         gs_lo, gs_hi = gs
+                        eff_takeoff_max = height.resolved_takeoff_max_m(takeoff_h)
                         if not height.takeoff_fits_clearance(takeoff_h, upper, baseline_m=gs_lo):
                             raise ValueError(
                                 f"计入装机最低静置净空 {gs_lo:g} m 后，起飞高度 {takeoff_h:g} m 与制动余量 "
-                                f"{height.agl_margin_m:g} m 之和将触及起飞净空上限（{min(upper, height.agl_takeoff_max_m):g} m），"
+                                f"{height.agl_margin_m:g} m 之和将触及起飞净空上限（{min(upper, eff_takeoff_max):g} m），"
                                 "现场预检必然拒绝"
                             )
                         if not height.takeoff_fits_clearance(takeoff_h, upper, baseline_m=gs_hi):
                             res.setdefault("warnings", []).append(
                                 f"起飞高度 {takeoff_h:g} m 叠加制动余量后接近上限，若现场静置净空接近 "
-                                f"{gs_hi:g} m 可能被机载预检拒绝，建议适当提高 agl_takeoff_max_m"
+                                f"{gs_hi:g} m 可能被机载预检拒绝，建议适当提高起飞净空上限或留空自动推导"
                             )
                     if height.agl_mode == "启用":
                         _, targets = height.recovery()

@@ -87,6 +87,20 @@ class HeightPolicy:
     def takeoff_lifted(self):
         return self._lifted_at is not None
 
+    @property
+    def liftoff_timeout_s(self):
+        base = self.takeoff_timeout
+        if base is None:
+            return None
+        c = self.config
+        wait = base
+        if c.takeoff_vz_max < 0.15:
+            slow_wait = 6.0 + max(self.takeoff_liftoff_dz, 0.15) / max(c.takeoff_vz_max, 0.05) + 3.0
+            wait = max(wait, slow_wait)
+        if c.takeoff_max_s is not None and c.takeoff_max_s > base and base >= 10.0:
+            wait = max(wait, min(c.takeoff_max_s, 0.5 * c.takeoff_max_s))
+        return wait
+
     def fault(self, reason):
         if self.decision.state != "fault":
             self.decision = Decision("fault", reason, 0.0, True)
@@ -162,7 +176,8 @@ class HeightPolicy:
         height = source.clearance_m
         z = estimate.position[2]
         upward = max(0.0, estimate.velocity[2])
-        if height + upward ** 2 >= c.agl_takeoff_max_m - c.agl_margin_m:
+        takeoff_max = c.resolved_takeoff_max_m(self.takeoff_h)
+        if height + upward ** 2 >= takeoff_max - c.agl_margin_m:
             return self.fault("takeoff_upper_limit")
 
         if self._assist_reference is None:
@@ -174,11 +189,12 @@ class HeightPolicy:
             self._assist_reference = (z, self.baseline)
             self._takeoff_start = now
         elapsed = now - self._takeoff_start
-        # 两段独立计时：等待离地用 TAKEOFF_TIMEOUT（PX4 推力爬升），离地后的爬升段
-        # 用按可达爬升率推导的 takeoff_climb_timeout（未提供时退回同一个值）。
+        # 两段独立计时：等待离地用 liftoff_timeout_s（按低限速/显式总时限弹性放宽），
+        # 离地后的爬升段用按可达爬升率推导的 takeoff_climb_timeout（未提供时退回同一个值）。
         climb_budget = (self.takeoff_climb_timeout if self.takeoff_climb_timeout is not None
                         else self.takeoff_timeout)
-        if self.takeoff_timeout is not None and self._lifted_at is None and elapsed >= self.takeoff_timeout:
+        liftoff_limit = self.liftoff_timeout_s
+        if liftoff_limit is not None and self._lifted_at is None and elapsed >= liftoff_limit:
             return self.fault("takeoff_no_liftoff")
         if c.takeoff_max_s is not None:
             if elapsed >= c.takeoff_max_s:
@@ -213,7 +229,7 @@ class HeightPolicy:
                 return Decision("takeoff_bootstrap", "waiting_for_verified_range", boot.max_vz_mps)
             self._bootstrap = self._stable = self._correction = self._takeoff_progress = None
             height = obs.clearance_m
-            if height + upward ** 2 >= c.agl_takeoff_max_m - c.agl_margin_m:
+            if height + upward ** 2 >= takeoff_max - c.agl_margin_m:
                 return self.fault("takeoff_upper_limit")
 
         fault = self._motion_fault(1, z, height, now=now if c.laser_takeoff and self.takeoff_lifted else None)

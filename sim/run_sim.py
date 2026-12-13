@@ -28,7 +28,7 @@ from std_msgs.msg import String                   # noqa: E402
 
 G = 9.81
 scenario = sys.argv[1] if len(sys.argv) > 1 else "normal"
-patrol = scenario in ("patrol", "patrol_nav_loss", "patrol_land", "patrol_handoff_dock", "patrol_pause_resume")
+patrol = scenario in ("patrol", "patrol_fast", "patrol_nav_loss", "patrol_land", "patrol_handoff_dock", "patrol_pause_resume")
 height_local = scenario in ("dock_height_local", "dock_height_local_estimate_loss")
 height_active = height_local or scenario in ("dock_height", "dock_height_blind", "dock_height_land_refused")
 height_blind = scenario == "dock_height_blind"
@@ -87,9 +87,15 @@ with open(os.path.join(sites, "sim.conf"), "w") as f:
     if scenario in ("dock_vscan", "dock_reddot"):
         f.write("vscan=0.3\n")                      # 停靠后上下扫描 (2026-11-05)
     if patrol:
-        plan = dict(version=1, heading_reference="takeoff_heading", speed_mps=0.5, scan_step_deg=90,
-                    waypoints=[dict(id="P1", x_m=1.2, y_m=0.4, z_m=1.5, scan_step_deg=45),
-                               dict(id="P2", x_m=1.9, y_m=-0.3, z_m=1.7)])
+        if scenario == "patrol_fast":
+            plan = dict(version=1, heading_reference="takeoff_heading", speed_mps=2.0,
+                        turn_rate_deg_s=45, scan_step_deg=90, dwell_s=0.5,
+                        waypoints=[dict(id="P1", x_m=3.5, y_m=0.5, z_m=1.8),
+                                   dict(id="P2", x_m=5.5, y_m=-0.5, z_m=2.0)])
+        else:
+            plan = dict(version=1, heading_reference="takeoff_heading", speed_mps=0.5, scan_step_deg=90,
+                        waypoints=[dict(id="P1", x_m=1.2, y_m=0.4, z_m=1.5, scan_step_deg=45),
+                                   dict(id="P2", x_m=1.9, y_m=-0.3, z_m=1.7)])
         f.write("patrol_enabled=true\npatrol_plan=" + json.dumps(plan) + "\n")
     if RD:
         f.write("target=红点\n")                    # 飞行侧用红点判定 (reddot/judge.py) → MODES_TRACKED
@@ -580,15 +586,20 @@ if patrol:
         assert "hold" in segs, f"停靠未进入悬停段: {segs}"
         assert rc == 0, f"巡逻移交停靠退出码异常: {rc}"
         assert not any(p["state"] == "patrol_return" for p in progress)
-    elif scenario in ("patrol", "patrol_pause_resume"):
+    elif scenario in ("patrol", "patrol_pause_resume", "patrol_fast"):
         assert not any((t.get("gate") or {}).get("plan") for t in telem), "巡逻进入了其他任务步骤"
         scans = {(p.get("waypoint_id"), p.get("sector_index")) for p in progress if p["state"] == "patrol_scan"}
-        assert scans == ({("P1", sector) for sector in range(1, 9)}
-                         | {("P2", sector) for sector in range(1, 5)})
+        if scenario == "patrol_fast":
+            expected_scans = {("P1", s) for s in range(1, 5)} | {("P2", s) for s in range(1, 5)}
+            p1_xy, p2_xy, n_sectors = complex(3.5, 0.5), complex(5.5, -0.5), 8
+        else:
+            expected_scans = {("P1", s) for s in range(1, 9)} | {("P2", s) for s in range(1, 5)}
+            p1_xy, p2_xy, n_sectors = complex(1.2, 0.4), complex(1.9, -0.3), 12
+        assert scans == expected_scans
         at_p1 = next(t for t in telem if (t.get("patrol") or {}).get("state") == "patrol_scan")
         rot = complex(math.cos(math.radians(25)), math.sin(math.radians(25)))
-        expected_p1 = complex(1.2, 0.4) * rot
-        expected_p2 = complex(1.9, -0.3) * rot
+        expected_p1 = p1_xy * rot
+        expected_p2 = p2_xy * rot
         sp = at_p1["setpoint"]
         assert abs(complex(sp["px"], sp["py"]) - expected_p1) < 0.02
         assert any((p.get("last_observation") or {}).get("frames", 0) > 0 for p in progress)
@@ -603,8 +614,10 @@ if patrol:
         assert last_p.get("landing_policy") == "land_in_place"
         assert abs(complex(veh.p[0], veh.p[1]) - expected_p2) < 0.25, f"终点原地降落偏移: {veh.p[:2]}"
         summary = last_p.get("summary") or {}
-        assert summary.get("planned_sectors") == 12 and summary.get("completed_sectors") == 12
+        assert summary.get("planned_sectors") == n_sectors and summary.get("completed_sectors") == n_sectors
         assert summary.get("valid_obs_sectors", 0) > 0 and summary.get("end_reason") == "completed_land_in_place"
+        if scenario == "patrol_fast":
+            assert summary.get("transit_s", 999) < 12.0, f"快巡逻航行耗时偏慢: {summary}"
     else:
         assert not any((t.get("gate") or {}).get("plan") for t in telem), "巡逻进入了其他任务步骤"
         assert progress[-1]["state"] == "aborted"

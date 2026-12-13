@@ -225,6 +225,9 @@ class Approach(Step):
             ctx.fail("抵近: 目标在正上 / 正下方")
         sp = p
         t0 = rospy.Time.now().to_sec()
+        init_dist = geom.vnorm(geom.vsub(aim0, p))
+        appr_timeout = max(C.GATE_APPR_TIMEOUT,
+                           max(0.0, init_dist - D) / max(C.GATE_REPO_V, 0.2) * 1.8 + 20.0)
         t_seen = t0
         hold_until = 0.0
         aim_prev = None
@@ -327,8 +330,8 @@ class Approach(Step):
                 rospy.loginfo(f"[gate] {self.LABEL}到位: 目标 ({aim[0]:+.2f},{aim[1]:+.2f},{aim[2]:+.2f}) σ {ctx._sig_txt(lock)}"
                               f"  方向按{src}  用时 {now - t0:.0f}s")
                 return lock
-            if now - t0 > C.GATE_APPR_TIMEOUT:
-                ctx.fail(f"{self.LABEL}: {C.GATE_APPR_TIMEOUT:.0f}s 没到位 (离停靠点 {err:.2f}m, 深度 σ {sd_al * 100:.0f}cm)")
+            if now - t0 > appr_timeout:
+                ctx.fail(f"{self.LABEL}: {appr_timeout:.0f}s 没到位 (离停靠点 {err:.2f}m, 深度 σ {sd_al * 100:.0f}cm)")
             if now - ctx.t_log > 1.0:
                 ctx.t_log = now
                 log_progress(f"    [{self.LABEL}] 离目标 {geom.vnorm(geom.vsub(aim, p)):.2f}m  离停靠点 {err:.2f}m  "
