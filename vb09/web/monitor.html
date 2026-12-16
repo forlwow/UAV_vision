@@ -279,13 +279,13 @@
         </details>
         <p class="small muted" data-patrol-review-note></p>
         <div class="patrol-map-head row">
-          <span class="small muted">点击添加航点，拖点调位，拖空白平移，滚轮缩放</span>
-          <div class="row">
-            <button type="button" class="btn sm" data-patrol-zoom="out" aria-label="缩小航线图">−</button>
+          <span class="small muted">点击空白处添加航点，拖动航点调位，拖动空白处平移</span>
+          <div class="row" role="group" aria-label="航线图视野">
+            <button type="button" class="btn sm" data-patrol-zoom="out" aria-label="缩小航线图">− 缩小</button>
+            <button type="button" class="btn sm" data-patrol-zoom="in" aria-label="放大航线图">＋ 放大</button>
             <button type="button" class="btn sm" data-patrol-zoom="near" title="缩放到起飞点附近 ±5 m（方便短距点选）">近距 5m</button>
             <button type="button" class="btn sm" data-patrol-zoom="fit" title="按当前航线自动适配视野">适配航线</button>
             <button type="button" class="btn sm" data-patrol-zoom="all" title="重置为完整水平范围">全范围</button>
-            <button type="button" class="btn sm" data-patrol-zoom="in" aria-label="放大航线图">+</button>
           </div>
         </div>
         <div class="cv patrol-map"><canvas aria-label="巡逻观察航点俯视图"></canvas></div>

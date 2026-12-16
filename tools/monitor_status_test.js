@@ -291,7 +291,26 @@ test("patrol map zooms down to sub-meter grid even at large xy_radius", () => {
   }
 });
 
-test("patrol map hover coordinates stay synced across pan, release, wheel zoom, cancel drag, resize and touch", () => {
+test("patrol map leaves wheel scrolling to the page and preserves click coordinates", () => {
+  const h = patrolEditorHarness({width: 400, height: 280, radius: 10});
+  const pos = {pointerId: 1, button: 0, clientX: 259, clientY: 81};
+  h.fire("pointermove", pos);
+  const before = h.hoverLabel();
+  for (const deltaY of [-120, 120, 2]) {
+    h.fire("wheel", {clientX: 100, clientY: 140, deltaY,
+      preventDefault() { assert.fail("wheel scrolling was blocked"); }});
+    h.fire("pointermove", pos);
+    assert.equal(h.hoverLabel(), before);
+  }
+  assert.equal(h.state.changes, 0);
+  h.fire("pointerdown", pos);
+  h.fire("pointerup", pos);
+  assert.equal(h.state.changes, 1);
+  assert.deepEqual(JSON.parse(h.ed.readFields().patrol_plan).waypoints[1],
+    {id: "P2", x_m: 5, y_m: 5, z_m: 1.5});
+});
+
+test("patrol map hover coordinates stay synced across pan, release, button zoom, cancel drag, resize and touch", () => {
   const h = patrolEditorHarness({width: 400, height: 280, radius: 10});
 
   // 1) 平移后保持鼠标静止 + 平移后直接释放鼠标：读数应与新视图一致且无滞后跳变，且不误加航点
@@ -311,19 +330,19 @@ test("patrol map hover coordinates stay synced across pan, release, wheel zoom, 
   assert.equal(h.hoverLabel(), afterRelease);
   assert.equal(JSON.parse(h.ed.readFields().patrol_plan).waypoints.length, 1);
 
-  // 2) 滚轮缩放后坐标显示（包括撞到 maxZoom 上限后）
+  // 2) 按钮以视图中心缩放，放大再缩小后读数恢复，不改动航线
   h.fire("pointermove", {pointerId: 1, clientX: 260, clientY: 100});
-  const beforeWheel = h.hoverLabel();
-  h.fire("wheel", {clientX: 260, clientY: 100, deltaY: -120});
-  const afterWheel = h.hoverLabel();
-  assert.equal(afterWheel, beforeWheel);
-  h.fire("pointermove", {pointerId: 1, clientX: 260, clientY: 100});
-  assert.equal(h.hoverLabel(), afterWheel);
+  const beforeZoom = h.hoverLabel();
+  h.clickZoom("in");
+  assert.notEqual(h.hoverLabel(), beforeZoom);
+  h.clickZoom("out");
+  assert.equal(h.hoverLabel(), beforeZoom);
+  assert.equal(h.state.changes, 0);
   // 连续放大到上限后，悬浮读数仍与后续同位 pointermove 一致
-  for (let i = 0; i < 25; i++) h.fire("wheel", {clientX: 260, clientY: 100, deltaY: -120});
-  const atMaxWheel = h.hoverLabel();
+  for (let i = 0; i < 25; i++) h.clickZoom("in");
+  const atMaxZoom = h.hoverLabel();
   h.fire("pointermove", {pointerId: 1, clientX: 260, clientY: 100});
-  assert.equal(h.hoverLabel(), atMaxWheel);
+  assert.equal(h.hoverLabel(), atMaxZoom);
 
   // 3) 取消拖动后坐标恢复到拖动前视图下的当前光标位置
   h.clickZoom("all");

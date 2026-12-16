@@ -247,7 +247,7 @@ function createPatrolEditor(root, schema, onChange) {
   }
   function canvasCoords(e) {
     const box = canvas.getBoundingClientRect();
-    return {cx: e.clientX - box.left, cy: e.clientY - box.top, w: box.width, h: box.height};
+    return {cx: e.clientX - box.left, cy: e.clientY - box.top};
   }
   function pointerPosition(e, transform) {
     const {cx, cy} = canvasCoords(e);
@@ -339,21 +339,7 @@ function createPatrolEditor(root, schema, onChange) {
   }
   canvas.addEventListener("pointercancel", cancelDrag);
   canvas.addEventListener("lostpointercapture", cancelDrag);
-  canvas.addEventListener("wheel", e => {
-    if (!plan || !view || drag) return;
-    e.preventDefault();
-    const {cx, cy, w, h} = canvasCoords(e);
-    const vw = w || canvas.clientWidth, vh = h || canvas.clientHeight;
-    const wx = (cx - view.x) / view.scale;
-    const wy = (view.y - cy) / view.scale;
-    const factor = e.deltaY < 0 ? 1.25 : 1 / 1.25;
-    zoom = clamp(zoom * factor, 0.5, maxZoom());
-    const newScale = baseScale(vw, vh) * zoom;
-    panX = wx - (cx - vw / 2) / newScale;
-    panY = wy + (cy - vh / 2) / newScale;
-    pointer = {cx, cy};
-    drawMap();
-  }, {passive: false});
+  // 滚轮和触控板滚动交给页面，航线图只通过按钮缩放。
   for (const button of root.querySelectorAll("[data-patrol-zoom]")) button.addEventListener("click", () => {
     const op = button.dataset.patrolZoom;
     if (op === "all") { zoom = 1; panX = 0; panY = 0; }

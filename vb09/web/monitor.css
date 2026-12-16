@@ -382,6 +382,7 @@ kbd{font-family:var(--mono);font-size:12px;padding:1px 6px;border:1px solid var(
 .patrol-options label{font-size:12px;color:var(--muted)}
 .patrol-options label:not(.patrol-toggle) input,.patrol-options select,.patrol-table input,.patrol-table select,#cfg-patrol textarea{display:block;width:100%}
 .patrol-map-head{justify-content:space-between;margin:10px 0 5px}
+.patrol-map-head button{min-height:32px}
 .patrol-map{height:clamp(220px,34vh,320px)}
 .patrol-map canvas{touch-action:none;cursor:crosshair}
 .patrol-key{display:flex;flex-wrap:wrap;gap:16px;margin-top:6px;color:var(--muted)}
