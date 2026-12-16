@@ -67,6 +67,7 @@ jobs:
           python tools/patrol_live_test.py
           python tools/patrol_preview_check.py
           python tools/terminal_output_check.py
+          python tools/detection_hud_test.py
       - name: Monitor and web UI
         if: matrix.suite == 'fast'
         run: |

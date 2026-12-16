@@ -7,6 +7,7 @@
 | 需要了解 | 阅读入口 |
 | --- | --- |
 | 比赛要求、设备现状、用户偏好、已知问题和下一步 | [项目记忆](docs/PROJECT_MEMORY.md) |
+| 双 PowerShell、SSH 操作提示和地面红点小屏显示 | [操作与验证](docs/validation/2026-12-16-console.md) · [终端测试](tools/terminal_output_check.py) · [图传显示测试](tools/detection_hud_test.py) |
 | 巡逻暂停续飞、V 重设 A 与移交后从头巡逻 | [操作与验证](docs/validation/2026-12-16-patrol-anchor.md) · [伪终端仿真](tools/patrol_reanchor_sim.py) |
 | 停靠后跟随移动红点、遮挡和三维位置误差 | [跟随设置与仿真](docs/validation/2026-12-16-dock-follow.md) |
 | J 正常降落、L 请求 PX4 紧急降落与连发回归 | [双键操作与验证](docs/validation/2026-12-16-landing-keys.md) |

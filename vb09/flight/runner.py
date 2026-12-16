@@ -64,8 +64,9 @@ def main():
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, _sigterm)
     init_log_dir()
-    if configure_terminal_output():
-        rospy.loginfo("[终端] 周期状态在同一行更新，完整记录见 events.log")
+    F.terminal = configure_terminal_output()
+    if F.terminal:
+        rospy.loginfo("[终端] 底部显示当前操作，完整记录见 events.log")
 
     rospy.Subscriber("/mavros/state", State, F.tele.set_state)
     rospy.Subscriber("/mavros/local_position/pose", PoseStamped, pose_cb)

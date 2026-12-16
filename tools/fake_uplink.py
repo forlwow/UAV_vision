@@ -14,7 +14,7 @@ tools/fake_uplink.py —— 没有飞机时, 假装是飞机上的视觉桥, 和
                                           [--cam P R Y] [--loops 0]
   然后另一个终端:
     gate:      python3 gcs_view.py --drone 127.0.0.1 [--record rec_view/]
-    gate_gcs:  python3 gcs_gate.py --drone 127.0.0.1 --target reddot [--mode 1]
+    gate_gcs:  python3 gcs_gate.py --drone 127.0.0.1 --target reddot --mode 1
 
   录像目录 = reddot_exp 的格式: *.jpg 左|右并排 3840×1080 + frames.csv + poses.csv + stereo_calib.yaml
   每张快照当成"悬停 --rep 帧" 按 --hz 发 (时间压缩, 位姿用快照的真实位姿), 轨迹 / 法向和飞行时一样累积。

@@ -774,7 +774,10 @@ def telemetry_loop(tpub, read_ground_clearance=None):
     while not rospy.is_shutdown():
         t0 = time.time()
         try:
-            tpub.publish(String(json.dumps(build_telemetry(read_ground_clearance), ensure_ascii=False)))
+            payload = build_telemetry(read_ground_clearance)
+            tpub.publish(String(json.dumps(payload, ensure_ascii=False)))
+            if F.terminal:
+                F.terminal.refresh(payload)
         except Exception as e:
             rospy.logwarn_throttle(10.0, f"[telemetry] 跳过一帧: {e}")
         fast = F.phase_ref[0] == "gate" and F.sub_mode_ref[0] in ("commit", "dash", "brake", "hold")

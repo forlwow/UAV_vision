@@ -120,7 +120,7 @@ class Commit(Step):
             if ctx.keys is None:
                 ctx.fail("要按键确认冲刺, 但没有终端键盘")
             back = "回手动段" if (C.GATE_ABORT_TO_MANUAL and ctx.back_ok) else "降落"
-            rospy.logwarn(f"[gate] ★★ 按 {go_key.upper()} 冲刺 (之后不能中止, 只有 X 停桨)  |  M / 方向键 = 不冲了, 回手动段  "
+            rospy.logwarn(f"[gate] ★★ 按 {go_key.upper()} 冲刺 (之后不能中止, 只有 X 停桨)  |  M / WASD / RF / QE / 空格 = 不冲了, 回手动段  "
                           f"|  L = 请求 PX4 紧急降落  |  {C.GATE_CONFIRM_TIMEOUT:.0f}s 不按 = {back}")
         rospy.logwarn("=" * 64)
         # 复核失败不重置时限。自动分支同样必须通过检查，拒绝后走原有退出流程。
@@ -130,6 +130,7 @@ class Commit(Step):
             P = ctx.plan
             manual = C.GATE_CONFIRM_DASH or need_y
             if manual:
+                ctx.commit_prompt = ("release" if require_release else go_key.upper(), deadline)
                 ctx.hold(P.S)
                 ctx.tick()
                 now = rospy.Time.now().to_sec()
@@ -151,6 +152,7 @@ class Commit(Step):
 
             # 按键当拍和等稳期间每拍都检查。任何一次否决都作废本次授权。
             settle_end = rospy.Time.now().to_sec() + C.GATE_START_WAIT
+            ctx.commit_prompt = ("settle", settle_end)
             while self.on_go(ctx):
                 p, v = ctx.pos(), ctx.vel()
                 e = gp.vnorm(gp.vsub(p, P.S))

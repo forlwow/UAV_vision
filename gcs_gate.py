@@ -7,32 +7,31 @@ gcs_gate.py — 地面站 格子环 + 红点 检测 (配飞机 vision_bridge _mo
 这里 → 飞机:  相机(校正左目)系观测 {ring, dots, diag} + 标定摘要 rig{f, R1, ...} + sim 标志
               **不需要也拿不到位姿**: 世界系融合 (估计器) 在飞机上做, 位姿在飞机上按 t_cap 插值。
 
-★2026-10-16: 启动参数 / HUD / 控制台输出 对齐 gcs_aruco_det2.py
-  用法 (和 gcs_aruco_det2 同一套参数):
-         python gcs_gate.py --drone 192.168.2.20 --mode 1          (默认: 检测, sim, 飞机不会响应)
-         python gcs_gate.py --drone 192.168.2.20 --mode 2          (★ 会驱动飞机)
-         python gcs_gate.py --drone 192.168.2.20 --mode 0          (不检测, 只看画面, 照样回空包)
-         python gcs_gate.py --drone 192.168.2.20 --probe           (强制 sim; 大字显示 环距/红点距)
-  gate 版自己的:
-         python gcs_gate.py --drone 192.168.2.20 --record rec/     (存上行原图, 离线调参用)
-         python gcs_gate.py --replay rec/                          (不连飞机, 回放录下来的帧)
+用法（默认 --target reddot 和 --drone 192.168.2.20，必须指定 --mode）：
+         python gcs_gate.py --mode 1                  (检测，SIM)
+         python gcs_gate.py --mode 2                  (★ 允许实机使用检测结果)
+         python gcs_gate.py --mode 0                  (只看画面，回空包)
+         python gcs_gate.py --mode 1 --probe          (强制 SIM，大字显示距离)
+         python gcs_gate.py --mode 1 --record rec/    (存上行原图)
+         python gcs_gate.py --mode 1 --replay rec/    (仅离线回放)
+         python gcs_gate.py --mode 1 --target ring    (格子环模式)
   老参数在 gate 版不起作用的 (传了只打一行提示, 不报错):
          --pitch / --roll        外参在飞机上 → 起桥时给 _cam_pitch_deg:= / _cam_roll_deg:=
          --with-sub              只对 ArUco 板有效
          --show-color / --preview-gray   画面固定是校正后左目彩色图 (= 检测器看到的)
-  --real (旧写法) = --mode 2, 隐藏参数, 已有脚本不用改。
+  旧写法 --real 请改为 --mode 2。
 
-  同目录需要: vb09/ (common + perception)  stereo_calib.yaml  (gate_params.json 可选)
+  同目录需要: vb09/ (common + perception + monitor)  stereo_calib.yaml  (gate_params.json 可选)
               网页「识别画面」用 vb09/common/preview_server.py
 
 保险 (单保险, 和 gcs_aruco_det2 一样只看地面 --mode)
 -------------------------------------------------------------------------------
-  地面: --mode 1 (默认) / --probe → 回 sim=True; --mode 2 → sim=False (★ 驱动飞机)
+  地面: --mode 1 / --probe → 回 sim=True; --mode 2 → sim=False (★ 驱动飞机)
   飞机: gate_gcs 模式下 _gate_sim 默认跟随地面; 显式给 _gate_sim:=true 可以在飞机上强制锁住。
 
 显示 (同 gcs_aruco_det2)
 -------------------------------------------------------------------------------
-  本地窗口: 校正后左目 (带椭圆/角点/红点) 放大到 1920×1080, 顶部半透明黑带 HUD (8 行, 位置同老版)。
+  本地窗口: 红点模式默认小屏 HUD，--hud full 恢复详细信息。
             HUD 标签用英文 —— OpenCV 自带字体画不了中文 (老版中文一直显示成 ???)。
   网页预览: 图上**不写字** (只有检测标记), 数字放在 X-Det 里由浏览器渲染。
             地址 http://127.0.0.1:8091/snapshot.jpg; 浏览器在另一台电脑: --preview-host 0.0.0.0
@@ -667,12 +666,12 @@ def _dpi_aware():
 # =============================================================================
 # main
 # =============================================================================
-def main():
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="地面站检测 (飞机 vision_bridge _mode:=gate_gcs): 格子环+红点 (--target ring) / 红点 (--target reddot)")
     # ---- 和 gcs_aruco_det2 相同的参数 ----
-    ap.add_argument("--drone", help="飞机 IP (--replay 时不用)")
-    ap.add_argument("--mode", type=int, default=1, choices=[0, 1, 2],
-                    help="0=不检测(只看画面) 1=检测,sim(默认) 2=检测,★驱动飞机")
+    ap.add_argument("--drone", default="192.168.2.20", help="飞机 IP (默认 %(default)s，回放时忽略)")
+    ap.add_argument("--mode", type=int, required=True, choices=[0, 1, 2],
+                    help="0=不检测(只看画面) 1=检测,sim 2=检测,★驱动飞机")
     ap.add_argument("--pitch", type=float, default=None, help="gate 版不起作用: 外参在飞机上 (_cam_pitch_deg)")
     ap.add_argument("--show-color", action="store_true", help="gate 版不起作用: 画面固定是校正后左目彩色图")
     ap.add_argument("--roll", type=float, default=None, help="gate 版不起作用: 外参在飞机上 (_cam_roll_deg)")
@@ -680,6 +679,8 @@ def main():
     ap.add_argument("--probe", action="store_true",
                     help="探针模式: 强制 sim=true (不驱动飞机), 大字显示 环距/红点距")
     ap.add_argument("--headless", action="store_true", help="不开本地窗口")
+    ap.add_argument("--hud", choices=("auto", "full"), default="auto",
+                    help="红点检测默认小屏显示，full 保留原详细画面和控制台诊断")
     ap.add_argument("--no-preview", action="store_true", help="不开网页预览服务")
     ap.add_argument("--preview-host", default="127.0.0.1",
                     help="预览监听地址；别的电脑也要看时用 0.0.0.0")
@@ -689,8 +690,8 @@ def main():
     # ---- gate 版自己的 ----
     ap.add_argument("--calib", default=os.path.join(HERE, "stereo_calib.yaml"))
     ap.add_argument("--params", default=os.path.join(HERE, "gate_params.json"))
-    ap.add_argument("--target", default="ring", choices=registry.kinds(registry.DETECTORS),
-                    help="目标类型 (vb09/perception/registry.py), 默认 ring。飞机桥的 _target:= 要一样")
+    ap.add_argument("--target", default="reddot", choices=registry.kinds(registry.DETECTORS),
+                    help="目标类型 (vb09/perception/registry.py), 默认 %(default)s。飞机桥的 _target:= 要一样")
     ap.add_argument("--scale", type=float, default=0.5, help="检测工作分辨率 (相对 1920×1080/目), 默认 0.5")
     ap.add_argument("--record", default=None, help="把收到的上行包存到这个目录 (每 --record-every 帧一张)")
     ap.add_argument("--record-every", type=int, default=5)
@@ -702,10 +703,11 @@ def main():
                     help="画面底部叠加「第二意见」信息条 (需 advice_overlay.py + 建议 JSON); 默认关")
     ap.add_argument("--advice-file", default=None,
                     help="建议 JSON 路径 (指定时自动启用 --advice; 默认 $TMPDIR/cpmv_advice.json; 也可用 CPMV_ADVICE)")
-    ap.add_argument("--real", action="store_true", help=argparse.SUPPRESS)     # 旧写法 = --mode 2
-    args = ap.parse_args()
-    if not args.drone and not args.replay:
-        ap.error("要么 --drone <飞机IP>, 要么 --replay <目录>")
+    return ap.parse_args(argv)
+
+
+def main():
+    args = parse_args()
     if zmq is None and not args.replay:
         sys.exit("pip install pyzmq")
 
@@ -720,9 +722,6 @@ def main():
                   % (args.advice_file or "默认路径", adv_dir or "-"))
 
     # ---- 参数提示 (老参数在 gate 版不起作用的, 只提示不报错) ----
-    if args.real:
-        args.mode = 2
-        print("[gcs_gate] --real 已改名为 --mode 2 (按 --mode 2 处理)")
     if args.pitch is not None or args.roll is not None:
         print("[gcs_gate] ! --pitch/--roll 在 gate 版不起作用 (外参在飞机上), 起桥时给: "
               "bash run_vision.sh <地面站IP> _mode:=gate_gcs _cam_pitch_deg:=%s _cam_roll_deg:=%s"
@@ -777,9 +776,17 @@ def main():
         print(f"[gcs_gate] 上行 SUB tcp://{args.drone}:{UP_PORT}   下行 PUB tcp://*:{DOWN_PORT}")
 
     win = "gcs_gate"
+    compact = None
+    if (args.hud == "auto" and args.target == "reddot" and args.mode != 0
+            and not (args.probe or args.show_mask or draw_advice_fn)):
+        from vb09.monitor.detection_hud import DetectionHUD
+        compact = DetectionHUD(None if args.headless else win, sim, args.replay)
+        print("[小屏] 黄框是本帧候选，TRACK 是机载跟踪。任务锁定和操作看 SSH。详细诊断加 --hud full")
     if not args.headless:
         _dpi_aware()                       # ★必须在建窗口之前
         cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        if compact:
+            cv2.resizeWindow(win, 768, 509)
 
     # ---- 网页预览 (同 gcs_aruco_det2: 端口被占 / 文件不在 → 只是网页看不到, 检测照常) ----
     pv = None
@@ -834,7 +841,9 @@ def main():
     n_rec = 0
     try:
         while not stop.is_set():
-            raw = slot.get(timeout=0.5)
+            if compact and compact.poll():
+                break
+            raw = slot.get(timeout=0.1 if compact else 0.5)
             if raw is None:
                 if "noframe" not in warned and time.time() - t_start > 5.0 and st.n == 0:
                     print("[gcs_gate] 5s 没收到任何帧 —— 飞机上 bash run_vision.sh <本机IP> _mode:=gate_gcs 起了吗")
@@ -842,7 +851,7 @@ def main():
                 continue
 
             # 每 5 秒汇报一次"到货率 vs 被跳过" (同 gcs_aruco_det2)
-            if time.time() - t_read_report > 5.0:
+            if not compact and time.time() - t_read_report > 5.0:
                 _t = time.time()
                 _pt, _pn, _ps = read_last
                 if _t - _pt >= 1.0:
@@ -931,6 +940,11 @@ def main():
                 except zmq.Again:
                     pass
 
+            if compact:
+                compact.update(L, fr.cands, fst, head.get("t_cap"), st.fps(),
+                               n_rec if args.record else None)
+                if pv is None:
+                    continue
             if need_img:
                 # 检测标记画在 960×540 工作图上, 不写字 (同 gcs_aruco_det2: 网页图不画 HUD)
                 if hooks:
@@ -967,7 +981,7 @@ def main():
                                 {"id": c.get("id"), "uv": c.get("uv"), "score": c.get("score")}
                                 for c in (fst.get("cands") or [])])
                     pv_publish(vis, meta, jpg)
-                if not args.headless:
+                if not compact and not args.headless:
                     show = to_canvas(vis)
                     rows = det.hud_rows(fr, fst) if hooks else None
                     pd = det.probe_dist(fr) if (hooks and hasattr(det, "probe_dist")) else None
@@ -977,7 +991,7 @@ def main():
                     if (cv2.waitKey(1) & 0xFF) == ord("q"):
                         break
 
-            if time.time() - t_print > 2.0:
+            if not compact and time.time() - t_print > 2.0:
                 t_print = time.time()
                 up = f" 上行={w}x{h} {len(jpg) / 1024:.0f}KB/张"
                 if fr is None:

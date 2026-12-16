@@ -64,7 +64,7 @@ EXPECT = {
     "gate": ["[cam] 已打开 ...  →  [cam] 分辨率确认 3840x1080",
              "[gate] 标定 ... 工作分辨率 960x540/目   [gate] T_BC: ... frame_id=odom%s",
              "之后每 2s: [gate] xx.xHz xxms | 阶段 ... | 位姿 ok"],
-    "gate_gcs": ["地面先起: python gcs_gate.py --drone <飞机IP> --mode 1   (--mode 2 才驱动飞机)",
+    "gate_gcs": ["地面先起: python gcs_gate.py --drone <飞机IP> --target {target} --mode 1   (--mode 2 才驱动飞机)",
                  "[cam] 分辨率确认 3840x1080  →  [gate_gcs] 地面标定: f=... B=60mm ...",
                  "之后每 2s: 上行 15.0Hz ...KB/张 | 回包 15.0Hz | [gate_gcs 地面检测] ... 位姿 ok"],
     "aruco": ["[cam] 已打开 /dev/v4l/by-id/...STYT...  →  [cam] 分辨率确认 1920x1080",
@@ -195,7 +195,9 @@ def main():
     wait_gone(killed)
 
     print("  期望看到:")
+    target = next((a.split(":=", 1)[1] for a in rest if a.startswith("_target:=")), args.target)
     for ln in EXPECT[args.mode]:
+        ln = ln.replace("{target}", target)
         print("    " + (ln % ("" if args.drive else "_sim") if "%s" in ln else ln))
     print("  日志同时写 %s。停: Ctrl+C\n" % args.log)
 

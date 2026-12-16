@@ -66,6 +66,9 @@ class FlightContext(object):
         # 某一时刻完整的一段。telem_put 吞掉一切异常 —— 遥测出错绝不能影响控制环和安全监控。
         self.telem_lock = threading.Lock()
         self.telem_data = {"safety": {}, "gate": {}}
+        self.terminal = None        # 只供遥测线程刷新 SSH 显示
+        self.keyboard_active = False
+        self.operator_hint = {}     # 任务线程整段替换，不发往网页或飞控
         self.INITIAL_X = self.INITIAL_Y = self.INITIAL_Z = self.INITIAL_YAW = 0.0
         self.log_dir = None
         self.csv_main = self.csv_vins = self.csv_ekf = self.csv_timing = self.csv_gate = None

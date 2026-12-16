@@ -487,9 +487,11 @@ class KeyReader:
         else:
             self._tty.setcbreak(self.fd)
         self.drain()
+        F.keyboard_active = True
         return self
 
     def __exit__(self, *exc):
+        F.keyboard_active = False
         try:
             self._termios.tcsetattr(self.fd, self._termios.TCSADRAIN, self._old)
         except Exception as e:

@@ -103,6 +103,30 @@ class PatrolLiveTest(unittest.TestCase):
         F.land_flag.clear()
         F.land_reason[0] = None
 
+    def test_move_keys_back_except_review_and_committed_flight(self):
+        from vb09.flight.mission import GateBack, MissionCtx
+
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        with os.fdopen(slave) as tty, patch.object(sys, "stdin", tty), KeyReader() as keys:
+            ctx = SimpleNamespace(keys=keys, seg="patrol_scan", back_ok=True)
+            for char in "wasdrfqe m":
+                os.write(master, char.encode())
+                with self.subTest(key=char), self.assertRaises(GateBack):
+                    MissionCtx._poll_operator(ctx, dash=False)
+            ctx.seg = "patrol_review"
+            keys.begin_review()
+            os.write(master, b"wasdrfqe ")
+            MissionCtx._poll_operator(ctx, dash=False)
+            self.assertIsNone(ctx.move)
+            os.write(master, b"m")
+            with self.assertRaises(GateBack):
+                MissionCtx._poll_operator(ctx, dash=False)
+            keys.end_review()
+            ctx.seg = "dash"
+            os.write(master, b"mw")
+            MissionCtx._poll_operator(ctx, dash=True)
+
     def test_review_words_do_not_generate_movement_and_safety_keys_still_pass(self):
         reader_fd, writer_fd = os.pipe()
         try:

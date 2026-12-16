@@ -94,13 +94,13 @@ vision_bridge.py — 飞机侧图传/检测桥 (新相机直连版, 2026-10-12)
     下行包:   {t_cap, found, gate: 观测, rig: {f, R1, ...}, sim}
   · 位姿在飞机上、在回包到达时插值 —— 那时 t_cap 前后的位姿早已到齐, 不用外推。
   · 估计器状态留在飞机上: 断链 / 地面重启都不丢。地面标定变了 (rig 不同) → 估计器重置。
-  · 单保险 (同 aruco 链路): 地面 gcs_gate --mode 2 就驱动飞机; --mode 1 (默认) / --probe 不驱动。
+  · 单保险 (同 aruco 链路): 地面 gcs_gate --mode 2 就驱动飞机; --mode 1 / --probe 不驱动。
     飞机 _gate_sim 在 gate_gcs 下默认 false = 跟随地面; 显式给 _gate_sim:=true 可在飞机上强制锁住。
   · 地面 --mode 0 (不检测) 的回包不带 gate 字段、带 mode=0 —— 只统计往返, 不发布, 不告警。
   · 回包里没有 gate 字段 (地面跑成了 gcs_aruco_det2) → 一律不发布, 只告警。
   需要同目录: vb09/ (perception/ring/fusion 等, 不拉 cv2 检测库; gate_params.json 可选; 标定文件在地面)
   例:  bash run_vision.sh 192.168.2.179 _mode:=gate_gcs
-       地面: python gcs_gate.py --drone 192.168.2.20 --mode 1
+       地面: python gcs_gate.py --target ring --mode 1
   ★2026-11-01 目标类型 _target:=ring (默认; 只有 gate / gate_gcs 模式用): 机上检测按 registry.DETECTORS,
     地面检测时的机上融合按 registry.LOCATORS, 下行消息按 registry.CODECS 解析 (vb09/perception/registry.py)。
     地面 gcs_gate.py --target 必须一样, 不一样 → 版本检查强制 SIM。

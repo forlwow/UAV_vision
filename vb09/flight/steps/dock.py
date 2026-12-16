@@ -270,6 +270,7 @@ class Hold(Step):
         ctx.set_seg("hold", f"停靠: 悬停 {T:.0f}s, 记录检测 (gate.csv)")
         t0 = rospy.Time.now().to_sec() + 0.5          # 转头后先稳 0.5s 再算误差
         t_end = t0 + T
+        ctx.hold_deadline = t_end
         errs = []
         if ctx.dock is not None:
             ctx.dock["t_end"] = round(t_end, 2)

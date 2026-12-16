@@ -71,7 +71,7 @@ class MissionCtx:
         self.flags = set()
         self.move = None         # 本拍最后一个方向/悬停键 (手动段用)
         self.nkeys = 0           # 本拍读到几个字符 (手动段: 有键 = 重新计时)
-        self.back_ok = False     # True = 冲刺前的段, M / 方向键 → 回手动段
+        self.back_ok = False     # True = 冲刺前的段, M / 移动键 → 回手动段
         self.n_try = 0           # 第几次 (按 T 开始一次 +1)
         self.last_why = ""       # 上一次放弃的原因 (遥测 gate.why)
         self.pre = None          # 手动段预规划结果 (遥测 gate.pre)
@@ -89,6 +89,9 @@ class MissionCtx:
         self._patrol_step = None
         self._anchor_error = ""
         self._manual_paused = False
+        self.manual_deadline = None
+        self.commit_prompt = None
+        self.hold_deadline = None
 
     def set_mission_state(self, state, *, stage=None, pending=None, reason=""):
         """统一记录并发布任务生命周期状态：idle / running / paused / cancelled / completed / aborted / takeover。"""
@@ -281,7 +284,7 @@ class MissionCtx:
                 self.land_deferred = F.land_reason[0]
                 rospy.logwarn(f"[gate] LAND 请求 ({F.land_reason[0]}) —— 冲刺中, 推迟到刹停后执行")
         if allow_back and not dash and self.back_ok and ('m' in self.flags or self.move is not None):
-            raise GateBack("操作员按了 %s" % ("M" if 'm' in self.flags else "方向键"))
+            raise GateBack("操作员按了 %s" % ("M" if 'm' in self.flags else "移动键"))
 
     def wait_height_protection(self):
         if F.height is None or not F.height.config.active:
@@ -391,6 +394,13 @@ class MissionCtx:
         if self.track is not None:
             g["track"] = dict(self.track)
         telem_put("gate", g)
+        if F.terminal:
+            F.operator_hint = dict(seg=self.seg, t=now, back=self.back_ok,
+                                   patrol=self.patrol, route=self._patrol_step is not None,
+                                   manual_end=self.manual_deadline, commit=self.commit_prompt,
+                                   hold_end=self.hold_deadline,
+                                   tid=getattr(self.locked, "trk_id", None),
+                                   seq=getattr(self.locked, "sel_seq", None))
 
         # ---- gate.csv
         if F.writer_gate is None:
@@ -592,6 +602,7 @@ class MissionCtx:
                 elif mv == 'e':
                     yr = -C.TELEOP_YAW_RATE
             idle = now - t_key
+            self.manual_deadline = t_key + C.GATE_MANUAL_TIMEOUT
             if idle > C.TELEOP_DEADMAN:
                 vbx = vby = vz = yr = 0.0
             if idle > C.GATE_MANUAL_TIMEOUT:
@@ -705,6 +716,7 @@ class MissionCtx:
         self.p_hover = p
         self.z_hold = p[2]
         self.acq = self.locked = self.plan = None
+        self.commit_prompt = self.hold_deadline = None
         self.dock = None
         self.track = None
         self.lvl = 0
@@ -725,12 +737,12 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
     2026-10-30: 原 phase_gate, 中间写死的段序列换成 `for step in steps: ctx.enter(step); lock = step.run(ctx, lock)`。
 
     流程 (2026-10-19): 手动段 ─T→ 找环 → 规划 → 摆位 → 锁定 → 等 G → 冲刺 → 刹停悬停
-      冲刺前放弃 (GateStop.retry) 或按 M / 方向键 (GateBack) → 回手动段, 可以 T 重来;
+      冲刺前放弃 (GateStop.retry) 或按 M / 移动键 (GateBack) → 回手动段, 可以 T 重来;
       LAND / 接管 / 手动段超时 → 原地悬停后返回 (降落)。影子模式做完也回手动段。
       FATAL (X 键 / 倾角 / 断链) 照常抛 RuntimeError 给 main 的 cleanup。
     巡逻模式: 先在 run.patrol=True 阶段执行 patrol_step; 终端确认红点后移交 (run.patrol=False),
       重锚悬停点与后方空间参考点, 无缝进入当前模式对应的 steps (停靠 / 冲刺 / 影子)。
-      巡逻中途按 M / 方向键暂停或离地保护恢复回手动段后，可按 T 恢复原巡逻、N 切换进入后续模式、C 取消进度或 J 正常降落。
+      巡逻中途按 M / 移动键暂停或离地保护恢复回手动段后，可按 T 恢复原巡逻、N 切换进入后续模式、C 取消进度或 J 正常降落。
     """
     set_phase("gate", vel=C.GATE_PRE_VEL_LIM)
     run = MissionCtx(z_hold, patrol=patrol_step is not None)
@@ -750,7 +762,7 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
         rospy.loginfo(f"[巡逻] T 开始/恢复巡逻，N 直接进入{mode_label}模式，C 取消暂停进度。"
                       f"等待红点确认时输入 y 进入{mode_label}模式，或 n 继续巡逻，均需回车。M 暂停回手动，L 请求 PX4 紧急降落。")
     else:
-        rospy.loginfo("[gate] 键盘: 手动段 WASD/RF/QE/空格 + T = 开始 | 冲刺前 M 或方向键 = 回手动段 | "
+        rospy.loginfo("[gate] 键盘: 手动段 WASD/RF/QE/空格 + T = 开始 | 冲刺前 M 或 WASD/RF/QE/空格 = 回手动段 | "
                   "G = 确认冲刺 | J = 手动段正常降落 | L = 请求 PX4 紧急降落（冲刺中延后） | X = 停桨")
     can_retry = run.keys is not None and C.GATE_ABORT_TO_MANUAL
     manual_on = patrol_step is not None or C.GATE_MANUAL_START
