@@ -210,12 +210,19 @@ function updateHint(t) {
       txt = pt.recovering
         ? `巡逻 · 航点 ${pt.waypoint_id || "?"} 观测过期，本次确认已作废，等待新命中后重新确认`
         : `巡逻 · 航点 ${pt.waypoint_id || "?"} 等待终端人工确认${defTxt} · 剩余 ${pt.remaining_s ?? "?"} 秒 —— 终端输入 y 确认 / y <轨迹ID> 指定 / n 继续巡逻，均需回车`;
+    } else if (seg === "manual" && g.patrol_anchor_error) {
+      cls = "warn";
+      txt = `巡逻 A 点未更改 · ${g.patrol_anchor_error} · ${landKey}`;
     } else if (seg === "manual" && ms.state === "paused" && ms.stage === "patrol") {
       cls = "warn";
       txt = `巡逻已暂停${ms.paused_waypoint ? `（航点 ${ms.paused_waypoint}）` : ""} · 手动接管 —— 飞行终端 T = 恢复原巡逻 · N = 结束巡逻进入后续模式 · C = 取消进度 · ${landKey}`;
+    } else if (seg === "manual" && ms.stage === "patrol") {
+      cls = "info";
+      const state = ms.state === "cancelled" ? "任务已取消，巡逻进度已清除" : "巡逻待启动";
+      txt = `${state} · 飞行终端 V 用当前位置和机头方向重设 A · T 从${ms.patrol_anchor ? "新" : ""} A 开始 · N 切后续模式 · ${landKey}`;
     } else if (seg === "manual" && ms.state === "cancelled") {
       cls = "warn";
-      txt = `任务已取消（旧授权已清除） · 手动悬停 —— 飞行终端按 N 切后续模式 / T 重新开始 / ${landKey}`;
+      txt = `旧选点已清除 · 飞行终端 T 重试当前模式 · ${landKey}`;
     } else if (seg === "manual") {
       // ★2026-10-21 上一次为什么放弃 (比如"按设定 2.5 m/s 不可行 … 最高能冲 2.2") 直接写在提示行
       const pr = g.pre;
@@ -246,6 +253,8 @@ function updateHint(t) {
       txt = `穿环 · ${segTxt}` + (nz(cm.d) ? `（距环 ${fx(cm.d, 1)} m 处提交）` : "") +
             (t.shadow ? " · 影子模式: 指令只计算不下发" : "") + "   ·   M = 回手动   L = 请求 PX4 紧急降落   X = 停桨";
     }
+    if (seg === "manual" && pt.state === "patrol_handoff" && !g.patrol_anchor_error)
+      txt += " · 飞行终端 V 重设 A 后可按 T 从头巡逻";
   } else if (t.phase === "preflight" && t.gate && t.gate.pre && !t.gate.pre.ok_full) {
     // ★2026-10-21 起飞前用地面看到的环先规划: 放不下设定速度 → 飞行终端在等 c / 退出
     const pr = t.gate.pre;

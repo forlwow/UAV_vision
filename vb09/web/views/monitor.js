@@ -42,12 +42,12 @@ function renderMonitor() {
   renderSafety(t);
   renderHeightControl(t);
   renderGate(t, G);
-  renderPatrol(t?.patrol);
+  renderPatrol(t?.patrol, t?.mission?.patrol_anchor, t?.origin);
   renderDot(t);                    // 红点 (kinds/reddot.js): 不是红点时隐藏
   drawCamOverlay();
 }
 
-function renderPatrol(p) {
+function renderPatrol(p, anchor, takeoff) {
   const el = $("#patrol-status");
   el.hidden = !p;
   if (!p) return;
@@ -64,7 +64,12 @@ function renderPatrol(p) {
     ? `完成 ${sum.completed_sectors}/${sum.planned_sectors} 档（有效 ${sum.valid_obs_sectors}，缺测 ${sum.missing_obs_sectors}）`
     : "";
   const nextMode = p.mode || p.next_mode;
+  const a = anchor?.position;
+  const anchorTxt = a && takeoff && [0, 1, 2].every(i => nz(a[i]) && nz(takeoff[i])) && nz(anchor.yaw_deg)
+    ? `新 A 相对起飞点 (${a.map((x, i) => fx(x - takeoff[i], 2)).join(", ")}) m，局部航向 ${fx(anchor.yaw_deg, 1)}°`
+    : "";
   el.textContent = ["巡逻", labels[p.state] || p.state, p.waypoint_id,
+    anchorTxt,
     p.sector_count && `扫视 ${p.sector_index}/${p.sector_count}`,
     last && `第 ${obs.sector_index} 档 ${last}`,
     p.candidate_ids?.length && `红点 ${p.candidate_ids.join("、")}${p.default_track_id != null ? `（默认 ${p.default_track_id}）` : ""}`,

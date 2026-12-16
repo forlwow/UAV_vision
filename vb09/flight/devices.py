@@ -564,7 +564,7 @@ class KeyReader:
         """
         读空缓冲区。返回 (move_key, flags, eof, n_read)
           move_key: 本批里最后一个方向/悬停键，没有则 None
-          flags:    集合，含本批出现过的 'x' / 'l' / 'j' / 't' / 'g' / 'm' / 'y' / 'n' / 'c' / '1'–'5' (选点)
+          flags:    集合，含本批出现过的 'x' / 'l' / 'j' / 't' / 'g' / 'm' / 'y' / 'n' / 'c' / 'v' / '1'–'5' (选点)
           eof:      stdin 已关闭 (SSH 断连)
         """
         move = None
@@ -587,7 +587,7 @@ class KeyReader:
                 self._review_key(k, flags)
             elif k in self.MOVE_KEYS:
                 move = k
-            elif k in ('x', 'l', 'j', 't', 'g', 'm', 'y', 'n', 'c', '1', '2', '3', '4', '5'):    # 数字 = 选点 (2026-11-08)
+            elif k in ('x', 'l', 'j', 't', 'g', 'm', 'y', 'n', 'c', 'v', '1', '2', '3', '4', '5'):    # 数字 = 选点 (2026-11-08)
                 flags.add(k)
             if n > 256:          # 极端积压，别把这一轮卡死
                 break

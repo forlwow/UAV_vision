@@ -41,9 +41,11 @@
 
 ## 关键代码路径
 
+2026-12-16 本地新增巡逻档案手动段 `V`，按用户选择用当前位置和机头方向重设 A，保留后续各航点高度。设置后需单独按 `T` 从头巡逻。暂停续飞仍用 `T`，换起点先按 `C` 取消进度。移交后回到手动可用 `V → T` 新开巡逻。原起飞点和安全范围不变。根据组员的 [#34](https://github.com/forlwow/UAV_vision/issues/34) 避开离线换帧 `P`，飞行终端 `V` 与浏览器图传开关按窗口焦点区分。仅完成离线验证，尚未实飞。见[操作与验证](validation/2026-12-16-patrol-anchor.md)。
+
 | 工作内容 | 入口和关键行为 |
 | --- | --- |
-| 档案与网页 | [巡逻编辑器](../vb09/web/views/patrol.js) → [预览与启动脚本](../vb09/monitor/launcher.py) → [档案校验](../vb09/profile/patrol.py)。实飞航线使用起飞点静置机头方向，X 向前，Y 向左，Z 相对起飞点 |
+| 档案与网页 | [巡逻编辑器](../vb09/web/views/patrol.js) → [预览与启动脚本](../vb09/monitor/launcher.py) → [档案校验](../vb09/profile/patrol.py)。实飞航线默认使用起飞点静置机头方向，X 向前，Y 向左。V 可重设水平原点与航向，保留航点高度 |
 | 起飞与安全 | [任务入口](../stage14_mission.py) → [主序列](../vb09/flight/runner.py) → [预检](../vb09/flight/preflight.py) / [起降](../vb09/flight/phases.py)。另见[遥测](../vb09/flight/devices.py)、[安全监控](../vb09/flight/safety.py)、[高度控制](../vb09/flight/height_control.py) |
 | 巡逻 | [任务状态机](../vb09/flight/mission.py) → [PatrolObserve](../vb09/flight/steps/patrol.py)。航段移动、停稳、分档扫视、人工确认。支持暂停恢复。未移交时正常走完在末点原地降落，当前没有自动返航 |
 | 红点感知 | 地面检测 `gate_gcs` 使用 [gcs_gate.py](../gcs_gate.py)，也支持机载检测 `gate`。[视觉桥](../vision_bridge.py)按采集时间插值位姿，在机载端融合。[红点模块](../vb09/perception/reddot/)负责像素候选、双目定位、多帧估计和样本判定 |

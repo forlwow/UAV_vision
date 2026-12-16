@@ -49,6 +49,7 @@ class PatrolObserve(Step):
         self.reset_count = reset_count
         self.heading = heading
         self.takeoff_z = takeoff_z
+        self.anchor = None  # 本次任务的 (A 点局部坐标, 航向)，与预检起飞点分开
         self.max_speed = route["speed_mps"]
         self.yaw_rate = math.radians(route["turn_rate_deg_s"])
         self._last_dwell_s = 0.0
@@ -462,33 +463,61 @@ class PatrolObserve(Step):
         self._look(ctx, goal, yaw, 0.0)
         return None
 
-    def run(self, ctx, lock, *, resume=False):
-        ox, oy, oz = ctx.origin
-        cosine, sine = math.cos(self.heading), math.sin(self.heading)
+    def _world_route(self, origin, anchor):
+        ox, oy, oz = origin
+        (ax, ay, _), heading = anchor or (origin, self.heading)
+        cosine, sine = math.cos(heading), math.sin(heading)
         points = self.route["outbound"]
-        # 激光起飞后 z_top 与 INITIAL_Z + TAKEOFF_HEIGHT 可能因气压计漂移存在偏差，
-        # 以实际起飞悬停高度对齐 A 点，同时保持各航点相对 A 的高差不变。
+        # 激光起飞后保留实际起飞悬停高度对齐的基准。V 只改变接入点高度。
         z_ground = oz if self.takeoff_z is None else self.takeoff_z - points[0]["z_m"]
         world = [
-            (ox + p["x_m"] * cosine - p["y_m"] * sine,
-             oy + p["x_m"] * sine + p["y_m"] * cosine,
+            (ax + p["x_m"] * cosine - p["y_m"] * sine,
+             ay + p["x_m"] * sine + p["y_m"] * cosine,
              z_ground + p["z_m"])
             for p in points
         ]
+        if anchor is not None:
+            world[0] = anchor[0]
         z_range = self.route.get("height_range_m")
         if z_range is not None:
             z_min, z_max = z_range
         else:
             z_min = max(C.GATE_Z_MIN_DZ, C.TELEOP_DZ_MIN)
             z_max = min(C.GATE_Z_MAX_DZ, getattr(C, "TELEOP_DZ_MAX", C.MAX_HEIGHT - 0.5))
+        radius = min(C.GATE_XY_MAX, self.route.get("xy_limit_m", C.GATE_XY_MAX))
         for point, w in zip(points, world):
+            r = math.hypot(w[0] - ox, w[1] - oy)
+            if r > radius + 1e-6:
+                raise ValueError(f"航点 {point['id']} 距原起飞点 {r:.2f}m，超过水平范围 {radius:g}m")
             dz = w[2] - oz
             if dz < z_min - 1e-6 or dz > z_max + 1e-6 or w[2] >= oz + C.MAX_HEIGHT:
-                raise StepFail(
-                    f"起飞高度重锚后航点 {point['id']} 相对高度 {dz:.2f}m 超出预检高度带 "
-                    f"[{z_min:g}, {z_max:g}]m（安全硬顶 {C.MAX_HEIGHT:g}m），请降落检查",
-                    retry=False,
+                raise ValueError(
+                    f"航点 {point['id']} 相对高度 {dz:.2f}m 超出预检高度带 "
+                    f"[{z_min:g}, {z_max:g}]m（安全硬顶 {C.MAX_HEIGHT:g}m）"
                 )
+        return world, heading, z_ground, z_min, z_max
+
+    def reanchor(self, origin):
+        """只在终端手动段调用。整条航线验证通过后才替换 A，失败保留原航线。"""
+        if self.has_progress():
+            raise ValueError("巡逻已暂停，按 T 恢复，或先按 C 取消进度再按 V")
+        est = navigation_estimate(rospy.Time.now())
+        if est is None or est.reset_count != self.reset_count:
+            _land("巡逻定位失效或局部坐标重置")
+        if vnorm(est.velocity) > STILL_SPEED:
+            raise ValueError("请先悬停稳住，再单独按 V")
+        candidate = (tuple(est.position), est.yaw)
+        self._world_route(origin, candidate)
+        self.anchor = candidate
+        return candidate
+
+    def run(self, ctx, lock, *, resume=False):
+        ox, oy, oz = ctx.origin
+        points = self.route["outbound"]
+        try:
+            world, heading, z_ground, z_min, z_max = self._world_route(ctx.origin, self.anchor)
+        except ValueError as exc:
+            raise StepFail(f"{exc}，请降落检查", retry=False) from exc
         _, _, est = self._tick(ctx)
         if resume and self._progress is not None:
             start_wp = self._progress["wp_idx"]
@@ -510,7 +539,7 @@ class PatrolObserve(Step):
             if not settled(est, world[0]):
                 d = vsub(est.position, world[0])
                 raise StepFail(
-                    f"请在起飞点 A 的起飞高度悬停，稳住后再按 T 开始巡逻"
+                    f"请在巡逻 A 点悬停，稳住后再按 T 开始巡逻，或按 V 重设 A"
                     f"（偏离水平 {math.hypot(*d[:2]):.2f}m，高度 {d[2]:+.2f}m，速度 {vnorm(est.velocity):.2f}m/s）"
                 )
             self._stats = self._new_stats()
@@ -527,7 +556,7 @@ class PatrolObserve(Step):
             self._leg(ctx, start, goal, point["id"])
             dx, dy, _ = vsub(goal, world[i - 1])
             if "look_yaw_deg" in point:
-                yaw = self.heading + math.radians(point["look_yaw_deg"])
+                yaw = heading + math.radians(point["look_yaw_deg"])
             else:
                 yaw = math.atan2(dy, dx) if math.hypot(dx, dy) else ctx.yaw_sp
             handoff = self._scan(ctx, goal, point, yaw, start_sector=sector0, reviewed_tracks=reviewed0)

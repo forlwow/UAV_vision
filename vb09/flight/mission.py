@@ -87,6 +87,7 @@ class MissionCtx:
         self.pending_decision = None
         self.pause_reason = ""
         self._patrol_step = None
+        self._anchor_error = ""
         self._manual_paused = False
 
     def set_mission_state(self, state, *, stage=None, pending=None, reason=""):
@@ -99,13 +100,18 @@ class MissionCtx:
         paused_wp = self._patrol_step.paused_waypoint() if (
             self._patrol_step is not None and hasattr(self._patrol_step, "paused_waypoint")
         ) else None
-        telem_put("mission", {
+        status = {
             "state": self.mission_state,
             "stage": self.mission_stage,
             "pending_decision": self.pending_decision,
             "reason": self.pause_reason,
             "paused_waypoint": paused_wp,
-        })
+        }
+        anchor = getattr(self._patrol_step, "anchor", None)
+        if anchor is not None:
+            p, yaw = anchor
+            status["patrol_anchor"] = {"position": _l3(p), "yaw_deg": _f(math.degrees(yaw))}
+        telem_put("mission", status)
 
     def clear_pending_auth(self, *, clear_selection=False, why=""):
         """退出人工确认并清空残留按键/待执行网页选点，防止异常或暂停恢复继承旧授权。"""
@@ -371,6 +377,8 @@ class MissionCtx:
                          "s_est": _f(ds[3]), "v_est": _f(ds[4])}
         g["lvl"] = self.lvl
         g["why"] = self.last_why        # 上一次放弃的原因 (回手动段后网页提示行显示)
+        if self.seg == "manual" and self._anchor_error:
+            g["patrol_anchor_error"] = self._anchor_error
         if self.seg == "manual" and self.pre:
             pr = self.pre
             g["pre"] = {"ok_full": bool(pr["ok_full"]), "v_set": _f(C.DASH_V), "v_room": _f(pr["v_room"]),
@@ -428,6 +436,33 @@ class MissionCtx:
 
     # ---------------- ACQUIRE ----------------
     # ---------------- MANUAL (手动段) ----------------
+    def _reanchor_patrol(self):
+        # 移交后 origin.z 可能已按激光起飞高度对齐。范围校验始终用原始起飞点。
+        origin = (F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z)
+        try:
+            if self.flags != {"v"} or self.move is not None:
+                raise ValueError("请单独按 V 设置巡逻 A，再单独按 T 启动")
+            p, yaw = self._patrol_step.reanchor(origin)
+        except ValueError as exc:
+            self._anchor_error = str(exc)
+            rospy.logwarn(f"[巡逻] 未更改 A 点：{exc}")
+            return False
+        self.clear_pending_auth(clear_selection=True, why="重新设置巡逻 A 点")
+        self.patrol = True
+        if F.site_report is not None:
+            F.site_report["patrol_handed_off"] = False
+        self.origin, self.rear_origin = origin, None
+        self.p_hover, self.z_hold, self.yaw_sp = p, p[2], yaw
+        self.acq = self.locked = self.plan = self.dock = self.track = self.pre = None
+        self.outcome = self.last_why = self._anchor_error = ""
+        self.hold(p)
+        reason = (f"新 A 相对起飞点 ({p[0]-origin[0]:+.2f}, {p[1]-origin[1]:+.2f}, "
+                  f"{p[2]-origin[2]:+.2f}) m，局部航向 {math.degrees(yaw):+.1f}°，航点高度不变")
+        self.set_mission_state("idle", stage="patrol", pending="start_or_switch", reason=reason)
+        telem_put("patrol", {"state": "waiting", "reason": "航点高度不变，按 T 从头巡逻", "next_mode": C.MISSION_MODE})
+        rospy.logwarn(f"[巡逻] {reason}。核对航线后单独按 T 从第一航点开始。")
+        return True
+
     def manual(self, why=""):
         """
         手动段: 键 (机体系 WASD 平移 / R F 升降 / Q E 转向 / 空格悬停),
@@ -437,6 +472,7 @@ class MissionCtx:
         没有终端键盘 → 直接返回 (= 老行为: 起飞后马上找环)。
         """
         self.back_ok = False
+        self._anchor_error = ""
         F.dash_tilt_on[0] = False
         set_phase("gate", vel=C.GATE_PRE_VEL_LIM)
         has_paused_patrol = bool(
@@ -483,6 +519,8 @@ class MissionCtx:
         else:
             rospy.logwarn(f"[gate] ★ 手动段: W前 S后 A左 D右 | R升 F降 | Q左转 E右转 | 空格悬停 | "
                           f"T = 开始找环规划 | C = 清除选点 | {landing_keys}")
+        if self._patrol_step is not None:
+            rospy.logwarn("[巡逻] V = 用当前位置和机头方向设置新 A（有暂停进度先按 C），再按 T 从头巡逻")
         if self.patrol and self.n_try == 0 and not why and not has_paused_patrol:
             tx, ty, tz = self.origin[0], self.origin[1], self.z_hold
         else:
@@ -495,6 +533,15 @@ class MissionCtx:
         action = "start"
         while True:
             now = rospy.Time.now().to_sec()
+            if 'v' in self.flags and self._patrol_step is not None:
+                # V 不放行。同批 T/N/移动键不能启动、切模式或改变新 A。
+                t_key = now
+                if self._reanchor_patrol():
+                    tx, ty, tz = self.p_hover
+                    yaw = self.yaw_sp
+                    start_label = "从新 A 点开始巡逻"
+                self.flags, self.move = set(), None
+                vbx = vby = vz = yr = 0.0
             if 't' in self.flags:
                 action = "resume" if has_paused_patrol else "start"
                 rospy.logwarn(f"[gate] ★ T → {start_label}")
@@ -504,6 +551,7 @@ class MissionCtx:
                 rospy.logwarn(f"[gate] ★ N → 结束巡逻，以当前位置直接进入{mode_label}模式")
                 break
             if 'c' in self.flags:
+                self._anchor_error = ""
                 if has_paused_patrol:
                     self._patrol_step.reset_progress()
                     has_paused_patrol = False
@@ -515,7 +563,7 @@ class MissionCtx:
                     telem_put("patrol", {"state": "cancelled", "reason": "操作员取消原巡逻进度",
                                          "next_mode": C.MISSION_MODE})
                     rospy.logwarn(f"[gate] ★ C → 已取消原巡逻进度并清除旧授权。"
-                                  f"可按 N 直接进入{mode_label}、回 A 后按 T 重新巡逻，或按 J 正常降落。")
+                                  f"可按 V 重设 A、回 A 后按 T 重新巡逻、按 N 直接进入{mode_label}，或按 J 正常降落。")
                 elif not self.patrol and getattr(F.gate_in, "tracked", False):
                     self.clear_pending_auth(clear_selection=True, why="手动清除旧选点")
                     self.set_mission_state("cancelled", stage=C.MISSION_MODE, pending="start_or_land",
@@ -569,7 +617,7 @@ class MissionCtx:
                 if has_paused_patrol:
                     seen = f"巡逻已暂停于 {paused_wp}（T 恢复 / N 切{mode_label} / C 取消）"
                 elif self.patrol:
-                    seen = f"巡逻待启动（A 点悬停按 T 开始，或按 N 直接进入{mode_label}）"
+                    seen = f"巡逻待启动（V 重设 A / A 点悬停按 T 开始 / N 直接进入{mode_label}）"
                 elif lv is not None and now - lv["recv"] < 1.0:
                     dc = math.hypot(lv["c"][0] - pn[0], lv["c"][1] - pn[1])
                     if _ms.uses(C.MISSION_MODE, "dash"):        # 2026-11-06: 起跑提示只对冲刺类模式

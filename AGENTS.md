@@ -7,6 +7,7 @@
 | 需要了解 | 阅读入口 |
 | --- | --- |
 | 比赛要求、设备现状、用户偏好、已知问题和下一步 | [项目记忆](docs/PROJECT_MEMORY.md) |
+| 巡逻暂停续飞、V 重设 A 与移交后从头巡逻 | [操作与验证](docs/validation/2026-12-16-patrol-anchor.md) · [伪终端仿真](tools/patrol_reanchor_sim.py) |
 | 停靠后跟随移动红点、遮挡和三维位置误差 | [跟随设置与仿真](docs/validation/2026-12-16-dock-follow.md) |
 | J 正常降落、L 请求 PX4 紧急降落与连发回归 | [双键操作与验证](docs/validation/2026-12-16-landing-keys.md) |
 | 已知问题 [#31](https://github.com/forlwow/UAV_vision/issues/31) · 冲刺 G/Y 积压与长按连发 | [复现与验收标准](docs/validation/2026-12-15-confirm-landing.md) · [按键诊断](docs/validation/commit_key_repeat.py) |

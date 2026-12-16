@@ -120,6 +120,11 @@ class PatrolLiveTest(unittest.TestCase):
             keys.end_review()
             os.write(writer_fd, b"st")
             self.assertEqual(keys.poll()[:2], ("s", {"t"}))
+            os.write(writer_fd, b"VvPpIBOU")
+            self.assertEqual(keys.poll()[:2], (None, {"v"}))
+            keys.begin_review()
+            os.write(writer_fd, b"v\n")
+            self.assertEqual(keys.poll()[:2], (None, {"review_invalid:v"}))
         finally:
             os.close(writer_fd)
             os.close(reader_fd)
@@ -744,6 +749,102 @@ class PatrolLiveTest(unittest.TestCase):
         self.assertEqual(chosen, 3)
         self.assertEqual(flag_seq, [])
         self.assertEqual(ctx.gate_in.selected, [({"mode": "track", "trk_id": 3}, "巡逻终端确认")])
+
+    def test_reanchor_rotates_waypoints_and_look_preserving_laser_height_and_resume(self):
+        from vb09.flight.steps.base import StepBack
+        route = dict(speed_mps=1., turn_rate_deg_s=30., height_range_m=[.5, 3.5], outbound=[
+            dict(id="A", x_m=0., y_m=0., z_m=1.5),
+            dict(id="P1", x_m=3., y_m=0., z_m=1.5, look_yaw_deg=45, scan_step_deg=90),
+            dict(id="P2", x_m=3., y_m=3., z_m=1.7, scan_step_deg=90)])
+        step = patrol_step.PatrolObserve(route, 4, heading=-.3, takeoff_z=11.75)
+        ctx = _FakeCtx((10., 20., 10.), _StepClock(), None)
+        est = Estimate((12., 21., 12.4), (0., 0., 0.), math.pi / 2, 0., True, 4)
+        with patch.object(patrol_step, "navigation_estimate", return_value=est), \
+                patch.object(step, "_leg") as leg, patch.object(step, "_scan") as scan, \
+                patch.object(patrol_step, "telem_put"):
+            step.reanchor(ctx.origin)
+            self.assertFalse(leg.called)
+            scan.side_effect = [StepBack("M"), None, None]
+            with self.assertRaises(StepBack):
+                step.run(ctx, None)
+            # 手动移开并转头，恢复仍前往重设后的 P1，观察朝向也不随手动转动。
+            moved = Estimate((11., 21., 12.), (0., 0., 0.), 0., 0., True, 4)
+            with patch.object(patrol_step, "navigation_estimate", return_value=moved):
+                step.run(ctx, None, resume=True)
+            self.assertEqual(leg.call_args_list[0].args[1:3], (est.position, (12., 24., 11.75)))
+            self.assertEqual(leg.call_args_list[1].args[1:3], (moved.position, (12., 24., 11.75)))
+            self.assertEqual(leg.call_args_list[2].args[2], (9., 24., 11.95))
+            self.assertAlmostEqual(scan.call_args_list[1].args[3], math.radians(135))
+            self.assertAlmostEqual(abs(scan.call_args_list[2].args[3]), math.pi)
+        self.assertEqual(ctx.origin, (10., 20., 10.))
+        self.assertEqual(ctx.outcome, "patrol_complete")
+
+    def test_reanchor_rejects_entire_invalid_route_motion_progress_and_navigation_reset(self):
+        route = dict(speed_mps=1., turn_rate_deg_s=30., xy_limit_m=8., height_range_m=[.5, 3.5],
+                     outbound=[dict(id=k, x_m=x, y_m=y, z_m=1.5) for k, x, y in
+                               (("A", 0, 0), ("P1", 3, 0), ("P2", 3, 3))])
+        step = patrol_step.PatrolObserve(route, 0, 0.)
+        origin = (0., 0., 0.)
+        def reanchor(x=4., z=1.5, speed=0., reset=0):
+            est = Estimate((x, 0., z), (speed, 0., 0.), 0., 0., True, reset)
+            with patch.object(patrol_step, "navigation_estimate", return_value=est):
+                return step.reanchor(origin)
+        with patch.object(C, "GATE_XY_MAX", 8.):
+            good = reanchor()
+            for kwargs, msg in [({"x": 5.}, "P2"), ({"z": 3.6}, "高度带"), ({"speed": .4}, "悬停")]:
+                with self.assertRaisesRegex(ValueError, msg):
+                    reanchor(**kwargs)
+                self.assertEqual(step.anchor, good)
+            step._progress = {"wp_idx": 2, "sector_idx": 2}
+            with self.assertRaisesRegex(ValueError, "先按 C"):
+                reanchor()
+            self.assertEqual(step.paused_waypoint(), "P2")
+            step.reset_progress()
+            with patch.object(patrol_step, "request_land") as land, self.assertRaises(StepFail):
+                reanchor(reset=1)
+            land.assert_called_once()
+            self.assertEqual(step.anchor, good)
+
+    def test_manual_v_requires_separate_t_and_clears_handoff_only_on_success(self):
+        from vb09.flight import mission
+        clock = _StepClock(dt=.05)
+        tele = _valid_telemetry(clock.t, clock.t)
+        step = patrol_step.PatrolObserve(dict(speed_mps=1., turn_rate_deg_s=30.,
+            outbound=[dict(id="A", x_m=0., y_m=0., z_m=1.5),
+                      dict(id="P1", x_m=1., y_m=0., z_m=1.5)]), 0, 0.)
+        gate = Mock(tracked=True)
+        gate.latest_valid.return_value = gate.take_web_select.return_value = None
+        gate.rej_since.return_value = (None, "")
+        with patch.multiple(C, create=True, GATE_PRE_VEL_LIM=1.2, TELEOP_XY_MAX=8., TELEOP_DZ_MAX=3.5), \
+                patch.multiple(F, tele=tele, setpoint=Mock(), gate_in=gate, height=None,
+                            site_report={"patrol_handed_off": True}, sub_mode_ref=["gate"],
+                            INITIAL_X=0., INITIAL_Y=0., INITIAL_Z=0., INITIAL_YAW=.7), \
+                patch.object(rospy.Time, "now", side_effect=clock.now), \
+                patch.object(mission, "telem_put") as publish, patch.object(mission, "set_phase"):
+            run = mission.MissionCtx(1.5)
+            run.keys = Mock()
+            run._patrol_step = step
+            run.origin = (0., 0., .2)
+            run.rear_origin = (3., 1., 1.5)
+            batches = iter([{"v", "t"}, {"v", "n"}, {"v"}, {"t"}])
+            def tick():
+                flags = next(batches)
+                if flags == {"t"}:
+                    self.assertTrue(run.patrol)
+                    self.assertFalse(F.site_report["patrol_handed_off"])
+                    self.assertIsNone(run.rear_origin)
+                    self.assertEqual(run.origin, (0., 0., 0.))
+                else:
+                    self.assertIsNone(step.anchor)
+                    self.assertTrue(F.site_report["patrol_handed_off"])
+                run.flags, run.nkeys = flags, len(flags)
+                return clock.step()
+            run.tick = tick
+            self.assertEqual(run.manual(), "start")
+            self.assertEqual(step.anchor, ((0., 0., 1.5), 0.))
+            self.assertEqual(F.INITIAL_YAW, .7)
+            self.assertEqual(gate.send_select.call_args.args[0], {"mode": "none"})
+            self.assertTrue(any(c.args[1].get("patrol_anchor") for c in publish.call_args_list))
 
     def test_patrol_pause_and_resume_continues_without_returning_to_origin(self):
         from vb09.flight.steps.base import StepBack

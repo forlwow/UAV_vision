@@ -181,7 +181,13 @@ test("hint shows patrol review default track and paused/cancelled mission states
   run("updateHint({phase:'gate',gate:{seg:'manual'},mission:{state:'paused',stage:'patrol',paused_waypoint:'P1'}})");
   assert.match($("#hint-t").textContent, /巡逻已暂停.*P1.*T = 恢复.*N = 结束巡逻/);
   run("updateHint({phase:'gate',gate:{seg:'manual'},mission:{state:'cancelled',stage:'patrol'}})");
-  assert.match($("#hint-t").textContent, /任务已取消/);
+  assert.match($("#hint-t").textContent, /任务已取消.*终端 V.*重设 A/);
+  run("updateHint({phase:'gate',gate:{seg:'manual'},mission:{state:'idle',stage:'patrol',patrol_anchor:{}}})");
+  assert.match($("#hint-t").textContent, /T 从新 A 开始/);
+  run("updateHint({phase:'gate',gate:{seg:'manual',patrol_anchor_error:'P2 超出范围'},mission:{stage:'patrol'}})");
+  assert.match($("#hint-t").textContent, /A 点未更改.*P2 超出范围.*J 正常降落.*L 请求 PX4/);
+  run("updateHint({phase:'gate',gate:{seg:'manual'},mission:{stage:'dock'},patrol:{state:'patrol_handoff'}})");
+  assert.match($("#hint-t").textContent, /终端 V 重设 A 后可按 T 从头巡逻/);
 });
 
 function patrolEditorHarness({width = 400, height = 280, radius = 10} = {}) {
@@ -402,4 +408,6 @@ test("legacy return states are explicitly marked as historical without dropping 
   assert.equal($("#patrol-status").hidden, false);
   assert.match($("#patrol-status").textContent, /原路回收（旧版状态）/);
   assert.match($("#patrol-status").textContent, /P1/);
+  vm.runInContext("renderPatrol({state:'patrol_scan'}, {position:[13,23,11.5],yaw_deg:90}, [10,20,10,0])", sandbox);
+  assert.match($("#patrol-status").textContent, /新 A 相对起飞点 .*3.00, 3.00, 1.50.*90.0°/);
 });
