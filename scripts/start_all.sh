@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/start_all.sh —— 一键拉起 uav tmux 会话的全部机载常驻服务窗口
-# 窗口: main (清理 /geometric_controller + 主指令台) / mavros / vins / bridge / web / tfmini_plus
+# 窗口: main (清理抢设定点的规划/控制栈 + 主指令台) / mavros / vins / bridge / web / tfmini_plus
 # 已存在的窗口一律跳过不做任何操作；各窗口常驻交互 bash，进程退出后不关闭。
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,7 +75,7 @@ uav_wait_ros_master 15 || true
 # 3. 启动 vins
 "$SCRIPT_DIR/start_vins.sh"
 
-# 4. 启动 main 主窗口（清理 /geometric_controller 并停留为操作终端）
+# 4. 启动 main 主窗口（清理抢设定点的规划/控制栈并停留为操作终端）
 "$SCRIPT_DIR/start_main.sh"
 
 # 5. 启动图传桥与网页监控

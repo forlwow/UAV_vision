@@ -6,3 +6,4 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 reliable_slant_min_m: 0.05
 control_limits_m: [0.05, 12.0]
 ground_slant_limits_m: [0.05, 0.20]
+max_sample_age_s: 0.35   # 断流容忍（原默认 0.2；CPU 卡顿 ~0.25 s 会误报 stale）

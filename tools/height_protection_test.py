@@ -74,7 +74,9 @@ class PolicyTest(unittest.TestCase):
 
     def test_upper_anticipates_velocity_and_lower_can_recover(self):
         p = self.policy(agl_min_enable="启用")
-        d = self.tick(p, 0, 2.33, vz=0.5)
+        # 只用激光变化率做预测（PX4 vz 会被气压计吹偏）：需要两次观测给出上升趋势
+        self.tick(p, 0, 2.15)
+        d = self.tick(p, 0.4, 2.33)
         self.assertLess(d.vz, 0)
         p = self.policy(agl_min_enable="启用")
         self.assertEqual(self.tick(p, 0, 0.72).state, "pending")
@@ -123,7 +125,9 @@ class PolicyTest(unittest.TestCase):
         self.assertFalse(p.restart())
 
     def test_range_plateau_during_reported_climb_latches(self):
-        p = self.policy(agl_takeoff="激光辅助")
+        # 激光辅助起飞的「卡住」判定改成 1.5 s 内激光不涨（见下方 laser 用例）；
+        # 这里保留 PX4 局部 Z 起飞下的旧判定：PX4 报上升而激光平台 → takeoff_range_stalled。
+        p = self.policy(agl_takeoff="局部 Z")
         for i in range(15):
             decision = self.tick(p, i * .06, .24, phase="takeoff", z=0, vz=.34)
         self.assertEqual(decision.reason, "takeoff_range_stalled")
@@ -212,6 +216,17 @@ class PolicyTest(unittest.TestCase):
                 self.assertEqual(d.reason, "takeoff_range_stalled")
                 self.assertLess(z - .30, .16)
 
+    def test_laser_takeoff_range_stall_after_liftoff_faults(self):
+        # 激光辅助起飞：离地后还在命令爬升，但激光高度 1.5 s 不涨 → 测距卡住。
+        p = self.policy(agl_takeoff="激光辅助")
+        for t, h in ((0.0, .24), (0.6, .34), (1.0, .44)):
+            self.assertEqual(self.tick(p, t, h, phase="takeoff", z=h - .24).state, "laser_takeoff")
+        self.assertTrue(p.takeoff_lifted)
+        for t in (1.2, 1.5, 1.8, 2.1, 2.5, 2.9, 3.2):
+            d = self.tick(p, t, .44, phase="takeoff", z=.20)
+        self.assertEqual(d.reason, "takeoff_range_stalled")
+        self.assertTrue(p.decision.blocks_mission)
+
     def test_low_speed_takeoff_detects_reversal_from_mid_climb_peak(self):
         p = self.policy(agl_takeoff="激光辅助", agl_takeoff_vz_max=.08)
         for t, z in ((0, 0), (1.5, .12), (1.7, .136), (3.75, .30)):
@@ -221,18 +236,16 @@ class PolicyTest(unittest.TestCase):
         d = self.tick(p, 4.2, .43, phase="takeoff", z=.19)
         self.assertEqual(d.reason, "height_motion_reversed")
 
-    def test_takeoff_disagreement_recovers_briefly_but_sustained_disagreement_faults(self):
+    def test_laser_takeoff_ignores_px4_z_drift(self):
+        # 激光辅助起飞只看激光：PX4 局部 Z 被桨叶下洗 / 气压计吹偏（涨得比激光快）
+        # 不应再触发 height_motion_disagrees；到位也只看激光高度稳定（+ 倾角）。
         p = self.policy(agl_takeoff="激光辅助")
-        for t, height, z in ((0, .24, 0), (.5, .44, .20), (.75, .49, .25),
-                             (1.0, .54, .57), (1.1, .60, .59), (1.2, .65, .69)):
-            self.assertEqual(self.tick(p, t, height, phase="takeoff", z=z).state, "laser_takeoff")
-        self.assertEqual(self.tick(p, 1.45, .68, phase="takeoff", z=.72).reason, "height_motion_disagrees")
-        fault = HeightFault(p.decision.reason, p.motion_fault_details)
-        message = fault.terminal_message()
-        self.assertIn("飞控在局部坐标系中估算的竖直位置", message)
-        self.assertIn("下视激光测距的离地高度比本段起点变化 +0.44 m", message)
-        self.assertIn("两路高度变化之差连续超过判定门限 0.25 s", message)
-        self.assertIn("已确认离地", message)
+        for t, height, z in ((0.0, .24, 0), (0.6, .34, .40), (1.0, .44, .80),
+                             (2.0, 1.00, 2.60), (5.0, 1.74, 5.00), (5.6, 1.74, 5.20)):
+            d = self.tick(p, t, height, phase="takeoff", z=z)
+            self.assertEqual(d.state, "laser_takeoff" if t < 5.6 else "takeoff_reached")
+        self.assertNotEqual(p.decision.reason, "height_motion_disagrees")
+        self.assertEqual(p.takeoff_z, 5.20)   # 起飞后 z 保持仍用 PX4 局部 Z（设定点坐标系）
 
     def test_takeoff_climb_deadline_remains_bounded(self):
         p = self.policy(agl_takeoff="激光辅助")
@@ -244,7 +257,9 @@ class PolicyTest(unittest.TestCase):
 
     def test_laser_descent_brakes_before_handoff_and_delegates_above_range(self):
         p = self.policy(agl_landing="激光辅助")
-        d = self.tick(p, 0, .51, phase="descend", z=.27, vz=-.4)
+        # 只用激光变化率估下降速度（PX4 vz 会被气压计吹偏）：两次观测给出下降趋势
+        self.tick(p, 0, .65, phase="descend", z=.41)
+        d = self.tick(p, 0.4, .51, phase="descend", z=.27)
         self.assertEqual((d.state, d.vz), ("land_settling", 0.0))
         p = self.policy(agl_landing="激光辅助")
         obs = replace(observation(0, 6.0), valid=False, reason="above_calibrated_range")
@@ -307,8 +322,8 @@ class PolicyTest(unittest.TestCase):
         self.tick(p2, 0.4, 1.04, phase="takeoff", z=0.80)
         self.assertEqual(self.tick(p2, 0.7, 0.89, phase="takeoff", z=0.65).reason, "height_motion_reversed")
 
-        # 激光卡死而局部 Z 上升应触发高度不一致
-        p3 = self.policy(agl_takeoff="激光辅助")
+        # 激光卡死而局部 Z 上升：局部 Z 起飞仍触发高度不一致（激光辅助起飞不再用 PX4 Z 判故障）
+        p3 = self.policy(agl_takeoff="局部 Z")
         self.tick(p3, 0.0, 0.24, phase="takeoff", z=0.0)
         self.assertEqual(self.tick(p3, 0.5, 0.24, phase="takeoff", z=0.35).reason, "height_motion_disagrees")
 

@@ -470,7 +470,9 @@ class HeightControl:
                     reference = self._observe_bootstrap()
                 decision = self.policy.update(time.monotonic(), phase, segment, obs, estimate, reference)
             if (decision.vz is not None and decision.vz > 0.0
+                    and not (phase == "takeoff" and self.config.laser_takeoff)
                     and estimate.position[2] >= local_ceiling - self.config.agl_margin_m):
+                # 激光辅助起飞只用激光高度，PX4 局部 Z 被气压计吹偏时不能再拿它封顶。
                 decision = self.policy.fault("local_z_ceiling_margin")
             if decision.state == "fault" and self._handoff is None:
                 self._handoff = {"state": "requested", "reason": decision.reason}
