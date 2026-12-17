@@ -14,6 +14,7 @@ from vb09.flight import config as C
 from vb09.flight.devices import height_velocity_msg
 from vb09.flight.height_config import PX4_HEIGHT_SOURCES
 from vb09.flight.height_policy import HeightPolicy
+from vb09.flight.laser_hold import LaserHold, matches_segment
 from vb09.perception.ground_clearance import GroundClearanceObservation, range_in_window_m
 from vb09.perception.tfmini_plus import HARDWARE_MIN_DISTANCE_CM
 
@@ -208,6 +209,8 @@ class HeightControl:
         self.effective = None
         self.latest = None
         self.records = deque(maxlen=8192)
+        self.laser = LaserHold(config)
+        self.laser_released = False
 
     def observe(self, *, allow_ground_baseline=False):
         if self.read_ground_clearance is None:
@@ -254,7 +257,7 @@ class HeightControl:
 
     def _check_preflight(self, vals):
         c = self.config
-        if not c.active:
+        if not c.requires_range:
             self.records.append({
                 "event": "preflight", "stamp": _finite(rospy.Time.now().to_sec()),
                 "config": asdict(c), "px4_preflight": dict(self.px4),
@@ -295,7 +298,7 @@ class HeightControl:
         if c.laser_landing and not lo + 0.15 <= c.agl_land_handoff_m < hi - 0.10:
             raise HeightFault("降落交接净空须高于近距盲区至少 0.15 m，并留有远端测距余量")
         time_warn = c.takeoff_time_warning(C.TAKEOFF_HEIGHT, C.TAKEOFF_REACH_S, self.takeoff_climb_timeout)
-        if time_warn:
+        if c.active and time_warn:
             rospy.logwarn(f"    ⚠️ {time_warn}")
 
         ground_slant = self.ground_slant_limits
@@ -303,6 +306,8 @@ class HeightControl:
             raise HeightFault("主动离地控制需要静置实测的 ground_slant_limits_m")
         boot = None
         if ground_slant[0] < self.reliable_slant_min:
+            if not c.active:
+                raise HeightFault("分段激光主高度需要有效的静置测距基准")
             if self.bootstrap is None:
                 raise HeightFault("静置距离进入近端盲区，自动离地需已验证的独立近距参考")
             boot = self.bootstrap.config
@@ -339,7 +344,7 @@ class HeightControl:
                         target = baseline + C.TAKEOFF_HEIGHT
                         if ((boot is not None and not baseline + boot.agreement_m < boot.max_clearance_m < target)
                                 or not c.takeoff_fits_clearance(C.TAKEOFF_HEIGHT, hi, baseline_m=baseline)
-                                or not C.TAKEOFF_HEIGHT + c.agl_margin_m < C.MAX_HEIGHT):
+                                or not C.TAKEOFF_HEIGHT + c.agl_margin_m < C.MAX_HEIGHT) and c.active:
                             raise HeightFault("起飞面或激光起飞目标超出装机净空限值或局部 Z 硬顶")
                         self.policy.initialize(estimate, baseline, ground_slant_limits=ground_slant,
                                                bootstrap=boot, sensor_floor=lo,
@@ -450,10 +455,24 @@ class HeightControl:
                                  "position": estimate.position, "yaw": estimate.yaw})
             return True
 
+    def laser_status(self):
+        with self._lock:
+            return self.laser.snapshot()
+
+    def release_laser(self, setpoint, estimate):
+        with self._lock:
+            self.laser_released = True
+            self.laser.leave()
+            setpoint.set_zhold_mode(*estimate.position, estimate.yaw)
+
     def publish(self, pub, setpoint, phase, segment, takeover, land_requested, local_ceiling):
         with self._lock:
-            requested, mode = setpoint.build_msg(with_mode=True)
-            passive = not self.config.active
+            ref = None
+            if self.config.agl_primary != "关闭":
+                requested, mode, ref = setpoint.build_msg(with_reference=True)
+            else:
+                requested, mode = setpoint.build_msg(with_mode=True)
+            passive = not self.config.requires_range
             if passive:
                 pub.publish(requested)
             estimate = self.estimate(requested.header.stamp)
@@ -461,7 +480,7 @@ class HeightControl:
             checking_ground = phase == "takeoff" and not self.policy.takeoff_lifted
             obs = self.observe(allow_ground_baseline=checking_ground)
             reference = None
-            if not passive and land_requested and phase in ("takeoff", "descend") and self._handoff is None:
+            if self.config.active and land_requested and phase in ("takeoff", "descend") and self._handoff is None:
                 self._handoff = {"state": "requested", "reason": "land_requested"}
             if self._handoff is not None:
                 decision = self.policy.decision
@@ -469,6 +488,22 @@ class HeightControl:
                 if phase == "takeoff" and self.policy.bootstrap_pending:
                     reference = self._observe_bootstrap()
                 decision = self.policy.update(time.monotonic(), phase, segment, obs, estimate, reference)
+            laser_vz = None
+            if (ref and phase == "gate" and not self.laser_released and not self._handoff
+                    and not land_requested and not takeover and decision.vz is None
+                    and matches_segment(ref[0], segment)
+                    and self.config.primary_for("patrol" if ref[0] == "check" else ref[0])):
+                if not estimate.valid or estimate.reset_count != self.policy.reset_count:
+                    decision = self.policy.fault("estimate_invalid" if not estimate.valid else "suspected_local_reset")
+                else:
+                    laser_vz = self.laser.update(time.monotonic(), ref, requested.position.z,
+                                                 self.policy.baseline, obs, estimate, self.limits)
+                    if laser_vz > 0 and estimate.position[2] >= local_ceiling - self.config.agl_margin_m:
+                        decision = self.policy.fault("local_z_ceiling_margin")
+                    if self.laser.fault and self.config.agl_loss == "请求 PX4 降落":
+                        decision = self.policy.fault("激光主高度失效：" + self.laser.fault)
+            else:
+                self.laser.leave()
             if (decision.vz is not None and decision.vz > 0.0
                     and estimate.position[2] >= local_ceiling - self.config.agl_margin_m):
                 decision = self.policy.fault("local_z_ceiling_margin")
@@ -476,7 +511,7 @@ class HeightControl:
                 self._handoff = {"state": "requested", "reason": decision.reason}
             request_packet = _packet(requested, mode)
             msg = requested
-            if ((self.config.active and takeover)
+            if ((self.config.requires_range and takeover)
                     or (self._handoff and self._handoff["state"] in ("confirmed", "pilot_takeover"))):
                 msg = None
             elif self._handoff or decision.vz is not None:
@@ -491,6 +526,24 @@ class HeightControl:
                     vz = 0.0 if self._handoff or land_requested else decision.vz
                     msg = height_velocity_msg(requested, anchor, vz)
                     mode = "XY_HOLD_VZ"
+            elif laser_vz is not None:
+                # 保留航段 XY 位置、速度前馈和偏航。绝不能复用固定 XY 的起降指令。
+                msg.type_mask = (msg.type_mask | PositionTarget.IGNORE_PZ) & ~PositionTarget.IGNORE_VZ
+                msg.position.z, msg.velocity.z = 0., laser_vz
+                mode = "LASER_VZ"
+                if self.laser.fault:
+                    if self._anchor is None:
+                        self._anchor = (*estimate.position[:2], estimate.yaw)
+                    msg = height_velocity_msg(requested, self._anchor, 0.)
+                    mode = "XY_HOLD_VZ"
+                else:
+                    self._anchor = None
+            elif ref and phase == "gate" and estimate.valid:
+                # 切段期间如读到上个阶段的标记，不可将航线名义 Z 当成当前局部高度。
+                msg.position.z = estimate.position[2]
+                if land_requested:
+                    msg = height_velocity_msg(requested, (*estimate.position[:2], estimate.yaw), 0.)
+                    mode = "XY_HOLD_VZ"
             else:
                 self._anchor = None
             if msg is not None and not passive:
@@ -502,6 +555,8 @@ class HeightControl:
                            "handoff": self._handoff, "requested": request_packet, "effective": self.effective}
             if reference is not None:
                 self.latest["bootstrap_reference"] = asdict(reference)
+            if self.config.agl_primary != "关闭":
+                self.latest["laser_hold"] = self.laser.snapshot()
             if decision.state == "fault" and self.policy.motion_fault_details is not None:
                 self.latest["height_comparison"] = self.policy.motion_fault_details
             self.records.append(self.latest)

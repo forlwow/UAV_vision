@@ -99,8 +99,10 @@ def main():
     except Exception as e:
         rospy.logwarn(f'离地观测配置或订阅失败: {e}')
         read_ground_clearance = None
-    height_config = HeightConfig.from_knobs((F.site_report or {}).get("knobs", {}))
-    if height_config.active or height_config.agl_mode == "只记录" or read_ground_clearance is not None:
+    report = F.site_report or {}
+    effective_height = (report.get("derived") or {}).get("height_protection")
+    height_config = HeightConfig.from_knobs(effective_height or report.get("knobs", {}))
+    if height_config.requires_range or height_config.agl_mode == "只记录" or read_ground_clearance is not None:
         F.height = HeightControl(height_config, read_ground_clearance, F.tele.height_estimate)
     threading.Thread(target=telemetry_loop, args=(telem_pub, read_ground_clearance), daemon=True).start()
     publish_config(config_pub)

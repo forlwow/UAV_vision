@@ -20,7 +20,7 @@ from vb09.flight.ctx import _f, check_abort, request_abort, request_land, set_ph
 from vb09.flight.log import gate_queue
 from vb09.flight.steps.base import StepBack, StepFail
 from vb09.flight.devices import KeyReader, clamp, tilt_deg_from_quat, wrap_pi
-from vb09.flight.height_control import RestartMission
+from vb09.flight.height_control import HeightFault, RestartMission
 from vb09.flight.terminal_output import log_progress
 from vb09.profile.patrol import live_route
 
@@ -92,6 +92,8 @@ class MissionCtx:
         self.manual_deadline = None
         self.commit_prompt = None
         self.hold_deadline = None
+        self.laser_ref = None
+        self.takeoff_datum = z_hold - C.TAKEOFF_HEIGHT
 
     def set_mission_state(self, state, *, stage=None, pending=None, reason=""):
         """统一记录并发布任务生命周期状态：idle / running / paused / cancelled / completed / aborted / takeover。"""
@@ -190,10 +192,34 @@ class MissionCtx:
         return wrap_pi(target - F.tele.yaw_measured())
 
     def hold(self, p):
-        F.setpoint.set_zhold_mode(p[0], p[1], p[2], self.yaw_sp, 0.0, 0.0)
+        self.move_sp(p)
 
     def move_sp(self, p, vx_ff=0.0, vy_ff=0.0):
-        F.setpoint.set_zhold_mode(p[0], p[1], p[2], self.yaw_sp, vx_ff, vy_ff)
+        F.setpoint.set_zhold_mode(p[0], p[1], p[2], self.yaw_sp, vx_ff, vy_ff,
+                                  laser_ref=self.laser_ref)
+
+    def begin_fixed_dock(self):
+        if F.height is not None and F.height.config.primary_for("dock"):
+            self.laser_ref = ("dock", None)
+
+    def laser_status(self):
+        return F.height.laser_status()
+
+    def check_laser(self):
+        h = F.height
+        if h is None or h.config.agl_primary == "关闭" or h.laser_released:
+            return
+        h.decision()
+        fault = h.laser_status()["fault"]
+        if not fault:
+            return
+        est = F.tele.height_estimate(rospy.Time.now())
+        if not est.valid or est.reset_count != h.policy.reset_count or self.keys is None:
+            raise HeightFault("激光主高度失效，无法转手动：" + fault)
+        h.release_laser(F.setpoint, est)
+        self.clear_pending_auth(clear_selection=True, why="激光主高度失效")
+        rospy.logerr(f"[定高] {fault}，转局部 Z 手动，本次禁止自动任务。J 正常降落 / L 紧急降落")
+        raise GateBack("激光主高度失效：" + fault)
 
     def fail(self, why):
         raise GateStop(why)
@@ -308,6 +334,7 @@ class MissionCtx:
         self.last_t = now
         self._poll_operator(dash)
         self.wait_height_protection()
+        self.check_laser()
         try:
             self._telem_and_log(now)
         except Exception as e:
@@ -465,6 +492,8 @@ class MissionCtx:
         self.p_hover, self.z_hold, self.yaw_sp = p, p[2], yaw
         self.acq = self.locked = self.plan = self.dock = self.track = self.pre = None
         self.outcome = self.last_why = self._anchor_error = ""
+        if self.laser_ref is not None:
+            self.laser_ref = ("manual", p[2] - self._patrol_step.anchor_clearance + F.height.policy.baseline)
         self.hold(p)
         reason = (f"新 A 相对起飞点 ({p[0]-origin[0]:+.2f}, {p[1]-origin[1]:+.2f}, "
                   f"{p[2]-origin[2]:+.2f}) m，局部航向 {math.degrees(yaw):+.1f}°，航点高度不变")
@@ -499,7 +528,10 @@ class MissionCtx:
                   else "按 T 开始找环/规划")
         self.set_seg("manual", why or prompt)
         self.clear_pending_auth(clear_selection=False)
-        if has_paused_patrol:
+        manual_only = F.height is not None and F.height.laser_released
+        if manual_only:
+            self.set_mission_state("aborted", pending="manual_or_land", reason=why)
+        elif has_paused_patrol:
             self.set_mission_state("paused", stage="patrol", pending="resume_switch_or_cancel",
                                    reason=why or f"已暂停于 {paused_wp}")
             telem_put("patrol", {"state": "paused", "waypoint_id": paused_wp,
@@ -520,7 +552,9 @@ class MissionCtx:
             rospy.logwarn(f"[gate] ── 手动段: {why}")
         landing_mode = F.height.config.agl_landing if F.height is not None else "局部 Z"
         landing_keys = f"J = 正常降落（{landing_mode}） | L = 请求 PX4 紧急降落 | X = 停桨"
-        if has_paused_patrol:
+        if manual_only:
+            rospy.logwarn(f"[gate] 激光失效，仅限局部 Z 手动 WASD / RF / QE / 空格悬停 | {landing_keys}")
+        elif has_paused_patrol:
             rospy.logwarn(f"[gate] ★ 手动段（巡逻已暂停于 {paused_wp}）: W前 S后 A左 D右 | R升 F降 | Q左转 E右转 | 空格悬停 | "
                           f"T = 恢复原巡逻 | N = 结束巡逻进入{mode_label} | C = 取消巡逻进度 | {landing_keys}")
         elif self.patrol:
@@ -529,7 +563,7 @@ class MissionCtx:
         else:
             rospy.logwarn(f"[gate] ★ 手动段: W前 S后 A左 D右 | R升 F降 | Q左转 E右转 | 空格悬停 | "
                           f"T = 开始找环规划 | C = 清除选点 | {landing_keys}")
-        if self._patrol_step is not None:
+        if self._patrol_step is not None and not manual_only:
             rospy.logwarn("[巡逻] V = 用当前位置和机头方向设置新 A（有暂停进度先按 C），再按 T 从头巡逻")
         if self.patrol and self.n_try == 0 and not why and not has_paused_patrol:
             tx, ty, tz = self.origin[0], self.origin[1], self.z_hold
@@ -541,8 +575,15 @@ class MissionCtx:
         t_key = t0
         dt = 0.0
         action = "start"
+        if F.height is not None and F.height.config.primary_for("manual") and not manual_only:
+            self.laser_ref = ("manual", self.takeoff_datum if not why and self.n_try == 0 else None)
+            if self.laser_ref[1] is not None:
+                tz = self.z_hold
         while True:
             now = rospy.Time.now().to_sec()
+            if manual_only and self.flags.intersection({"t", "n", "v", "c"}):
+                rospy.logwarn("[定高] 激光失效，本次仅允许手动和降落")
+                self.flags = set()
             if 'v' in self.flags and self._patrol_step is not None:
                 # V 不放行。同批 T/N/移动键不能启动、切模式或改变新 A。
                 t_key = now
@@ -617,15 +658,28 @@ class MissionCtx:
             if r > C.TELEOP_XY_MAX:
                 tx, ty = F.INITIAL_X + ddx * C.TELEOP_XY_MAX / r, F.INITIAL_Y + ddy * C.TELEOP_XY_MAX / r
                 vx = vy = 0.0
-            tz = self.origin[2] + clamp(tz + vz * dt - self.origin[2], C.TELEOP_DZ_MIN, C.TELEOP_DZ_MAX)
+            datum = self.origin[2]
+            if self.laser_ref is not None:
+                cap = F.height.config.agl_cruise_vz
+                vz = clamp(vz, -cap, cap)
+                # 重新接入时按一次性标定的离地基准限幅，避免局部 Z 漂移挪动手动高度带。
+                datum = self.laser_ref[1]
+                if datum is None:
+                    status = self.laser_status()
+                    if status["stage"] == "manual":
+                        datum = status["datum_z"]
+            if datum is not None:
+                tz = datum + clamp(tz + vz * dt - datum, C.TELEOP_DZ_MIN, C.TELEOP_DZ_MAX)
             self.yaw_sp = yaw
-            F.setpoint.set_zhold_mode(tx, ty, tz, yaw, vx, vy)
+            self.move_sp((tx, ty, tz), vx, vy)
             if now - self.t_log > 1.0:
                 self.t_log = now
                 pn = self.pos()
                 lv = F.gate_in.latest_valid()
                 self._rej_snap, rtxt = F.gate_in.rej_since(getattr(self, "_rej_snap", None))
-                if has_paused_patrol:
+                if manual_only:
+                    seen = "激光失效，仅限局部 Z 手动和降落"
+                elif has_paused_patrol:
                     seen = f"巡逻已暂停于 {paused_wp}（T 恢复 / N 切{mode_label} / C 取消）"
                 elif self.patrol:
                     seen = f"巡逻待启动（V 重设 A / A 点悬停按 T 开始 / N 直接进入{mode_label}）"
@@ -646,6 +700,10 @@ class MissionCtx:
                              f"{pn[2]-F.INITIAL_Z:+.2f}) yaw={math.degrees(yaw):+.0f}°  {seen}  "
                              f"(无按键 {idle:.0f}s / {C.GATE_MANUAL_TIMEOUT:.0f}s)")
             dt = self.tick()
+        self.check_laser()
+        if self.laser_ref is not None:
+            tz = self.pos()[2]
+            self.laser_ref = None
         F.setpoint.set_zhold_mode(tx, ty, tz, yaw, 0.0, 0.0)
         return action
 
@@ -771,6 +829,7 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
     try:
         while True:
             try:
+                run.laser_ref = None
                 action = "start"
                 if manual_on:
                     action = run.manual(why_manual) or "start"
@@ -801,6 +860,9 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
                     )
                     handoff = (patrol_step.run(run, None, resume=True) if resume_patrol
                                else patrol_step.run(run, None))
+                    run.check_laser()
+                    laser_patrol = run.laser_ref is not None
+                    run.laser_ref = None
                     if handoff is None:
                         run.set_mission_state("completed", stage="patrol", reason="巡逻完成，终点原地降落")
                         break
@@ -809,6 +871,8 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
                     if F.site_report is not None:
                         F.site_report["patrol_handed_off"] = True
                     goal = tuple(handoff["goal"])
+                    if laser_patrol:
+                        goal = (*goal[:2], run.pos()[2])
                     run.p_hover = goal
                     run.z_hold = goal[2]
                     run.rear_origin = goal
@@ -821,6 +885,8 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
                 for step in steps:
                     run.enter(step)
                     lock = step.run(run, lock)
+                    run.check_laser()
+                    run.laser_ref = None
                 if run._again is not None and can_retry:
                     manual_on = True
                     run._manual_paused = False
@@ -829,6 +895,7 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
                 run.set_mission_state("completed", stage=C.MISSION_MODE, reason=run.outcome or "completed")
                 break
             except _ManualLanding:
+                run.laser_ref = None
                 # 不走重试、任务收尾等待或故障 LAND。就地消除手动速度前馈，
                 # runner 在进入 descend 前仍会检查急停、接管和异步 LAND。
                 p = run.pos()
@@ -855,6 +922,7 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
                 run.set_seg("replan", "离地保护恢复")
                 continue
             except GateStop as e:
+                run.laser_ref = None
                 back = isinstance(e, GateBack)
                 if (back or (e.retry and can_retry)) and F.takeover[0] is None and not F.land_flag.is_set():
                     run.hold(run.pos())
@@ -862,7 +930,7 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
                     run.clear_pending_auth(clear_selection=False)
                     if back:
                         rospy.logwarn(f"[gate] {e.args[0]} —— 暂停并回手动段")
-                        why_manual = "操作员暂停并回手动段"
+                        why_manual = str(e) if F.height is not None and F.height.laser_released else "操作员暂停并回手动段"
                     else:
                         rospy.logerr(f"[gate] 这一次放弃: {e.args[0]} —— 回手动段 (T 重来 / J 正常降落 / L 紧急降落)")
                         why_manual = f"上一次放弃: {e.args[0]}"

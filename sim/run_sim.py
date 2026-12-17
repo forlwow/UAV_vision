@@ -32,10 +32,11 @@ from std_msgs.msg import String                   # noqa: E402
 
 G = 9.81
 scenario = sys.argv[1] if len(sys.argv) > 1 else "normal"
-dot20_dash = scenario in ("patrol_dot20_dash", "patrol_dot20_side_dash")
+laser_primary = scenario in ("patrol_dot20_laser_dock", "patrol_dot20_laser_dash")
+dot20_dash = scenario in ("patrol_dot20_dash", "patrol_dot20_side_dash", "patrol_dot20_laser_dash")
 dot20_height = scenario == "patrol_dot20_dock_height"
 dot20_follow = scenario in ("patrol_dot20_follow", "patrol_dot20_follow_loss")
-dot20 = dot20_dash or dot20_height or dot20_follow or scenario in ("patrol_dot20_dock", "patrol_dot20_loss")
+dot20 = laser_primary or dot20_dash or dot20_height or dot20_follow or scenario in ("patrol_dot20_dock", "patrol_dot20_loss")
 if dot20:
     import dot20 as fixture
 patrol = dot20 or scenario in ("patrol", "patrol_fast", "patrol_nav_loss", "patrol_land", "patrol_handoff_dock", "patrol_pause_resume")
@@ -50,7 +51,7 @@ LAND_KEYS = {
     "takeoff_l": ("lll",), "dash_l": ("ll",),
 }
 manual_land = scenario in LAND_KEYS
-height_active = dot20_height or height_local or scenario in (
+height_active = laser_primary or dot20_height or height_local or scenario in (
     "dock_height", "dock_height_blind", "dock_height_land_refused") or (
     manual_land and "_height_" in scenario)
 if dot20 or height_active or manual_land:
@@ -85,7 +86,7 @@ if scenario == "oblique":
     N = unit([-1.0, -0.6, 0.0])            # 斜 31°: 进入方向会被限到 20°
 if dot20:
     C = fixture.CENTER.tolist()
-    face_yaw = {"patrol_dot20_dash": 70, "patrol_dot20_side_dash": 115}.get(scenario, 25)
+    face_yaw = {"patrol_dot20_dash": 70, "patrol_dot20_laser_dash": 70, "patrol_dot20_side_dash": 115}.get(scenario, 25)
     N = (-fixture.direction(face_yaw)).tolist()
 d_ = [-N[0], -N[1], -N[2]]                 # 靶面轴: right = normalize(d × z), up = right × d
 RIGHT = unit([d_[1], -d_[0], 0.0])
@@ -115,7 +116,9 @@ with open(os.path.join(sites, "sim.conf"), "w") as f:
         f.write("mode=停靠\ndock_hold=12\ndock_follow=跟随红点\n")
     elif scenario.startswith("dock") or patrol:
         f.write("mode=停靠\ndock_hold=6\n")          # 停靠: 字符串旋钮只能写在档案里
-    if height_active:
+    if laser_primary:
+        f.write("agl_primary=全局\nagl_surface=短草地\n")
+    elif height_active:
         f.write("agl_mode=启用\nagl_min_enable=启用\nagl_max_enable=启用\nagl_takeoff=激光辅助\n")
         if not height_local:
             f.write("agl_landing=激光辅助\n")
@@ -126,6 +129,8 @@ with open(os.path.join(sites, "sim.conf"), "w") as f:
             plan = dict(version=1, heading_reference="takeoff_heading", speed_mps=0.5,
                         turn_rate_deg_s=25, scan_step_deg=45, dwell_s=1.5,
                         waypoints=[dict(id="P1", x_m=1.2, y_m=0., z_m=1.5)])
+            if laser_primary and not dot20_dash:
+                plan["waypoints"][0]["z_m"] = 1.70
         elif scenario == "patrol_fast":
             plan = dict(version=1, heading_reference="takeoff_heading", speed_mps=2.0,
                         turn_rate_deg_s=45, scan_step_deg=90, dwell_s=0.5,
@@ -541,6 +546,8 @@ if height_active:
 
     def simulated_clearance():
         clearance = ground_clearance + veh.p[2]
+        if laser_primary and F.sub_mode_ref[0] in ("commit", "dash", "brake"):
+            clearance = .30  # 纸张/下沿进入下视光路，不能改写轨迹。
         slant = clearance - sensor_offset
         if height_blind and slant < .10:
             # 注入会通过协议门限的盲区假值。
@@ -674,6 +681,19 @@ if height_active:
     print("高度状态 %s · AUTO.LAND 请求次数 %d · 交接 %s" %
           (", ".join(sorted(states)), veh.land_requests, F.landing_handoff[0]))
     assert {"laser_takeoff", "takeoff_reached"} <= states
+    if laser_primary:
+        flying = [r for r in height_frames if r["effective"]["mode"] == "LASER_VZ"]
+        stages = {r["laser_hold"]["stage"] for r in flying}
+        assert {"manual", "patrol"} <= stages and ("dock" in stages) == (not dot20_dash), stages
+        assert all(r["effective"]["pz"] is None and r["effective"]["vx"] == r["requested"]["vx"]
+                   and r["effective"]["vy"] == r["requested"]["vy"] for r in flying)
+        assert not any(r["segment"] in ("wait", "align", "commit", "dash", "brake") for r in flying)
+        assert not any(r["laser_hold"]["fault"] for r in height_frames)
+        if not dot20_dash:
+            review = [r["laser_hold"] for r in flying if r["segment"] == "patrol_review"]
+            assert review and abs(review[-1]["filtered_m"] - 1.88) < .07, review[-1:]
+            assert any(r["effective"]["vz"] > .05 for r in flying if r["segment"] == "patrol_transit")
+        print("激光主高度阶段", sorted(stages), "发布帧数", len(flying))
     if manual_land and "l" in batches[0].lower():
         assert "laser_landing" not in states and "land_handoff" not in states
     elif manual_land or dot20_height:

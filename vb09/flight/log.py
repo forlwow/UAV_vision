@@ -681,7 +681,7 @@ def publisher_loop(pub):
                                  F.takeover[0], F.land_flag.is_set(), F.INITIAL_Z + C.MAX_HEIGHT)
         except Exception as e:
             rospy.logerr(f"publisher exception: {e}")
-            if F.height is not None and F.height.config.active:
+            if F.height is not None and F.height.config.requires_range:
                 F.height.fault("publisher_error")
         rate.sleep()
 

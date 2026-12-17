@@ -45,10 +45,50 @@ class HeightConfig:
     agl_vz_max: float = 0.45
     agl_takeoff_vz_max: Optional[float] = None
     takeoff_max_s: Optional[float] = None
+    agl_primary: str = "关闭"
+    agl_surface: str = "硬地"
+    agl_loss: str = "请求 PX4 降落"
+    agl_cruise_vz: float = 0.35
+
+    def __post_init__(self):
+        if self.agl_primary == "全局":
+            object.__setattr__(self, "agl_takeoff", "激光辅助")
+            object.__setattr__(self, "agl_landing", "激光辅助")
 
     @classmethod
     def from_knobs(cls, knobs):
         return cls(**{f.name: knobs[f.name] for f in fields(cls) if f.name in knobs})
+
+    def primary_for(self, stage):
+        return (self.agl_primary == "全局" and stage in ("manual", "patrol", "dock")) or (
+            stage == "patrol" and self.agl_primary in ("仅巡逻", "巡逻和停靠")
+        ) or (stage == "dock" and self.agl_primary in ("仅停靠", "巡逻和停靠"))
+
+    def for_mission(self, patrol, fixed_dock):
+        if self.agl_primary in ("全局", "关闭"):
+            return self
+        p, d = patrol and self.primary_for("patrol"), fixed_dock and self.primary_for("dock")
+        return replace(self, agl_primary="巡逻和停靠" if p and d else "仅巡逻" if p else "仅停靠" if d else "关闭")
+
+    def patrol_range_error(self, route, limits, baseline):
+        if not route or not self.primary_for("patrol"):
+            return None
+        lo, hi = limits
+        if self.agl_mode == "启用":
+            if self.lower is not None:
+                lo = max(lo, self.lower + self.agl_margin_m)
+            if self.upper is not None:
+                hi = min(hi, self.upper - self.agl_margin_m)
+        for point in route["outbound"]:
+            target = point["z_m"] + baseline
+            if not lo < target < hi:
+                return (f"航点 {point['id']} 激光目标净空 {target:.2f} m 超出可用范围 "
+                        f"({lo:.2f}, {hi:.2f}) m，含静置净空 {baseline:.2f} m")
+        return None
+
+    @property
+    def requires_range(self):
+        return self.active or self.agl_primary != "关闭"
 
     @property
     def lower(self):
@@ -138,6 +178,13 @@ def _number(key, label, unit, lo, hi, adv=False):
 
 
 HEIGHT_KNOBS = [
+    dict(_choice("agl_primary", "激光主高度", ["关闭", "全局", "巡逻和停靠", "仅巡逻", "仅停靠"]),
+         help="全局统一启用激光起降、手动定高、巡逻和定点停靠，覆盖下方起降选项。分段选择保留独立起降设置。视觉抵近、移动跟随、冲刺和制动沿用原控制。下次启动生效。"),
+    dict(_choice("agl_surface", "定高地面", ["硬地", "短草地"]),
+         help="仅用于手动、巡逻和定点停靠。硬地 3 帧中值、1.5 cm 死区，短草地 5 帧中值、3 cm 死区。"),
+    dict(_choice("agl_loss", "定高失效处置", ["请求 PX4 降落", "转手动"]),
+         help="持续失效时请求 PX4 降落，或回键盘手动用局部 Z 悬停。无键盘、定位异常、起降与独立净空保护故障仍走原安全流程。"),
+    _number("agl_cruise_vz", "激光定高垂直限速", "m/s", 0.15, 0.60, True),
     _choice("agl_mode", "飞行净空保护", ["关闭", "只记录", "启用"]),
     _choice("agl_min_enable", "飞行净空下限", ["关闭", "启用"]),
     dict(_number("agl_min_m", "最低净空", "m", 0.05, 15.0),

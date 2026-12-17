@@ -38,6 +38,9 @@ def print_config_summary():
     L = rospy.loginfo
     W = rospy.logwarn
     route = live_route(F.site_report)
+    if F.height is not None and F.height.config.agl_primary != "关闭":
+        hc = F.height.config
+        L(f"  激光主高度 {hc.agl_primary} · {hc.agl_surface} · 垂直限速 {hc.agl_cruise_vz:g} m/s · 失效{hc.agl_loss}")
     if route:
         spec = _ms.MODE_SPECS.get(C.MISSION_MODE, {})
         L("=" * 64)
@@ -470,7 +473,7 @@ def preflight(param_get, set_mode, param_pull=None):
     # param/get 一律失败 ("PR: Unknown parameter to get")。以前 COM_OBL_ACT 没看 success,
     # 读失败时 value 是 0 → 被当成"0 = Position"放行。现在先 pull (等缓存就绪) 再读。
     try:
-        active_height = F.height is not None and F.height.config.active
+        active_height = F.height is not None and F.height.config.requires_range
         names = PX4_CHECK_PARAMS + (PX4_HEIGHT_PARAMS if active_height else ())
         optional = PX4_LOG_PARAMS + (PX4_HEIGHT_PARAMS if F.height is not None and not active_height else ())
         vals = read_px4_params(param_get, param_pull, names, optional)
@@ -520,6 +523,10 @@ def preflight(param_get, set_mode, param_pull=None):
     if F.height is not None:
         try:
             F.height.preflight(vals)
+            if patrol and F.height.config.primary_for("patrol"):
+                problem = F.height.config.patrol_range_error(patrol, F.height.limits, F.height.policy.baseline)
+                if problem:
+                    raise HeightFault(problem)
         except HeightFault as e:
             e.diagnostics.setdefault("phase", "preflight")
             est_issues = F.tele.diagnose_estimate(rospy.Time.now())

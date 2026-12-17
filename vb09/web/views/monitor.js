@@ -26,7 +26,7 @@ function renderMonitor() {
   if (t && t.setpoint && nz(t.setpoint.px) && nz(t.setpoint.py)) {
     if ((t.setpoint.mode === "ZHOLD" || t.setpoint.mode === "TRAJ") && nz(t.setpoint.pz)) {
       const r = rel(t.setpoint.px, t.setpoint.py, t.setpoint.pz); sp = r; spz = r[2];
-    } else if (t.setpoint.mode === "XY_HOLD_VZ") {
+    } else if (["XY_HOLD_VZ", "LASER_VZ"].includes(t.setpoint.mode)) {
       const r = rel(t.setpoint.px, t.setpoint.py, 0); sp = [r[0], r[1], null];
     }
   }
@@ -83,7 +83,9 @@ function renderPatrol(p, anchor, takeoff) {
 function _fmtHeightCfg(c) {
   const lower = c.agl_min_enable === "启用" ? `${fx(c.agl_min_m, 2)} m` : "关";
   const upper = c.agl_max_enable === "启用" ? `${fx(c.agl_max_m, 2)} m` : "关";
-  return `${c.agl_mode || "关闭"} · 下限 ${lower} · 上限 ${upper} · 起飞 ${c.agl_takeoff || "局部 Z"} · 降落 ${c.agl_landing || "局部 Z"} · 预期 PX4 主高度源 ${c.agl_px4_height_source || "任一非测距"}`;
+  const primary = c.agl_primary && c.agl_primary !== "关闭"
+    ? ` · 激光主高度 ${c.agl_primary} / ${c.agl_surface} / ${fx(c.agl_cruise_vz, 2)} m/s / 失效${c.agl_loss}` : "";
+  return `净空保护 ${c.agl_mode || "关闭"} · 下限 ${lower} · 上限 ${upper} · 起飞 ${c.agl_takeoff || "局部 Z"} · 降落 ${c.agl_landing || "局部 Z"}${primary} · 预期 PX4 主高度源 ${c.agl_px4_height_source || "任一非测距"}`;
 }
 
 function renderHeightControl(t) {
@@ -115,6 +117,12 @@ function renderHeightControl(t) {
     }
     fault = d.state === "fault" || height.handoff?.state === "unconfirmed";
     warn = !fault && ["holding", "pending", "rearming", "takeoff_bootstrap"].includes(d.state);
+    const laser = live.laser_hold;
+    if (laser?.stage || laser?.fault) {
+      lines.push(`激光定高 ${laser.reason} · 目标 ${fx(laser.target_m, 2)} m · 滤波 ${fx(laser.filtered_m, 2)} m · 指令 ${fx(laser.vz, 2)} m/s`);
+      fault ||= !!laser.fault;
+      warn ||= !fault && laser.reason !== "正常";
+    }
   } else if (saved) {
     const px = (S && S.px4 && S.px4.params) || {};
     const source = ({0: "气压计", 1: "GPS", 2: "测距", 3: "视觉"})[px.EKF2_HGT_MODE] || "未知";

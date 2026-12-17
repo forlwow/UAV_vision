@@ -193,6 +193,16 @@ class OperatorPanelTest(unittest.TestCase):
         self.hint["route"] = False
         self.assertNotIn("V 重设", self.show())
 
+    def test_laser_primary_and_latched_manual_fallback(self):
+        laser = dict(stage="manual", target_m=1.62, reason="正常")
+        self.t["height_protection"] = dict(latest=dict(laser_hold=laser))
+        self.assertIn("激光定高 1.62m", self.show())
+        laser.update(fault="测距断流")
+        line = self.show()
+        self.assertIn("局部 Z 手动", line)
+        self.assertNotIn("T 在 A", line)
+        self.assertIn("L 紧急降落", line)
+
     def test_patrol_review_is_separate_from_commit(self):
         self.t["patrol"].update(state="patrol_review", default_track_id=7, remaining_s=9, waypoint_id="P1")
         self.hint["back"] = True

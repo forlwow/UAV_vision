@@ -336,6 +336,7 @@ class SetpointState:
         self.yaw = 0.0
         self.yaw_rate = 0.0
         self.vz_ff = None
+        self.laser_ref = None
         self.sampler = None           # MODE_TRAJ: f(t) → ((px,py,pz), (vx,vy,vz), (ax,ay,az))
         self.t0 = 0.0
         self.acc_ff = True
@@ -367,7 +368,7 @@ class SetpointState:
             self.yaw_rate = yaw_rate
 
     def set_zhold_mode(self, x_target, y_target, z_target, yaw,
-                       vx_ff=0.0, vy_ff=0.0, vz_ff=None):
+                       vx_ff=0.0, vy_ff=0.0, vz_ff=None, *, laser_ref=None):
         with self._lock:
             self.mode = self.MODE_ZHOLD
             self.px, self.py, self.pz = x_target, y_target, z_target
@@ -375,6 +376,7 @@ class SetpointState:
             self.vz = vz_ff if vz_ff is not None else 0.0
             self.ax = self.ay = self.az = 0.0
             self.vz_ff = vz_ff
+            self.laser_ref = laser_ref
             self.yaw = yaw
             self.sampler = None
 
@@ -383,7 +385,7 @@ class SetpointState:
         with self._lock:
             return self.pz if self.mode in (self.MODE_ZHOLD, self.MODE_TRAJ) else None
 
-    def build_msg(self, with_mode=False):
+    def build_msg(self, with_mode=False, *, with_reference=False):
         with self._lock:
             msg = PositionTarget()
             msg.header.stamp = rospy.Time.now()
@@ -432,6 +434,9 @@ class SetpointState:
                 msg.velocity.x = self.vx
                 msg.velocity.y = self.vy
                 msg.yaw = self.yaw
+            if with_reference:
+                ref = self.laser_ref if self.mode == self.MODE_ZHOLD and self.vz_ff is None else None
+                return msg, self.MODE_NAMES.get(self.mode, "?"), ref
             return (msg, self.MODE_NAMES.get(self.mode, "?")) if with_mode else msg
 
 
