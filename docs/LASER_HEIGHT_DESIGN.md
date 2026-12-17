@@ -1,5 +1,7 @@
 # TFmini 辅助定高与穿环高度交接设计
 
+> 2026-12-17 更新。本文保留早期设计供对照。当前实现直接用激光净空误差控制竖直速度，网页选项与交接规则见[激光主高度](validation/2026-12-17-laser-primary.md)。
+
 2026-12-15 · 基线 `fa88700` · **候选方案，尚未接入实机或网页**
 [项目记忆](PROJECT_MEMORY.md) · [现有离地保护](HEIGHT_PROTECTION_TASK.md) · [离线算例](validation/height_fusion_examples.py)
 

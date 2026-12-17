@@ -92,6 +92,16 @@ test("manual J uses live landing config, descent reports the actual controller",
   assert.doesNotMatch($("#hint-t").textContent, /按 L/);
 });
 
+test("laser fault in manual suppresses patrol restart and reanchor hints", () => {
+  const {$, run} = view();
+  run("S.mode='ros'; isGatePhase = p => p === 'gate'; SEG = {}; PHASE = {};");
+  run(`updateHint({phase:'gate',gate:{seg:'manual'},patrol:{state:'patrol_handoff'},
+    mission:{stage:'patrol',state:'paused'},height_protection:{latest:{laser_hold:{fault:'断流'}}}})`);
+  const text = $("#hint-t").textContent;
+  assert.match(text, /断流.*局部 Z 手动.*J 正常降落.*L 请求 PX4/);
+  assert.doesNotMatch(text, /T 恢复|V 重设|N 切/);
+});
+
 test("dash deferral and handoff confirmation remain distinct from touchdown", () => {
   const {$, run} = view();
   run("S.mode='ros'; isGatePhase = p => p === 'gate'; SEG = {}; PHASE = {};");

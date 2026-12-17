@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """按预先校验的航线从 A 出发、定点观察、终点原地降落或移交后续模式。"""
 from collections import deque
+from dataclasses import replace
 import math
 import time
 
@@ -50,6 +51,7 @@ class PatrolObserve(Step):
         self.heading = heading
         self.takeoff_z = takeoff_z
         self.anchor = None  # 本次任务的 (A 点局部坐标, 航向)，与预检起飞点分开
+        self.anchor_clearance = None
         self.max_speed = route["speed_mps"]
         self.yaw_rate = math.radians(route["turn_rate_deg_s"])
         self._last_dwell_s = 0.0
@@ -104,12 +106,23 @@ class PatrolObserve(Step):
         }
 
     def _tick(self, ctx):
-        dt = ctx.tick()
-        now = rospy.Time.now()
-        est = navigation_estimate(now)
-        if est is None or est.reset_count != self.reset_count:
-            _land("巡逻定位失效或局部坐标重置")
-        return now.to_sec(), dt, est
+        started = time.monotonic()
+        while True:
+            dt = ctx.tick()
+            now = rospy.Time.now()
+            est = navigation_estimate(now)
+            if est is None or est.reset_count != self.reset_count:
+                _land("巡逻定位失效或局部坐标重置")
+            ref = getattr(ctx, "laser_ref", None)
+            if ref is None:
+                return now.to_sec(), dt, est
+            status = F.height.laser_status()
+            if status["stage"] == ref[0] and status["reason"] == "正常":
+                # 只对航段进度、到位与扫视使用等效航线高度，不动原始位姿和红点坐标。
+                z = ref[1] + status["filtered_m"] - F.height.policy.baseline
+                return now.to_sec(), dt, replace(est, position=(*est.position[:2], z))
+            if time.monotonic() - started > 1.0:
+                _land("巡逻激光定高未就绪")
 
     def _leg(self, ctx, start, goal, waypoint_id, returning=False):
         section = "patrol_return" if returning else "patrol_transit"
@@ -124,6 +137,8 @@ class PatrolObserve(Step):
             z_cap = PATROL_Z_SPEED_MAX
             if F.height is not None and F.height.config.active:
                 z_cap = min(z_cap, F.height.config.agl_vz_max)
+            if getattr(ctx, "laser_ref", None):
+                z_cap = min(z_cap, F.height.config.agl_cruise_vz)
             speed = min(speed, max(0.15, z_cap) / abs(unit[2]))
         # 领先量随设定巡逻速度自适应放大，并配合限加速度的水平速度前馈让较高巡逻速度平稳飞出来；
         # 起步平滑加速、临近航点自动衰减，避免大幅俯仰冲击 VINS 或触发倾角保护。
@@ -508,6 +523,11 @@ class PatrolObserve(Step):
             raise ValueError("请先悬停稳住，再单独按 V")
         candidate = (tuple(est.position), est.yaw)
         self._world_route(origin, candidate)
+        if F.height is not None and F.height.config.primary_for("patrol"):
+            obs = F.height.observe()
+            if not obs.valid:
+                raise ValueError("激光高度无效，不能设置 A")
+            self.anchor_clearance = obs.clearance_m
         self.anchor = candidate
         return candidate
 
@@ -518,13 +538,23 @@ class PatrolObserve(Step):
             world, heading, z_ground, z_min, z_max = self._world_route(ctx.origin, self.anchor)
         except ValueError as exc:
             raise StepFail(f"{exc}，请降落检查", retry=False) from exc
+        if F.height is not None and F.height.config.primary_for("patrol"):
+            ctx.set_seg("patrol_start", "核对激光高度")
+            ctx.laser_ref = ("check", z_ground)
+            ctx.hold(ctx.pos())
         _, _, est = self._tick(ctx)
+        if getattr(ctx, "laser_ref", None):
+            ctx.laser_ref = ("patrol", z_ground)
+            ctx.hold(est.position)
+            # V 重设的新 A 采用当时的实测净空，不用气压漂移后的局部 Z 校验它。
+            if self.anchor is not None and self.anchor_clearance is not None:
+                world[0] = (*world[0][:2], z_ground + self.anchor_clearance - F.height.policy.baseline)
         if resume and self._progress is not None:
             start_wp = self._progress["wp_idx"]
             start_sector = self._progress["sector_idx"]
             saved_reviewed = set(self._progress.get("reviewed_tracks") or ())
             cur_r = math.hypot(est.position[0] - ox, est.position[1] - oy)
-            cur_dz = est.position[2] - oz
+            cur_dz = (ctx.pos()[2] if getattr(ctx, "laser_ref", None) else est.position[2]) - oz
             if cur_r > C.GATE_XY_MAX or not (z_min - 0.15 <= cur_dz <= z_max + 0.15):
                 raise StepFail(
                     f"当前位置超出恢复巡逻安全范围（水平 {cur_r:.2f}m / 高度 {cur_dz:+.2f}m），"

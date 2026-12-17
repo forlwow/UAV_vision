@@ -209,8 +209,9 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
             res["ok"] = False
             res["errors"] = ["当前飞行脚本未确认完成巡逻启动档案校验，请核对脚本版本"]
         if res.get("ok"):
-            height = HeightConfig.from_knobs(res.get("knobs", knobs))
-            if height.active:
+            derived = res.get("derived") or {}
+            height = HeightConfig.from_knobs(derived.get("height_protection") or res.get("knobs", knobs))
+            if height.requires_range:
                 try:
                     env, source, diffs, comparison = _installed_ground_clearance(script, offline=getattr(args, "fake", False))
                     lo, upper = env["control_limits"]
@@ -226,11 +227,18 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
                     takeoff_h = (res.get("derived") or {}).get("takeoff_height")
                     if not isinstance(takeoff_h, (float, int)) or not math.isfinite(takeoff_h):
                         raise ValueError("校验脚本未返回有效的起飞高度")
-                    if not height.takeoff_fits_clearance(takeoff_h, upper):
+                    if height.active and not height.takeoff_fits_clearance(takeoff_h, upper):
                         raise ValueError(f"起飞高度 {takeoff_h:g} m 与制动余量 {height.agl_margin_m:g} m "
                                          f"之和须低于装机净空上限 {upper:g} m（{source}），并预留实测静置净空")
                     gs = env.get("ground_slant_limits")
-                    if gs is not None:
+                    if height.primary_for("patrol") and derived.get("patrol"):
+                        # 静置斜距与机体净空存在安装偏移。这里只提示，机载用实测基准独立核对。
+                        for baseline in gs or (0.,):
+                            warning = height.patrol_range_error(derived["patrol"], (lo, upper), baseline)
+                            if warning:
+                                res.setdefault("warnings", []).append("按装机静置斜距估算，" + warning)
+                                break
+                    if gs is not None and height.active:
                         gs_lo, gs_hi = gs
                         eff_takeoff_max = height.resolved_takeoff_max_m(takeoff_h)
                         if not height.takeoff_fits_clearance(takeoff_h, upper, baseline_m=gs_lo):

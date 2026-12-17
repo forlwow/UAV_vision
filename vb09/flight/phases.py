@@ -331,7 +331,7 @@ def confirm_auto_land(set_mode, *, poll_keys=None):
 
     def finish(result):
         F.landing_handoff[0] = result
-        if F.height is not None and F.height.config.active:
+        if F.height is not None and F.height.config.requires_range:
             F.height.handoff_result(result)
         if result == "confirmed":
             rospy.loginfo("[auto_land] 飞控已确认 AUTO.LAND，触地上锁待核实")
@@ -339,7 +339,7 @@ def confirm_auto_land(set_mode, *, poll_keys=None):
             rospy.logerr("[auto_land] PX4 接管未确认")
         return result == "confirmed"
 
-    if F.height is not None and F.height.config.active:
+    if F.height is not None and F.height.config.requires_range:
         F.height.hold_for_handoff("auto_land")
     if poll_keys is not None:
         poll_keys()

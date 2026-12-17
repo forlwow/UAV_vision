@@ -264,6 +264,7 @@ class Hold(Step):
     def run(self, ctx, lock):
         if C.GATE_DOCK_FOLLOW and ctx.gate_in.tracked:
             return _follow(ctx, lock)
+        ctx.begin_fixed_dock()
         S = getattr(lock, "standoff", None) or ctx.pos()
         d_in = getattr(lock, "d_in", None)
         T = C.GATE_DOCK_HOLD_S
@@ -280,7 +281,14 @@ class Hold(Step):
                 break
             ctx.hold(S)
             if now >= t0:
-                errs.append(geom.vnorm(geom.vsub(ctx.pos(), S)))
+                delta = geom.vsub(ctx.pos(), S)
+                if getattr(ctx, "laser_ref", None):
+                    status = ctx.laser_status()
+                    if status["stage"] != "dock" or status["reason"] != "正常":
+                        ctx.tick()
+                        continue
+                    delta = (*delta[:2], status["error_m"])
+                errs.append(geom.vnorm(delta))
             if now - ctx.t_log > 1.0 and errs:
                 ctx.t_log = now
                 e_med, sd = self._stats(ctx, t0, errs, d_in)

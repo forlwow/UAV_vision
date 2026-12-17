@@ -197,7 +197,11 @@ function updateHint(t) {
     const segTxt = SEG[seg] || seg || PHASE[t.phase] || t.phase;
     const ref = t.height_protection?.config?.agl_landing;
     const landKey = `J 正常降落${ref ? "（" + ref + "）" : ""} · L 请求 PX4 紧急降落`;
-    if (seg === "dash" || seg === "brake") {
+    const laserFault = t.height_protection?.latest?.laser_hold?.fault;
+    if (seg === "manual" && laserFault) {
+      cls = "warn";
+      txt = `激光主高度失效（${laserFault}）· 本次仅限局部 Z 手动和降落 · ${landKey}`;
+    } else if (seg === "dash" || seg === "brake") {
       cls = "warn";
       txt = `穿环 · ${segTxt} · L 仅记录降落请求，冲刺或制动结束后才交接 PX4 · X 停桨`;
     } else if (seg !== "manual" && (cm.passed || cm.abort_ok === false)) {
@@ -253,7 +257,7 @@ function updateHint(t) {
       txt = `穿环 · ${segTxt}` + (nz(cm.d) ? `（距环 ${fx(cm.d, 1)} m 处提交）` : "") +
             (t.shadow ? " · 影子模式: 指令只计算不下发" : "") + "   ·   M = 回手动   L = 请求 PX4 紧急降落   X = 停桨";
     }
-    if (seg === "manual" && pt.state === "patrol_handoff" && !g.patrol_anchor_error)
+    if (seg === "manual" && !laserFault && pt.state === "patrol_handoff" && !g.patrol_anchor_error)
       txt += " · 飞行终端 V 重设 A 后可按 T 从头巡逻";
   } else if (t.phase === "preflight" && t.gate && t.gate.pre && !t.gate.pre.ok_full) {
     // ★2026-10-21 起飞前用地面看到的环先规划: 放不下设定速度 → 飞行终端在等 c / 退出
