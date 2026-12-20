@@ -52,6 +52,23 @@ class GroundClearanceTest(unittest.TestCase):
         self.assertEqual(observation.reason, 'stale_range')
         self.assertIsNone(observation.clearance_m)
 
+    def test_interpolates_vertical_at_range_time_with_offset_and_yaw_wrap(self):
+        for t, degrees, yaw in ((10., 18, 179), (10.04, 22, -179)):
+            self.observer.add_attitude(t, quat_from_euler(0., math.radians(degrees), math.radians(yaw)))
+        self.observer.add_range(10.02, 2.)
+        obs = self.observer.snapshot(10.05)
+        self.assertTrue(obs.valid)
+        self.assertAlmostEqual(obs.attitude_skew_s, .02)  # 仍报告离最近姿态的时间差
+        angle = math.radians(20.)
+        self.assertAlmostEqual(obs.clearance_m, 2.2 * math.cos(angle) + .1 * math.sin(angle))
+
+    def test_refuses_attitude_discontinuity_and_uses_nearest_for_one_sided_samples(self):
+        self.observer.add_attitude(10., pitch(5))
+        self.observer.add_range(10.01, 2.)
+        self.assertAlmostEqual(self.observer.snapshot(10.01).beam_down_cos, math.cos(math.radians(5)))
+        self.observer.add_attitude(10.02, pitch(30))
+        self.assertEqual(self.observer.snapshot(10.02).reason, 'invalid_attitude')
+
     def test_old_message_stamp_means_stale_on_receipt(self):
         self.observer.add_range(9.0, 2.0)
         self.assertEqual(self.observer.snapshot(10.0).reason, 'stale_range')

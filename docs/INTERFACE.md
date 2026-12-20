@@ -158,7 +158,7 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 
 将配置保存为 [`config/ground_clearance.yaml`](../config/ground_clearance.yaml)，启动 `scripts/start_all.sh` 或 `scripts/start_tfmini_plus.sh` 时会自动执行 `rosparam load config/ground_clearance.yaml /flight_ctrl/ground_clearance` 加载。`range_topic`、`attitude_topic`、`range_frame_id` 默认为 `/vb09/tfmini_plus/range`、`/mavros/imu/data`、`tfmini_plus_down`。匹配容差 `max_attitude_skew_s` 默认 `0.05` 秒，样本有效期 `max_sample_age_s` 默认 `0.2` 秒，光束距竖直向下的倾角上限 `max_beam_tilt_deg` 默认 `35` 度。
 
-启用后 `/flight_ctrl/telemetry` 带有 `ground_clearance` 快照。`stamp_s` 是测距消息的 ROS 时间戳，`slant_m` 是斜距，`clearance_m` 是机体参考点到测距落点的垂直距离，`age_s` 是斜距样本的年龄，`attitude_skew_s` 是匹配到的姿态与测距的时间差绝对值。`valid` 为 `false` 时，`reason` 给出原因，未取得的数值为 `null`。快照读取异常时只报告 `valid` 和 `reason`，原有任务遥测照常发布。
+启用后 `/flight_ctrl/telemetry` 带有 `ground_clearance` 快照。`stamp_s` 是测距消息的 ROS 时间戳，`slant_m` 是斜距，`clearance_m` 是机体参考点到测距落点的垂直距离，`age_s` 是斜距样本的年龄，`attitude_skew_s` 是最近姿态与测距的时间差绝对值。两侧有相邻有效姿态且间隔不超过匹配容差时，在测距时刻插值机体系中的竖直方向，再投影光束和安装偏移。插值两端竖直方向相差超过 12° 时拒绝。只有单侧样本时沿用有效的最近帧，不外推。`valid` 为 `false` 时，`reason` 给出原因，未取得的数值为 `null`。快照读取异常时只报告 `valid` 和 `reason`，原有任务遥测照常发布。
 
 主动高度保护在同一字典中读取 `control_limits_m`、`ground_slant_limits_m` 和可选的 `reliable_slant_min_m`。前两项分别是装机验证过的机体净空范围与独立量得的地面静置原始斜距范围。可靠斜距近端默认取 0.08 m（对应 8 cm ~ 12 m 可信区间），现场按实测收紧。静置范围以实际起落架、传感器位置和起飞面测量为准。预检和起飞首帧用同一套斜距范围校验，用姿态修正后的稳定净空建立起飞基准，基准无需额外预留 3 cm。静置时若机体净空因投影或安装偏移稍低于控制下限，只有原始斜距处于可靠静置范围、且控制下限未高于可靠斜距下限时才接受。
 
@@ -222,7 +222,9 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 
 `agl_primary` 是预设。档案显式指定的 `agl_takeoff`、`agl_manual`、`agl_patrol`、`agl_dock`、`agl_landing` 优先。查看 `derived.height_protection` 和遥测 `height_protection.config` 核对实际五段值。未启用巡逻或定点停靠时，相应项解析为「局部 Z」。`agl_recovery`、`agl_wait_s`、`agl_reacquire_s` 和 `agl_loss` 只控制手动、巡逻和定点停靠的激光定高异常。见[字段、交接条件与故障注入](validation/2026-12-20-laser-recovery.md)。
 
-`height_protection.latest.laser_hold` 上报阶段、目标净空、滤波净空、速度、原因、故障及 `paused`、`ready`、`wait_s`、`remaining_s`、`resumes`。复核期间即使 `ready=true` 也必须等任务线程确认。`latest.effective.mode=LASER_VZ` 时保留 XY 与偏航，只给 Z 速度。切到 `LASER_WAIT` 时固定局部 XYZ 和航向，速度前馈全部无效。启用独立净空保护时，允许短时等待的缺测可见 `decision.state=range_wait`。`height_control.jsonl` 的 `laser_resumed` 事件记录恢复位置和净空。`patrol.summary.laser_wait_s` 单列巡逻中已恢复的暂停时长，不计入航行、扫视和复核用时。
+`height_protection.latest.laser_hold` 上报阶段、目标净空、滤波净空、速度、原因、故障及 `paused`、`ready`、`wait_s`、`remaining_s`、`resumes`。复核期间即使 `ready=true` 也必须等任务线程确认。`latest.effective.mode=LASER_VZ` 时保留 XY 与偏航，只给 Z 速度。`LASER_WAIT` 固定局部 XYZ 和航向，屏蔽所有速度前馈。`LASER_RESTORE` 仍然暂停任务，保持原 XY 和航向，仅给竖直速度。`drift_recovery` 从首次通过大偏差复核保持到本次暂停结束，`restoring` 表示当前正在修正。两次等待共用首次修正起算的硬时限。`wait_s` 为整个暂停时长，`remaining_s` 为当前阶段的有效剩余时间。
+
+`laser_minus_local_m` 和 `laser_minus_vins_m` 分别记录激光净空增量减去局部 Z 或原始 VINS Z 增量，缺少对照时为 `null`。VINS 来源为 `/vins_estimator/odometry` 的 `pose.pose.position.z`，仅使用连续、时间匹配的 `world` 坐标系样本。启用独立净空保护时，允许短时等待的缺测可见 `decision.state=range_wait`。`height_control.jsonl` 的 `laser_resumed` 事件记录位置、净空、暂停前的 `target_m` 和是否经过 `drift_recovery`。`patrol.summary.laser_wait_s` 单列巡逻中已恢复的暂停时长，含原地修正，不计入航行、扫视和复核用时。
 
 遥测 `mission` 给出任务状态，`land` 表示收到 LAND 请求，正常 J 不设置该标志。`landing_handoff` 取值为未开始（null）、请求中（requested）、模式已确认（confirmed）、未确认（unconfirmed）或飞手接管（pilot_takeover）。网页和终端显示交接状态，实际触地上锁另查飞控状态。L 不能保证避障、立即刹停或模式切换成功。
 

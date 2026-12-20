@@ -87,7 +87,7 @@ class HeightConfig:
         if self.agl_recovery == "直接处置":
             return f"连续失效 0.5 s 后{self.agl_loss}"
         return (f"局部 Z 等待 ≤ {self.agl_wait_s:g} s，稳定 {self.agl_reacquire_s:g} s 后"
-                f"{self.agl_recovery}，超时{self.agl_loss}")
+                f"{self.agl_recovery}，气压漂移须经 VINS 复核并先回高，超时{self.agl_loss}")
 
     def for_mission(self, patrol, fixed_dock):
         return replace(self, agl_patrol=self.agl_patrol if patrol else "局部 Z",
@@ -220,9 +220,9 @@ HEIGHT_KNOBS = [
     dict(_choice("agl_recovery", "激光断流恢复", ["自动续飞", "恢复后转手动", "直接处置"]),
          help="手动、巡逻和定点停靠时暂停并保持局部位置，恢复后按所选方式继续。直接处置保留原 0.5 s 故障时限。"),
     dict(_number("agl_wait_s", "断流等待上限", "s", 1., 5.),
-         help="从最后可信回波开始计时，包含重新采样与稳定确认。"),
+         help="含重新采样与稳定确认。气压漂移通过复核后另给最多 7 s 修正高度，期间任务仍暂停。"),
     dict(_number("agl_reacquire_s", "恢复稳定时间", "s", .3, 1.5),
-         help="回波持续新鲜、飞行平稳且与局部高度变化一致，才恢复激光。"),
+         help="激光与局部高度增量相差 15–60 cm 时，须是气压主高度且有连续 VINS 佐证。至少复核 0.5 s，再以不超过 0.15 m/s 恢复原净空。"),
     dict(_choice("agl_loss", "超时或定高故障", ["请求 PX4 降落", "转手动"]),
          help="转手动需键盘和有效定位，超时后禁止自动重启。独立保护故障优先降落。"),
     _number("agl_cruise_vz", "激光定高垂直限速", "m/s", 0.15, 0.60, True),

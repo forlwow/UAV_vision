@@ -26,7 +26,7 @@ function renderMonitor() {
   if (t && t.setpoint && nz(t.setpoint.px) && nz(t.setpoint.py)) {
     if (["ZHOLD", "TRAJ", "LASER_WAIT"].includes(t.setpoint.mode) && nz(t.setpoint.pz)) {
       const r = rel(t.setpoint.px, t.setpoint.py, t.setpoint.pz); sp = r; spz = r[2];
-    } else if (["XY_HOLD_VZ", "LASER_VZ"].includes(t.setpoint.mode)) {
+    } else if (["XY_HOLD_VZ", "LASER_VZ", "LASER_RESTORE"].includes(t.setpoint.mode)) {
       const r = rel(t.setpoint.px, t.setpoint.py, 0); sp = [r[0], r[1], null];
     }
   }
@@ -52,7 +52,8 @@ function renderPatrol(p, anchor, takeoff, laser) {
   el.hidden = !p;
   if (!p) return;
   if (laser?.paused && laser.stage === "patrol") {
-    el.textContent = `巡逻暂停 · ${p.waypoint_id || ""} · 保持局部位置，旧确认作废`;
+    const action = laser.restoring ? "激光恢复原高度" : "保持局部位置";
+    el.textContent = `巡逻暂停 · ${p.waypoint_id || ""} · ${action}，旧确认作废`;
     return;
   }
   const labels = {preflight: "预检", preflight_failed: "预检未通过", waiting: "等待终端 T",
@@ -124,9 +125,14 @@ function renderHeightControl(t) {
     warn = !fault && ["holding", "pending", "rearming", "takeoff_bootstrap"].includes(d.state);
     const laser = live.laser_hold;
     if (laser?.stage || laser?.fault) {
-      lines.push(laser.paused && !laser.fault
-        ? `局部位置保持 · ${laser.reason} · 剩余 ${fx(laser.remaining_s, 2)} s · 已恢复 ${laser.resumes} 次`
-        : `激光定高 ${laser.reason} · 目标 ${fx(laser.target_m, 2)} m · 滤波 ${fx(laser.filtered_m, 2)} m · 指令 ${fx(laser.vz, 2)} m/s`);
+      const waiting = laser.paused && !laser.fault;
+      const label = waiting && !laser.restoring ? `局部位置保持 · ${laser.reason}`
+        : `激光定高 ${laser.reason} · 目标 ${fx(laser.target_m, 2)} m · 滤波 ${fx(laser.filtered_m, 2)} m · 指令 ${fx(laser.vz, 2)} m/s`;
+      lines.push(label + (waiting ? ` · 剩余 ${fx(laser.remaining_s, 2)} s · 已恢复 ${laser.resumes} 次` : ""));
+      if (waiting && nz(laser.laser_minus_local_m)) {
+        const check = nz(laser.laser_minus_vins_m) ? fx(laser.laser_minus_vins_m, 2) + " m" : "未参与";
+        lines.push(`高度增量差 · 激光减局部 Z ${fx(laser.laser_minus_local_m, 2)} m · 激光减 VINS ${check}`);
+      }
       fault ||= !!laser.fault;
       warn ||= !fault && laser.reason !== "正常";
     }

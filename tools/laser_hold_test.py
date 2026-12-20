@@ -1,4 +1,5 @@
 """主高度闭环、指令仲裁、档案和故障回归。仅使用进程内 ROS 桩。"""
+import math
 import sys
 import unittest
 from dataclasses import replace
@@ -10,9 +11,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "sim" / "stubs"), str(ROOT), str(ROOT / "tools")]
 
 from height_protection_test import (F, GroundClearanceInput, HeightConfig, HeightControl, HeightFault,
-                                    MissionCtx, PX4_SETTINGS, SetpointState, estimate, launcher, observation)
+                                    MissionCtx, PX4_SETTINGS, SetpointState, Telemetry, estimate, launcher,
+                                    observation, rospy)
+from nav_msgs.msg import Odometry
+from vb09.common.geom import quat_from_euler
+from vb09.flight.height_policy import VinsHeight
 from vb09.flight.laser_hold import LaserHold
 from vb09.flight.steps.base import StepBack
+from vb09.perception.ground_clearance import GroundClearance, GroundClearanceConfig
 
 
 class LaserTests(unittest.TestCase):
@@ -47,6 +53,213 @@ class LaserTests(unittest.TestCase):
             self.assertEqual(self.sample(i / 30., h, 11.5 + min(.5, i / 120.)), 0.)
         self.assertAlmostEqual(self.filter.target, 1.6)
         self.assertIsNone(self.filter.fault)
+
+    def test_raw_vins_evidence_rejects_wrong_frame_stale_clock_replay_jump_and_gap(self):
+        tele = Telemetry()
+
+        def send(stamp, z=0., frame="world", delay=.04):
+            odom = Odometry()
+            odom.header.stamp, odom.header.frame_id = rospy.Time(stamp), frame
+            odom.pose.pose.position.z = z
+            now = rospy.Time(stamp + delay)
+            with patch.object(rospy.Time, "now", return_value=now):
+                tele.set_vins_odom(odom)
+            return tele.height_estimate(now).vins
+
+        first = send(100.)
+        self.assertEqual(send(100.1, .03).epoch, first.epoch)
+        self.assertIsNone(tele.height_estimate(rospy.Time(100.4)).vins)
+        repeated = send(100.1, .03)
+        self.assertGreater(repeated.epoch, first.epoch)
+        jump = send(100.2, .53)
+        self.assertGreater(jump.epoch, repeated.epoch)
+        gap = send(100.6, .53)
+        self.assertGreater(gap.epoch, jump.epoch)
+        self.assertGreater(send(100.5, .53).epoch, gap.epoch)
+        self.assertIsNone(send(100.7, frame="camera"))
+        self.assertIsNone(send(100.8, math.nan))
+        self.assertIsNone(send(100.9, delay=.35))
+        self.assertEqual(tele.height_reset_count, 0)
+
+    def test_combined_tilt_dropout_and_baro_bias(self):
+        # 原始斜距量化到厘米，姿态与测距错开 10 ms。局部 Z 和 VINS 各有自己的零点。
+        for surface in ("硬地", "短草地"):
+            for stage in ("manual", "patrol", "dock"):
+                for bias in (-.5, .5):
+                    for moved in (True, False):
+                        with self.subTest(surface=surface, stage=stage, bias=bias, moved=moved):
+                            self.run_drift(surface, stage, bias, moved)
+
+    def run_drift(self, surface, stage, bias, moved):
+        laser = LaserHold(replace(self.cfg, agl_surface=surface))
+        laser.barometric = True
+        ref = (stage, 10. if stage == "patrol" else None)
+        sensor = GroundClearance(GroundClearanceConfig(
+            (.05, 0., -.04), quat_from_euler(0., math.pi / 2, 0.)))
+        h, v, cmd = 1.6, 0., 0.
+        maximum = tilt_peak = 0.
+
+        def angles(t):
+            scale = max(.45, min(1., (1.95 - t) * 2.))
+            return (scale * .20 * math.sin(3 * t), scale * .32 * math.cos(4 * t), 2. * t)
+
+        for i in range(510):
+            t = i / 50.
+            stamp = 100. + t
+            drift = bias * min(1., max(0., (t - .45) / 1.75))
+            if t <= 2.4:
+                h = 1.6 - drift if moved else 1.6
+            else:
+                v += (cmd - v) * .10
+                h += v * .02
+            roll, pitch, yaw = angles(t)
+            cos_tilt = math.cos(roll) * math.cos(pitch)
+            tilt = math.degrees(math.acos(cos_tilt))
+            tilt_peak = max(tilt_peak, tilt)
+            for delta in (-.01, .01):
+                sensor.add_attitude(stamp + delta, quat_from_euler(*angles(t + delta)))
+            if not .4 < t <= 2.4:
+                grass = .012 * math.sin(15 * t) if surface == "短草地" else 0.
+                slant = (h + grass - .05 * math.sin(pitch)) / cos_tilt - .04
+                sensor.add_range(stamp, round(slant, 2))
+            obs = sensor.snapshot(stamp + .01)
+            est = replace(estimate(z=9.9 + h + drift, vz=v), tilt_deg=tilt, yaw=yaw,
+                          vins=VinsHeight(stamp, 20. + h, 1))
+            previous = cmd
+            # 暂停后即便传入了尚未执行的新任务高度，也必须回到原来的目标。
+            nominal = 11.5 if t <= .55 else 11.9
+            cmd = laser.update(t, ref, nominal, .1, obs, est, (.05, 5.))
+            self.assertIsNone(laser.fault, laser.snapshot())
+            if not laser.restoring:
+                if t >= .56:
+                    self.assertEqual(cmd, 0.)
+                self.assertFalse(laser.ready)
+                continue
+            self.assertGreaterEqual(t, 2.9)
+            self.assertAlmostEqual(laser.target, 1.6, delta=.02)
+            self.assertLessEqual(abs(cmd), .15)
+            self.assertLessEqual(abs(cmd - previous), .006001)
+            maximum = max(maximum, abs(cmd))
+            if laser.ready:
+                self.assertLess(abs(h - 1.6), .05)
+                self.assertTrue(laser.resume(t, est, obs))
+                self.assertEqual(laser.resumes, 1)
+                self.assertGreater(tilt_peak, 19.)
+                self.assertAlmostEqual(maximum, .15 if moved else 0., delta=.01)
+                return
+        self.fail(laser.snapshot())
+
+    def drift_sample(self, i, height, actual, bias=.5, epoch=0, stamp_offset=0.):
+        t = i * .02
+        self.obs = observation(t, height)
+        vins = None if epoch is None else VinsHeight(100. + t + stamp_offset, actual + 7., epoch)
+        self.est = replace(estimate(z=9.9 + actual + bias), vins=vins)
+        return self.publish(t)
+
+    def start_drift(self, baro=True, cfg=None):
+        self.est = estimate(z=11.5)
+        self.control = self.make(cfg or self.cfg)
+        self.control.laser.barometric = baro
+        for i in range(16):
+            self.drift_sample(i, 1.6, 1.6, bias=0.)
+        for i in range(16, 66):
+            self.drift_sample(i, None, 1.6, bias=0.)
+
+    def test_false_platform_or_unverified_drift_cannot_authorize_motion(self):
+        for baro, h, actual, bias, epoch, skew in (
+                (True, 1.1, 1.6, 0., 0, 0.),    # 错误平台持续稳定，VINS 显示未升降
+                (True, 1.6, 1.1, .5, 0, 0.),    # 假回波与漂移的局部 Z 恰好一致
+                (False, 1.1, 1.1, .5, 0, 0.),   # PX4 主高度源未经确认
+                (True, 1.1, 1.1, .5, 1, 0.),    # VINS 断代
+                (True, 1.1, 1.1, .5, None, 0.), # VINS 不可用
+                (True, 1.1, 1.1, .5, 0, -.4),   # 旧里程计
+                (True, 1.1, 1.1, .7, 0, 0.)):   # 超出漂移范围
+            self.start_drift(baro)
+            for i in range(66, 167):
+                frame = self.drift_sample(i, h, actual, bias, epoch, skew)
+                self.assertFalse(frame["laser_hold"]["ready"])
+                self.assertNotEqual(frame["effective"]["mode"], "LASER_RESTORE")
+            self.assertEqual(frame["handoff"]["state"], "requested")
+
+    def test_second_gap_locks_current_z_and_does_not_extend_correction_budget(self):
+        self.start_drift()
+        for i in range(66, 112):
+            frame = self.drift_sample(i, 1.1, 1.1)
+        self.assertGreater(frame["effective"]["vz"], 0.)
+        start = self.control.laser.restore_started
+        frame = self.drift_sample(112, None, 1.15)
+        self.assertEqual(frame["effective"]["mode"], "LASER_WAIT")
+        self.assertAlmostEqual(frame["effective"]["pz"], 11.55)
+        self.assertIsNone(frame["effective"]["vz"])
+        for i in range(113, 470):
+            h = None if (i - 112) % 50 == 0 else 1.15
+            frame = self.drift_sample(i, h, 1.15)
+            if i == 150:
+                self.assertTrue(frame["laser_hold"]["restoring"])
+            if frame["handoff"]:
+                break
+        self.assertAlmostEqual(.02 * i - start, 7., delta=.03)
+        self.assertEqual(frame["laser_hold"]["resumes"], 0)
+        self.assertIn("修正或再次复核超时", frame["laser_hold"]["fault"])
+
+    def test_conflicting_vins_then_stale_cannot_fall_back_to_false_agreement(self):
+        self.start_drift()
+        for i in range(66, 166):
+            frame = self.drift_sample(i, 1.6, 1.1, epoch=0 if i < 85 else None)
+            self.assertFalse(frame["laser_hold"]["ready"])
+        self.assertEqual(frame["handoff"]["state"], "requested")
+
+    def test_guard_preempts_restore_and_simple_step_cannot_use_new_path(self):
+        self.start_drift(cfg=replace(self.cfg, agl_mode="启用", agl_min_enable="启用"))
+        for i in range(66, 110):
+            frame = self.drift_sample(i, 1.1, 1.1)
+        self.assertTrue(frame["laser_hold"]["restoring"])
+        emergency = self.drift_sample(110, .55, 1.1)
+        self.assertEqual(emergency["decision"]["state"], "holding")
+        self.assertEqual(emergency["effective"]["mode"], "XY_HOLD_VZ")
+        self.assertFalse(emergency["laser_hold"]["restoring"])
+        self.control = self.make(self.cfg)
+        self.control.laser.barometric = True
+        for i in range(171):
+            h = 1.6 if i < 15 else 1.1
+            frame = self.drift_sample(i, h, h, bias=1.6 - h)
+            self.assertFalse(frame["laser_hold"]["restoring"])
+        self.assertEqual(frame["handoff"]["state"], "requested")
+
+    def test_stalled_restore_fails_and_emergency_commands_win(self):
+        for event in ("stuck", "takeover", "land", "reset", "vins"):
+            self.start_drift()
+            for i in range(66, 112):
+                frame = self.drift_sample(i, 1.1, 1.1)
+            self.assertEqual(frame["effective"]["mode"], "LASER_RESTORE")
+            if event == "stuck":
+                for i in range(112, 168):
+                    frame = self.drift_sample(i, 1.1, 1.1)
+                self.assertIn("无进展", frame["laser_hold"]["fault"])
+                self.assertEqual(frame["handoff"]["state"], "requested")
+            elif event == "vins":
+                self.assertEqual(self.drift_sample(112, 1.1, 1.1, epoch=1)["effective"]["mode"], "LASER_WAIT")
+            else:
+                if event == "reset":
+                    self.est = replace(self.est, reset_count=1)
+                msg = self.publish(2.24, takeover="POSCTL" if event == "takeover" else None,
+                                   land=event == "land")["effective"]
+                self.assertEqual(msg["mode"], "XY_HOLD_VZ" if event == "land" else "WITHHELD")
+
+    def test_final_resume_rechecks_vins_and_target(self):
+        for event in ("vins", "laser"):
+            self.start_drift()
+            for i in range(66, 119):
+                self.drift_sample(i, 1.6, 1.6)
+            self.assertTrue(self.control.laser.ready)
+            if event == "vins":
+                self.est = replace(self.est, vins=None)
+            else:
+                self.obs = observation(2.38, 1.68)
+            with patch("vb09.flight.height_control.time.monotonic", return_value=2.38):
+                self.assertFalse(self.control.resume_laser(self.sp, self.ref))
+            self.assertFalse(self.control.laser.ready)
+            self.assertEqual(self.control.laser.resumes, 0)
 
     def test_true_vertical_disturbance_and_washout(self):
         for sign in (1, -1):

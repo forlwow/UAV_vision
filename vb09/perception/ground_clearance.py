@@ -86,7 +86,7 @@ class _AttitudeSample:
 
 
 class GroundClearance:
-    """按消息时间选最近姿态，同时用接收时的单调时钟判断断流。"""
+    """按测距时间匹配姿态。两侧有相邻样本时插值机体系的竖直方向。"""
 
     def __init__(self, config, *, clock=time.monotonic):
         self._config = config
@@ -148,7 +148,8 @@ class GroundClearance:
         if not attitudes:
             return replace(observation, reason='no_attitude')
 
-        attitude = min(attitudes, key=lambda item: abs(item.stamp_s - sample.stamp_s))
+        index = min(range(len(attitudes)), key=lambda i: abs(attitudes[i].stamp_s - sample.stamp_s))
+        attitude = attitudes[index]
         skew_s = abs(attitude.stamp_s - sample.stamp_s)
         observation = replace(observation, attitude_skew_s=skew_s)
         if skew_s > max_skew or attitude.stamp_s - now_s > max_skew:
@@ -158,10 +159,27 @@ class GroundClearance:
         if attitude.up_in_body is None:
             return replace(observation, reason='invalid_attitude')
 
-        down_cos = -vdot(attitude.up_in_body, self._beam_in_body)
+        up = attitude.up_in_body
+        # 仅投影竖直分量。插值单位向量可跨越偏航 ±π，避免直接平均欧拉角。
+        # 仅有单侧数据时沿用最近帧，不等待将来的姿态，也不外推。
+        other_index = index + (1 if attitude.stamp_s < sample.stamp_s else -1)
+        if skew_s > 0 and 0 <= other_index < len(attitudes):
+            other = attitudes[other_index]
+            dt = other.stamp_s - attitude.stamp_s
+            if (0 < abs(dt) <= max_skew and other.stamp_s - now_s <= max_skew
+                    and max(now_s - other.stamp_s, now_monotonic - other.received_s) <= max_age
+                    and other.up_in_body is not None):
+                fraction = (sample.stamp_s - attitude.stamp_s) / dt
+                if 0 < fraction < 1:
+                    if vdot(up, other.up_in_body) < math.cos(math.radians(12)):
+                        return replace(observation, reason='invalid_attitude')
+                    direction = tuple(a + fraction * (b - a) for a, b in zip(up, other.up_in_body))
+                    norm = math.hypot(*direction)
+                    up = tuple(x / norm for x in direction)
+        down_cos = -vdot(up, self._beam_in_body)
         if down_cos < self._min_down_cos:
             return replace(observation, reason='beam_tilt')
-        sensor_up_m = vdot(attitude.up_in_body, self._config.sensor_offset_flu_m)
+        sensor_up_m = vdot(up, self._config.sensor_offset_flu_m)
         clearance_m = sample.slant_m * down_cos - sensor_up_m
         if not math.isfinite(clearance_m) or clearance_m <= 0:
             return replace(observation, reason='invalid_clearance')

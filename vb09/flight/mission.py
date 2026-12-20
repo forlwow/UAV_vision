@@ -229,6 +229,7 @@ class MissionCtx:
         if self.laser_ref is None or h is None or not h.laser_status()["paused"]:
             return
         started = time.monotonic()
+        correcting = False
         rospy.logwarn(f"[定高] {self.seg} 暂停，锁定局部位置，等待可信测距，旧确认无效")
         while True:
             self._poll_operator(dash=False)
@@ -238,7 +239,12 @@ class MissionCtx:
                 raise HeightFault("estimate_invalid")
             if h.resume_laser(F.setpoint, self.laser_ref):
                 break
-            if time.monotonic() - started > h.laser.timeout + .2:
+            status = h.laser_status()
+            if status.get("restoring") and not correcting:
+                rospy.logwarn(f"[定高] VINS 复核通过，保持水平位置，缓慢恢复到 {status['target_m']:.2f} m 净空")
+            correcting = status.get("restoring", False)
+            extra = C.LaserRecovery.MAX_S if status.get("drift_recovery") else 0.
+            if time.monotonic() - started > h.laser.timeout + extra + .2:
                 raise HeightFault("激光接管未响应")
             self.rate.sleep()
         self.clear_pending_auth(clear_selection=self.patrol, why="激光恢复，清除旧授权")

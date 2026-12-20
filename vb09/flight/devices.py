@@ -21,7 +21,7 @@ from mavros_msgs.msg import PositionTarget
 from vb09.common import geom
 from vb09.flight import config as C
 from vb09.flight.ctx import F
-from vb09.flight.height_policy import Estimate
+from vb09.flight.height_policy import Estimate, VinsHeight
 
 
 # =============================================================================
@@ -47,6 +47,8 @@ class Telemetry:
         # 诊断
         self.vins_odom = None
         self.vins_odom_time = None
+        self._vins_height = None
+        self._vins_epoch = 0
         self.estimator_status = None
         self.estimator_time = None
         self.extended_state = None
@@ -140,8 +142,30 @@ class Telemetry:
 
     def set_vins_odom(self, m):
         with self._lock:
+            now = rospy.Time.now()
+            self._record_vins_height(m, now)
             self.vins_odom = m
-            self.vins_odom_time = rospy.Time.now()
+            self.vins_odom_time = now
+
+    def _record_vins_height(self, m, now):
+        # 复核用的原始 Z 必须来自连续的 VINS-Fusion 世界系。异常只撤销这份证据，
+        # 不修改原有的导航新鲜度、PX4 估计状态和坐标重置计数。
+        previous = self._vins_height
+        stamp = m.header.stamp.to_sec()
+        z = m.pose.pose.position.z if hasattr(m, "pose") else None
+        age = C.LaserRecovery.VINS_AGE_S
+        if (getattr(m.header, "frame_id", "").lstrip("/") != "world"
+                or z is None or not math.isfinite(z) or not 0 < stamp < math.inf
+                or not -.05 <= now.to_sec() - stamp <= age):
+            self._vins_height = None
+            self._vins_epoch += 1
+            return
+        if previous is not None:
+            dt = stamp - previous.stamp_s
+            if (not 0 < dt <= age or not 0 <= (now - self.vins_odom_time).to_sec() <= age
+                    or abs(z - previous.z) > .10 + .8 * dt):
+                self._vins_epoch += 1
+        self._vins_height = VinsHeight(stamp, z, self._vins_epoch)
 
     def set_estimator_status(self, m):
         with self._lock:
@@ -168,7 +192,12 @@ class Telemetry:
                      and not status.const_pos_mode_status_flag)
             and all(math.isfinite(n) for n in (*position, *velocity, self._yaw, tilt))
         )
-        return Estimate(position, velocity, self._yaw, tilt, valid, self.height_reset_count)
+        vins = self._vins_height
+        if vins is not None and not (
+                -.05 <= now.to_sec() - vins.stamp_s <= C.LaserRecovery.VINS_AGE_S
+                and -.05 <= (now - self.vins_odom_time).to_sec() <= C.LaserRecovery.VINS_AGE_S):
+            vins = None
+        return Estimate(position, velocity, self._yaw, tilt, valid, self.height_reset_count, vins)
 
     def height_estimate(self, now):
         """汇合 MAVROS 估计状态、局部位姿与 ENU 速度。"""

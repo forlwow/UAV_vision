@@ -247,6 +247,7 @@ class HeightControl:
         self.px4 = {k: vals.get(k) for k in (*PX4_HEIGHT_PARAMS, "COM_OBL_ACT")}
         try:
             self._check_preflight(vals)
+            self.laser.barometric = self.px4["EKF2_HGT_MODE"] == PX4_HEIGHT_SOURCES["气压计"]
         except HeightFault as error:
             self.records.append({
                 "event": "preflight_failed", "stamp": _finite(rospy.Time.now().to_sec()),
@@ -470,13 +471,15 @@ class HeightControl:
             est = self.estimate(rospy.Time.now())
             if not est.valid or est.reset_count != self.policy.reset_count:
                 raise HeightFault("estimate_invalid_at_restart")
+            corrected = self.laser.restoring
             if not self.laser.resume(time.monotonic(), est, self.observe()):
                 return False
             # 清除旧 XY 速度前馈、转头目标。巡逻下一拍从实测位置重算剩余航段。
             h = self.laser.filtered if ref[0] in ("patrol", "check") else self.laser.target
             setpoint.set_zhold_mode(*est.position[:2], h - self.laser.offset, est.yaw, laser_ref=ref)
             self.records.append(dict(event="laser_resumed", stage=ref[0], stamp=rospy.Time.now().to_sec(),
-                                     position=est.position, clearance_m=self.laser.filtered))
+                                     position=est.position, clearance_m=self.laser.filtered,
+                                     drift_recovery=corrected, target_m=self.laser.target))
             return True
 
     def release_laser(self, setpoint, estimate):
@@ -551,12 +554,15 @@ class HeightControl:
                     msg = height_velocity_msg(requested, anchor, vz)
                     mode = "XY_HOLD_VZ"
             elif laser_vz is not None and self.laser.anchor is not None and not self.laser.fault:
-                # 中断时保持 OFFBOARD，改发一次性锁定的局部 XYZ 位置，屏蔽全部速度前馈。
+                # 暂停全程锁 XY 和航向。只有复核通过后才允许单独修正竖直速度。
                 x, y, z, yaw = self.laser.anchor
-                msg = height_velocity_msg(requested, (x, y, yaw), 0.)
-                msg.type_mask = (msg.type_mask | PositionTarget.IGNORE_VZ) & ~PositionTarget.IGNORE_PZ
-                msg.position.z = z
-                mode = "LASER_WAIT"
+                msg = height_velocity_msg(requested, (x, y, yaw), laser_vz)
+                if self.laser.restoring:
+                    mode = "LASER_RESTORE"
+                else:
+                    msg.type_mask = (msg.type_mask | PositionTarget.IGNORE_VZ) & ~PositionTarget.IGNORE_PZ
+                    msg.position.z = z
+                    mode = "LASER_WAIT"
             elif laser_vz is not None:
                 # 保留航段 XY 位置、速度前馈和偏航。绝不能复用固定 XY 的起降指令。
                 msg.type_mask = (msg.type_mask | PositionTarget.IGNORE_PZ) & ~PositionTarget.IGNORE_VZ

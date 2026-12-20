@@ -100,8 +100,12 @@ test("laser wait replaces old review instructions and yields to landing", () => 
     updateHint(paused)`);
   assert.match($("#hint-t").textContent, /局部位置保持.*复核稳定回波.*1.23 s.*确认无效.*L 请求 PX4/);
   assert.doesNotMatch($("#hint-t").textContent, /y 回车|T 恢复/);
+  run(`fx = (v,n)=>v.toFixed(n);
+    Object.assign(paused.height_protection.latest.laser_hold,{restoring:true, target_m:1.64}); updateHint(paused)`);
+  assert.match($("#hint-t").textContent, /激光恢复原高度.*目标净空 1.64 m.*确认无效.*L 请求 PX4/);
+  assert.doesNotMatch($("#hint-t").textContent, /局部位置保持|y 回车|T 恢复/);
   run("updateHint({...paused,land:true})");
-  assert.doesNotMatch($("#hint-t").textContent, /复核稳定回波/);
+  assert.doesNotMatch($("#hint-t").textContent, /复核稳定回波|激光恢复原高度/);
 });
 
 test("stage overrides stay visible for global preset and survive round trip", () => {

@@ -173,7 +173,7 @@ function landingSummary(t) {
 
 function laserRecoveryText(c) {
   if (c.agl_recovery === "直接处置") return `失效 0.5 s 后${c.agl_loss}`;
-  return `局部 Z 等待 ≤ ${c.agl_wait_s} s，稳定 ${c.agl_reacquire_s} s 后${c.agl_recovery}，超时${c.agl_loss}`;
+  return `局部 Z 等待 ≤ ${c.agl_wait_s} s，稳定 ${c.agl_reacquire_s} s 后${c.agl_recovery}，气压漂移须经 VINS 复核并先回高，超时${c.agl_loss}`;
 }
 
 function updateHint(t) {
@@ -206,7 +206,8 @@ function updateHint(t) {
     const laserFault = laser?.fault;
     if (laser?.paused && !laserFault) {
       cls = "warn";
-      txt = `${segTxt}暂停 · 局部位置保持 · ${laser.reason} · 剩余 ${laser.remaining_s} s · 暂停期间确认无效 · L 请求 PX4 紧急降落`;
+      const action = laser.restoring ? `激光恢复原高度 · 目标净空 ${fx(laser.target_m, 2)} m` : `局部位置保持 · ${laser.reason}`;
+      txt = `${segTxt}暂停 · ${action} · 剩余 ${laser.remaining_s} s · 暂停期间确认无效 · L 请求 PX4 紧急降落`;
     } else if (seg === "manual" && laserFault) {
       cls = "warn";
       txt = `激光主高度失效（${laserFault}）· 本次仅限局部 Z 手动和降落 · ${landKey}`;

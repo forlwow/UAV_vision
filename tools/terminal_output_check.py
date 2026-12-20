@@ -213,6 +213,11 @@ class OperatorPanelTest(unittest.TestCase):
                 self.assertIn(part, line)
             for part in ("T 在 A", "y 回车", "n 回车"):
                 self.assertNotIn(part, line)
+        laser.update(restoring=True, target_m=1.64, reason="缓慢恢复原高度")
+        line = self.show("patrol_review")
+        for part in ("激光恢复原高度", "目标净空 1.64m", "确认无效", "L 紧急降落"):
+            self.assertIn(part, line)
+        self.assertNotIn("局部位置保持", line)
 
     def test_patrol_review_is_separate_from_commit(self):
         self.t["patrol"].update(state="patrol_review", default_track_id=7, remaining_s=9, waypoint_id="P1")

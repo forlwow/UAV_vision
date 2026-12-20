@@ -150,8 +150,11 @@ def panel_rows(t):
             if seg == "manual":
                 keys = ["局部 Z 手动 · 自动任务已停", "WASD 移动  R/F 升降  J 正常降落"]
         elif laser.get("paused"):
-            tone, title = "warn", "局部位置保持 · 剩 " + _number(laser.get("remaining_s"), "s")
-            keys = [laser["reason"] + " · 暂停期间确认无效"]
+            action = "激光恢复原高度" if laser.get("restoring") else "局部位置保持"
+            tone, title = "warn", action + " · 剩 " + _number(laser.get("remaining_s"), "s")
+            detail = ("目标净空 " + _number(laser.get("target_m"), "m")
+                      if laser.get("restoring") else laser["reason"])
+            keys = [detail + " · 暂停期间确认无效"]
         elif laser.get("stage"):
             if laser.get("reason") == "正常":
                 title += " · 激光定高 " + _number(laser.get("target_m"), "m")

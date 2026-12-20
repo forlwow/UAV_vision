@@ -15,6 +15,14 @@ _TAKEOFF_RANGE_PROGRESS_M = 0.05
 
 
 @dataclass(frozen=True)
+class VinsHeight:
+    """原始 VINS 的世界系 Z，仅用同一连续段的增量复核回波。"""
+    stamp_s: float
+    z: float
+    epoch: int
+
+
+@dataclass(frozen=True)
 class Estimate:
     position: Tuple[float, float, float]
     velocity: Tuple[float, float, float]
@@ -22,6 +30,7 @@ class Estimate:
     tilt_deg: float
     valid: bool
     reset_count: int
+    vins: Optional[VinsHeight] = None
 
     @property
     def settled(self):

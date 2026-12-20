@@ -33,6 +33,10 @@ from std_msgs.msg import String                   # noqa: E402
 G = 9.81
 scenario = sys.argv[1] if len(sys.argv) > 1 else "normal"
 dropouts = None
+drift = scenario == "patrol_dot20_laser_drift"
+if drift:
+    from laser_dropout import DriftDropout
+    dropouts = DriftDropout()
 if scenario in ("patrol_dot20_laser_resume", "patrol_dot20_laser_timeout"):
     from laser_dropout import Dropouts
     dropouts = Dropouts(timeout=scenario.endswith("_timeout"))
@@ -184,6 +188,7 @@ class Vehicle(object):
         self.max_tilt = 0.0
         self.disarm_air = False
         self.land_requests = 0
+        self.bias = self.bias_rate = self.tilt_x = self.tilt_y = 0.
         self.log = []
 
     def on_sp(self, m):
@@ -191,6 +196,8 @@ class Vehicle(object):
             self.sp, self.sp_t = m, time.time()
 
     def step(self, dt):
+        if drift:
+            self.bias, self.bias_rate, self.tilt_x, self.tilt_y = dropouts.disturbance()
         with self.lock:
             sp, fresh = self.sp, time.time() - self.sp_t < 0.5
         a_cmd = [0.0, 0.0, 0.0]
@@ -204,6 +211,8 @@ class Vehicle(object):
                                                     sp.acceleration_or_force.z]
             vc = [vff[i] + (0.0 if tm & (1 << i) else self.KP * (pos[i] - self.p[i]))
                   for i in range(3)]
+            if drift:
+                vc[2] -= self.bias_rate + (0. if tm & 4 else self.KP * self.bias)
             a_cmd = [aff[i] + self.KV * (vc[i] - self.v[i]) for i in range(3)]
             if not tm & 1024:
                 e = math.atan2(math.sin(sp.yaw - self.yaw), math.cos(sp.yaw - self.yaw))
@@ -262,7 +271,7 @@ class Vehicle(object):
             self.max_tilt = max(self.max_tilt, math.degrees(tilt))
 
     def quat(self):
-        ah = [self.a[0], self.a[1], 0.0]
+        ah = [self.a[0] + G * self.tilt_x, self.a[1] + G * self.tilt_y, 0.0]
         n = math.hypot(ah[0], ah[1])
         th = math.atan(n / G)
         k = [-ah[1] / n, ah[0] / n, 0.0] if n > 1e-6 else [1.0, 0.0, 0.0]   # z × a_h
@@ -314,7 +323,7 @@ def command(**kw):
 PARAMS = {"COM_OBL_ACT": ("i", 2), "MPC_TILTMAX_AIR": ("r", 25.0), "MPC_XY_VEL_MAX": ("r", 5.0)}
 if height_active:
     PARAMS.update(COM_OBL_ACT=("i", 0), COM_OBL_RC_ACT=("i", 4), COM_OF_LOSS_T=("r", 1.0),
-                  EKF2_HGT_MODE=("i", 3), EKF2_RNG_AID=("i", 0), MPC_ALT_MODE=("i", 0))
+                  EKF2_HGT_MODE=("i", 0 if drift else 3), EKF2_RNG_AID=("i", 0), MPC_ALT_MODE=("i", 0))
 
 
 def param_get(param_id=""):
@@ -451,6 +460,9 @@ def sim_loop():
         now = time.time()
         k += 1
         q = veh.quat()
+        if drift:
+            dropouts.sense(k, now, q, ground_clearance + veh.p[2])
+            veh.max_tilt = max(veh.max_tilt, dropouts.peak_tilt)
         veh.hist.append((now, list(veh.p), veh.yaw))
         if len(veh.hist) > 2000:
             del veh.hist[:1000]
@@ -459,7 +471,7 @@ def sim_loop():
             m.header.stamp = rospy.Time(now)
             m.pose.position.x, m.pose.position.y, m.pose.position.z = (
                 veh.p[0] + random.gauss(0, 0.001), veh.p[1] + random.gauss(0, 0.001),
-                veh.p[2] + random.gauss(0, 0.001))
+                veh.p[2] + veh.bias + random.gauss(0, 0.001))
             (m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z,
              m.pose.orientation.w) = q
             rospy._pub("/mavros/local_position/pose", m)
@@ -467,11 +479,13 @@ def sim_loop():
             if height_active or patrol:
                 t.header.stamp = m.header.stamp
             t.twist.linear.x, t.twist.linear.y, t.twist.linear.z = veh.v
+            t.twist.linear.z += veh.bias_rate
             rospy._pub("/mavros/local_position/velocity_local", t)
         vins_lost = scenario == "patrol_nav_loss" and (veh.p[0] > 0.35 or vins_lost)
         if k % 20 == 0 and not vins_lost:                  # 10Hz vins
             o = Odometry()
             o.header.stamp = rospy.Time(now)
+            o.header.frame_id = "world"
             o.pose.pose.position.x, o.pose.pose.position.y, o.pose.pose.position.z = veh.p
             rospy._pub("/vins_estimator/odometry", o)
         if k % 40 == 0:
@@ -555,6 +569,8 @@ if height_active:
     ground_slant = ground_clearance - sensor_offset
 
     def simulated_clearance():
+        if drift:
+            return dropouts.sensor.snapshot(rospy.Time.now().to_sec())
         if dropouts and time.monotonic() < dropouts.until:
             return GroundClearanceObservation(reason="stale_range")
         clearance = ground_clearance + veh.p[2]
@@ -763,8 +779,11 @@ if patrol:
             handoff = next(p for p in progress if p["state"] == "patrol_handoff")
             summary = handoff["summary"]
             assert (handoff["waypoint_id"], handoff["sector_index"]) == ("P1", 2)
-            assert summary["completed_sectors"] == 1 and summary["review_count"] == 3, summary
-            assert 5.5 < summary["laser_wait_s"] < 9., summary
+            assert summary["completed_sectors"] == 1 and summary["review_count"] == (2 if drift else 3), summary
+            if drift:
+                assert 5. < summary["laser_wait_s"] < 10., summary
+            else:
+                assert 5.5 < summary["laser_wait_s"] < 9., summary
         assert rc == 0, rc
     elif scenario == "patrol_handoff_dock":
         assert any(p["state"] == "patrol_review" for p in progress), "没有进入人工确认阶段"

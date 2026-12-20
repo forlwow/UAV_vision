@@ -42,7 +42,7 @@ from vision_bridge import make_T_BC
 SCENARIOS = ('patrol_dot20_loss', 'patrol_dot20_dock', 'patrol_dot20_dash', 'patrol_dot20_side_dash',
              'patrol_dot20_dock_height', 'patrol_dot20_follow', 'patrol_dot20_follow_loss',
              'patrol_dot20_laser_dock', 'patrol_dot20_laser_dash', 'patrol_dot20_laser_resume',
-             'patrol_dot20_laser_timeout')
+             'patrol_dot20_laser_timeout', 'patrol_dot20_laser_drift')
 
 
 class Search(unittest.TestCase):

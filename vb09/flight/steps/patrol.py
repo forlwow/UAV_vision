@@ -136,7 +136,8 @@ class PatrolObserve(Step):
                     self._stats["laser_wait_s"] += ctx.laser_pause_s - paused
                     raise _ResumeWaypoint(position)
                 return now.to_sec(), dt, replace(est, position=position)
-            if time.monotonic() - started > F.height.laser.timeout + .2:
+            elapsed = time.monotonic() - started - (getattr(ctx, "laser_pause_s", 0.) - paused)
+            if elapsed > F.height.laser.timeout + .2:
                 _land("巡逻激光定高未就绪")
 
     def _leg(self, ctx, start, goal, waypoint_id, returning=False):
