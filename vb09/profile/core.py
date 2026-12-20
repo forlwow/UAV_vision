@@ -786,16 +786,14 @@ def finalize(report, g):
       dry-run → 打印(文本或 JSON)后 exit 0
     否则把警告并进 report，返回给启动摘要用。
     """
-    height = HeightConfig.from_knobs(report["knobs"])
-    height = height.for_mission("patrol_plan" in report, g.get("MISSION_MODE") == "dock"
-                                and not g.get("GATE_DOCK_FOLLOW"))
-    if height.agl_primary != report["knobs"].get("agl_primary", "关闭"):
-        report["warnings"].append(f"当前任务未使用部分激光定高阶段，实际范围为{height.agl_primary}。")
-    if height.agl_primary == "全局":
-        report["warnings"].append("全局激光主高度已统一启用激光起飞和正常下降。视觉抵近、移动跟随和穿环仍用原控制。")
-    if height.agl_primary != "关闭":
-        report["lines"].append(f"激光主高度 {height.agl_primary} · {height.agl_surface} · "
-                               f"垂直限速 {height.agl_cruise_vz:g} m/s · 失效{height.agl_loss}")
+    requested = HeightConfig.from_knobs(report["knobs"])
+    height = requested.for_mission("patrol_plan" in report, g.get("MISSION_MODE") == "dock"
+                                   and not g.get("GATE_DOCK_FOLLOW"))
+    if requested != height:
+        report["warnings"].append(f"未安排的巡逻或定点停靠不接管高度。生效配置为{height.hold_summary}。")
+    if height.has_hold:
+        report["lines"].append(f"{height.hold_summary} · {height.agl_surface} · "
+                               f"垂直限速 {height.agl_cruise_vz:g} m/s · {height.recovery_summary}")
     try:
         e, w = check_effective(g, protected_takeoff=height.active, patrol_mode="patrol_plan" in report)
     except Exception as ex:          # 校验自己出错 = 无法证明安全 = 拒绝起飞

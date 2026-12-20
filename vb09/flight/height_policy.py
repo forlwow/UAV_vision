@@ -123,7 +123,7 @@ class HeightPolicy:
         started, _, stamp = self._stable
         return now - started >= seconds and obs.stamp_s - stamp >= seconds * 0.8
 
-    def update(self, now, phase, segment, obs, estimate, reference=None):
+    def update(self, now, phase, segment, obs, estimate, reference=None, *, range_wait=False):
         if self.decision.state == "fault":
             return self.decision
         c = self.config
@@ -155,7 +155,7 @@ class HeightPolicy:
             self.decision = (self._land(now, obs, estimate) if c.laser_landing
                              else Decision("local_z", "local_z_descent"))
         elif phase == "gate" and c.agl_mode != "关闭":
-            decision = self._cruise(now, obs, estimate, stage[1])
+            decision = self._cruise(now, obs, estimate, stage[1], range_wait=range_wait)
             self.decision = decision if c.agl_mode == "启用" else replace(
                 decision, vz=None, blocks_mission=False)
         else:
@@ -361,7 +361,7 @@ class HeightPolicy:
         return (direction * (z - ref_z) < -0.10
                 or (height is not None and direction * (height - ref_height) < -0.15))
 
-    def _cruise(self, now, obs, estimate, excluded):
+    def _cruise(self, now, obs, estimate, excluded, *, range_wait=False):
         c = self.config
         running = c.agl_mode == "启用"
         if excluded and (self._holding is None or not running):
@@ -380,6 +380,9 @@ class HeightPolicy:
             self._rearm = self._stable = None
         if not obs.valid or not estimate.valid:
             reason = "range_" + obs.reason if not obs.valid else "estimate_invalid"
+            if (running and range_wait and estimate.valid and not obs.valid
+                    and self._holding is None and self._violation is None):
+                return Decision("range_wait", reason)
             if running:
                 return self.fault(reason)
             self._holding = self._violation = self._stable = self._correction = None

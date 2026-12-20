@@ -92,6 +92,45 @@ test("manual J uses live landing config, descent reports the actual controller",
   assert.doesNotMatch($("#hint-t").textContent, /按 L/);
 });
 
+test("laser wait replaces old review instructions and yields to landing", () => {
+  const {$, run} = view();
+  run("S.mode='ros'; isGatePhase = p => p === 'gate'; SEG = {}; PHASE = {};");
+  run(`var paused={phase:'gate',gate:{seg:'patrol_review'},patrol:{state:'patrol_review'},
+    height_protection:{latest:{laser_hold:{paused:true, reason:'复核稳定回波',remaining_s:1.23}}}};
+    updateHint(paused)`);
+  assert.match($("#hint-t").textContent, /局部位置保持.*复核稳定回波.*1.23 s.*确认无效.*L 请求 PX4/);
+  assert.doesNotMatch($("#hint-t").textContent, /y 回车|T 恢复/);
+  run("updateHint({...paused,land:true})");
+  assert.doesNotMatch($("#hint-t").textContent, /复核稳定回波/);
+});
+
+test("stage overrides stay visible for global preset and survive round trip", () => {
+  const {$, run} = view();
+  run(`var stages = ["agl_takeoff","agl_manual","agl_patrol","agl_dock","agl_landing"];
+    var names = [...stages, "agl_primary","agl_recovery","agl_wait_s","agl_reacquire_s"];
+    var controls = names.map(k => Object.assign($('[data-k="'+k+'"]'), {dataset:{k},value:""}));
+    document.querySelector = $;
+    $$ = q => q === "#cfg-form [data-k]" ? controls : [];
+    $("#cfg-adv").querySelectorAll = () => [];
+    SCHEMA = {knobs:names.map(key=>({key}))};
+    controls[1].value = "局部 Z"; controls[2].value = "激光定高";
+    controls[5].value = "全局"; controls[6].value = "直接处置";
+    applyTaskFilter()`);
+  assert.ok(run(`stages.every(k=>!$('.f[data-f="'+k+'"]').hidden)`));
+  assert.equal($('.f[data-f="agl_wait_s"]').hidden, true);
+  assert.equal(run("readKnobs().agl_manual"), "局部 Z");
+  assert.equal(run("readKnobs().agl_patrol"), "激光定高");
+  assert.equal(run("readKnobs().agl_takeoff"), undefined);
+  run('controls[6].value="自动续飞"; applyTaskFilter()');
+  assert.equal($('.f[data-f="agl_reacquire_s"]').hidden, false);
+  run(`nz = Number.isFinite; fx = String; drawTop = drawHeight = () => {};
+    PREVIEWS.dash.rows = () => "";
+    renderPreview({ok:true, derived:{height_protection:{agl_takeoff:"激光辅助",agl_landing:"局部 Z",
+      agl_manual:"局部 Z",agl_patrol:"激光定高",agl_dock:"局部 Z",agl_surface:"短草地",agl_recovery:"自动续飞",
+      agl_wait_s:3,agl_reacquire_s:.5,agl_loss:"请求 PX4 降落"}}})`);
+  assert.match($("#pv-env").innerHTML, /局部 Z \/ 激光定高 \/ 局部 Z.*短草地.*3 s.*0.5 s.*自动续飞.*激光辅助 \/ 局部 Z/);
+});
+
 test("laser fault in manual suppresses patrol restart and reanchor hints", () => {
   const {$, run} = view();
   run("S.mode='ros'; isGatePhase = p => p === 'gate'; SEG = {}; PHASE = {};");

@@ -38,9 +38,9 @@ def print_config_summary():
     L = rospy.loginfo
     W = rospy.logwarn
     route = live_route(F.site_report)
-    if F.height is not None and F.height.config.agl_primary != "关闭":
+    if F.height is not None and F.height.config.has_hold:
         hc = F.height.config
-        L(f"  激光主高度 {hc.agl_primary} · {hc.agl_surface} · 垂直限速 {hc.agl_cruise_vz:g} m/s · 失效{hc.agl_loss}")
+        L(f"  {hc.hold_summary} · {hc.agl_surface} · 垂直限速 {hc.agl_cruise_vz:g} m/s · {hc.recovery_summary}")
     if route:
         spec = _ms.MODE_SPECS.get(C.MISSION_MODE, {})
         L("=" * 64)

@@ -220,7 +220,9 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 
 **`L`** 跳过或中断上述两种下降，请求 PX4 `AUTO.LAND`。同批按键以 X、L、J 为优先顺序。连按 L 不重复发送切换请求，也不重新进入缓降。**冲刺和制动期间仍延后执行**，`gate.land_deferred` 记录原因。飞手接管后程序不抢回控制权。断连、低电量和定位异常等系统请求保留原路径。
 
-档案 `agl_primary=全局` 将生效的起飞及正常降落参照统一设为「激光辅助」。分段选项保留独立起降设置。新增定高段在 `height_protection.latest.laser_hold` 上报阶段、目标净空、滤波净空、速度、有效性和故障。实际指令以 `height_protection.latest.effective` 为准，`LASER_VZ` 保留 XY 与偏航，只给 Z 速度，位置 Z 无效。见[激光主高度配置与验证](validation/2026-12-17-laser-primary.md)。
+`agl_primary` 是预设。档案显式指定的 `agl_takeoff`、`agl_manual`、`agl_patrol`、`agl_dock`、`agl_landing` 优先。查看 `derived.height_protection` 和遥测 `height_protection.config` 核对实际五段值。未启用巡逻或定点停靠时，相应项解析为「局部 Z」。`agl_recovery`、`agl_wait_s`、`agl_reacquire_s` 和 `agl_loss` 只控制手动、巡逻和定点停靠的激光定高异常。见[字段、交接条件与故障注入](validation/2026-12-20-laser-recovery.md)。
+
+`height_protection.latest.laser_hold` 上报阶段、目标净空、滤波净空、速度、原因、故障及 `paused`、`ready`、`wait_s`、`remaining_s`、`resumes`。复核期间即使 `ready=true` 也必须等任务线程确认。`latest.effective.mode=LASER_VZ` 时保留 XY 与偏航，只给 Z 速度。切到 `LASER_WAIT` 时固定局部 XYZ 和航向，速度前馈全部无效。启用独立净空保护时，允许短时等待的缺测可见 `decision.state=range_wait`。`height_control.jsonl` 的 `laser_resumed` 事件记录恢复位置和净空。`patrol.summary.laser_wait_s` 单列巡逻中已恢复的暂停时长，不计入航行、扫视和复核用时。
 
 遥测 `mission` 给出任务状态，`land` 表示收到 LAND 请求，正常 J 不设置该标志。`landing_handoff` 取值为未开始（null）、请求中（requested）、模式已确认（confirmed）、未确认（unconfirmed）或飞手接管（pilot_takeover）。网页和终端显示交接状态，实际触地上锁另查飞控状态。L 不能保证避障、立即刹停或模式切换成功。
 

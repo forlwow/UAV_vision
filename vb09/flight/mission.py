@@ -9,6 +9,7 @@ vb09/flight/mission.py —— 穿环任务: 一次尝试的状态机 (GateRun) �
 import sys
 import json
 import math
+import time
 
 import rospy
 import gate_plan as gp      # 同目录, 纯函数
@@ -93,6 +94,7 @@ class MissionCtx:
         self.commit_prompt = None
         self.hold_deadline = None
         self.laser_ref = None
+        self.laser_pause_s = 0.
         self.takeoff_datum = z_hold - C.TAKEOFF_HEIGHT
 
     def set_mission_state(self, state, *, stage=None, pending=None, reason=""):
@@ -207,7 +209,7 @@ class MissionCtx:
 
     def check_laser(self):
         h = F.height
-        if h is None or h.config.agl_primary == "关闭" or h.laser_released:
+        if h is None or not h.config.has_hold or h.laser_released:
             return
         h.decision()
         fault = h.laser_status()["fault"]
@@ -220,6 +222,34 @@ class MissionCtx:
         self.clear_pending_auth(clear_selection=True, why="激光主高度失效")
         rospy.logerr(f"[定高] {fault}，转局部 Z 手动，本次禁止自动任务。J 正常降落 / L 紧急降落")
         raise GateBack("激光主高度失效：" + fault)
+
+    def wait_laser(self):
+        """保持任务调用栈，等待发布器验证回波。此处不推进计时、航段或授权。"""
+        h = F.height
+        if self.laser_ref is None or h is None or not h.laser_status()["paused"]:
+            return
+        started = time.monotonic()
+        rospy.logwarn(f"[定高] {self.seg} 暂停，锁定局部位置，等待可信测距，旧确认无效")
+        while True:
+            self._poll_operator(dash=False)
+            self.wait_height_protection()
+            self.check_laser()
+            if self.patrol and F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S) is None:
+                raise HeightFault("estimate_invalid")
+            if h.resume_laser(F.setpoint, self.laser_ref):
+                break
+            if time.monotonic() - started > h.laser.timeout + .2:
+                raise HeightFault("激光接管未响应")
+            self.rate.sleep()
+        self.clear_pending_auth(clear_selection=self.patrol, why="激光恢复，清除旧授权")
+        self.laser_pause_s += time.monotonic() - started
+        self.last_t = rospy.Time.now().to_sec()
+        self.yaw_sp = F.tele.yaw_measured()
+        if h.config.agl_recovery == "恢复后转手动" and self.seg != "manual":
+            if self.keys is None:
+                raise HeightFault("激光恢复后无法转手动，终端不可用")
+            raise GateBack("测距恢复，按档案回手动")
+        rospy.loginfo(f"[定高] 可信测距已恢复，继续 {self.seg}，暂停 {time.monotonic()-started:.2f} s")
 
     def fail(self, why):
         raise GateStop(why)
@@ -340,6 +370,8 @@ class MissionCtx:
         except Exception as e:
             rospy.logwarn_throttle(C.THROTTLE_S, f"[gate] 遥测/日志出错 (不影响飞行): {e}")
         self.rate.sleep()
+        if self.laser_ref is not None:
+            self.wait_laser()
         return dt
 
     def _telem_and_log(self, now):
@@ -699,7 +731,14 @@ class MissionCtx:
                 log_progress(f"    [manual] d=({pn[0]-F.INITIAL_X:+.2f},{pn[1]-F.INITIAL_Y:+.2f},"
                              f"{pn[2]-F.INITIAL_Z:+.2f}) yaw={math.degrees(yaw):+.0f}°  {seen}  "
                              f"(无按键 {idle:.0f}s / {C.GATE_MANUAL_TIMEOUT:.0f}s)")
+            pause_before = self.laser_pause_s
             dt = self.tick()
+            if self.laser_pause_s != pause_before:
+                # 丢弃失效前的长按速度和未到达的平移目标，不追赶暂停期间的键盘输入。
+                tx, ty = self.pos()[:2]
+                yaw = self.yaw_sp
+                vbx = vby = vz = yr = dt = 0.
+                t_key += self.laser_pause_s - pause_before
         self.check_laser()
         if self.laser_ref is not None:
             tz = self.pos()[2]

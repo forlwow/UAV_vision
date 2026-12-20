@@ -41,7 +41,8 @@ from vision_bridge import make_T_BC
 
 SCENARIOS = ('patrol_dot20_loss', 'patrol_dot20_dock', 'patrol_dot20_dash', 'patrol_dot20_side_dash',
              'patrol_dot20_dock_height', 'patrol_dot20_follow', 'patrol_dot20_follow_loss',
-             'patrol_dot20_laser_dock', 'patrol_dot20_laser_dash')
+             'patrol_dot20_laser_dock', 'patrol_dot20_laser_dash', 'patrol_dot20_laser_resume',
+             'patrol_dot20_laser_timeout')
 
 
 class Search(unittest.TestCase):
@@ -482,8 +483,10 @@ def run_scenario(scenario):
     except subprocess.TimeoutExpired as exc:
         print(scenario, '超时', (exc.stdout or b'').decode('utf8', 'replace')[-2000:])
         return False
+    expected = (('持续断流按期结束巡逻，仅交接 PX4 一次',) if scenario == 'patrol_dot20_laser_timeout'
+                else ('20cm 确认', '巡逻结果'))
     if (p.returncode or 'Traceback' in p.stdout or '[stub] callback error' in p.stdout or '遥测/日志出错' in p.stdout
-            or '20cm 确认' not in p.stdout or '巡逻结果' not in p.stdout):
+            or not all(token in p.stdout for token in expected)):
         print(p.stdout)
         return False
     print(p.stdout.split('======\n')[-1])

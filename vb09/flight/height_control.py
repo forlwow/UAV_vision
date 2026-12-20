@@ -459,6 +459,26 @@ class HeightControl:
         with self._lock:
             return self.laser.snapshot()
 
+    def resume_laser(self, setpoint, ref):
+        """任务线程确认已暂停。新设定值生效前发布器始终锁住原地位置。"""
+        with self._lock:
+            if (self._handoff or self.laser_released or self.policy.decision.blocks_mission
+                    or (self.config.agl_mode == "启用" and self.policy.decision.state in (
+                        "pending", "rearming", "range_wait"))
+                    or self.laser.ref != ref or not self.laser.ready):
+                return False
+            est = self.estimate(rospy.Time.now())
+            if not est.valid or est.reset_count != self.policy.reset_count:
+                raise HeightFault("estimate_invalid_at_restart")
+            if not self.laser.resume(time.monotonic(), est, self.observe()):
+                return False
+            # 清除旧 XY 速度前馈、转头目标。巡逻下一拍从实测位置重算剩余航段。
+            h = self.laser.filtered if ref[0] in ("patrol", "check") else self.laser.target
+            setpoint.set_zhold_mode(*est.position[:2], h - self.laser.offset, est.yaw, laser_ref=ref)
+            self.records.append(dict(event="laser_resumed", stage=ref[0], stamp=rospy.Time.now().to_sec(),
+                                     position=est.position, clearance_m=self.laser.filtered))
+            return True
+
     def release_laser(self, setpoint, estimate):
         with self._lock:
             self.laser_released = True
@@ -468,7 +488,7 @@ class HeightControl:
     def publish(self, pub, setpoint, phase, segment, takeover, land_requested, local_ceiling):
         with self._lock:
             ref = None
-            if self.config.agl_primary != "关闭":
+            if self.config.has_hold:
                 requested, mode, ref = setpoint.build_msg(with_reference=True)
             else:
                 requested, mode = setpoint.build_msg(with_mode=True)
@@ -482,23 +502,27 @@ class HeightControl:
             reference = None
             if self.config.active and land_requested and phase in ("takeoff", "descend") and self._handoff is None:
                 self._handoff = {"state": "requested", "reason": "land_requested"}
+            now = time.monotonic()
+            laser_active = (ref is not None and phase == "gate" and not self.laser_released and not self._handoff
+                            and not land_requested and not takeover and matches_segment(ref[0], segment)
+                            and self.config.primary_for("patrol" if ref[0] == "check" else ref[0]))
             if self._handoff is not None:
                 decision = self.policy.decision
             else:
                 if phase == "takeoff" and self.policy.bootstrap_pending:
                     reference = self._observe_bootstrap()
-                decision = self.policy.update(time.monotonic(), phase, segment, obs, estimate, reference)
+                bridge = (laser_active and not obs.valid and self.laser.ref == ref
+                          and self.laser.can_bridge(now, estimate, obs))
+                decision = self.policy.update(now, phase, segment, obs, estimate, reference, range_wait=bridge)
             laser_vz = None
-            if (ref and phase == "gate" and not self.laser_released and not self._handoff
-                    and not land_requested and not takeover and decision.vz is None
-                    and matches_segment(ref[0], segment)
-                    and self.config.primary_for("patrol" if ref[0] == "check" else ref[0])):
+            if laser_active and decision.vz is None:
                 if not estimate.valid or estimate.reset_count != self.policy.reset_count:
                     decision = self.policy.fault("estimate_invalid" if not estimate.valid else "suspected_local_reset")
                 else:
-                    laser_vz = self.laser.update(time.monotonic(), ref, requested.position.z,
+                    laser_vz = self.laser.update(now, ref, requested.position.z,
                                                  self.policy.baseline, obs, estimate, self.limits)
-                    if laser_vz > 0 and estimate.position[2] >= local_ceiling - self.config.agl_margin_m:
+                    if ((laser_vz > 0 or self.laser.anchor is not None)
+                            and estimate.position[2] >= local_ceiling - self.config.agl_margin_m):
                         decision = self.policy.fault("local_z_ceiling_margin")
                     if self.laser.fault and self.config.agl_loss == "请求 PX4 降落":
                         decision = self.policy.fault("激光主高度失效：" + self.laser.fault)
@@ -526,6 +550,13 @@ class HeightControl:
                     vz = 0.0 if self._handoff or land_requested else decision.vz
                     msg = height_velocity_msg(requested, anchor, vz)
                     mode = "XY_HOLD_VZ"
+            elif laser_vz is not None and self.laser.anchor is not None and not self.laser.fault:
+                # 中断时保持 OFFBOARD，改发一次性锁定的局部 XYZ 位置，屏蔽全部速度前馈。
+                x, y, z, yaw = self.laser.anchor
+                msg = height_velocity_msg(requested, (x, y, yaw), 0.)
+                msg.type_mask = (msg.type_mask | PositionTarget.IGNORE_VZ) & ~PositionTarget.IGNORE_PZ
+                msg.position.z = z
+                mode = "LASER_WAIT"
             elif laser_vz is not None:
                 # 保留航段 XY 位置、速度前馈和偏航。绝不能复用固定 XY 的起降指令。
                 msg.type_mask = (msg.type_mask | PositionTarget.IGNORE_PZ) & ~PositionTarget.IGNORE_VZ
@@ -555,7 +586,7 @@ class HeightControl:
                            "handoff": self._handoff, "requested": request_packet, "effective": self.effective}
             if reference is not None:
                 self.latest["bootstrap_reference"] = asdict(reference)
-            if self.config.agl_primary != "关闭":
+            if self.config.has_hold:
                 self.latest["laser_hold"] = self.laser.snapshot()
             if decision.state == "fault" and self.policy.motion_fault_details is not None:
                 self.latest["height_comparison"] = self.policy.motion_fault_details

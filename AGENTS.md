@@ -13,7 +13,8 @@
 | J 正常降落、L 请求 PX4 紧急降落与连发回归 | [双键操作与验证](docs/validation/2026-12-16-landing-keys.md) |
 | 已知问题 [#31](https://github.com/forlwow/UAV_vision/issues/31) · 冲刺 G/Y 积压与长按连发 | [复现与验收标准](docs/validation/2026-12-15-confirm-landing.md) · [按键诊断](docs/validation/commit_key_repeat.py) |
 | 当前 20 cm 红点搜索、人工取消、斜视抵近、穿环和失联回归 | [回归说明](docs/validation/2026-12-15-dot20.md) · [测试入口](tools/reddot_mission_test.py) |
-| 激光主高度、短草地滤波、穿环交接与异常处理 | [配置与离线验证](docs/validation/2026-12-17-laser-primary.md) · [专项测试](tools/laser_hold_test.py) · [早期辅助方案](docs/LASER_HEIGHT_DESIGN.md) |
+| 五段独立定高、断流接管与续飞 | [配置与断流验证](docs/validation/2026-12-20-laser-recovery.md) · [故障注入](sim/laser_dropout.py) · [专项测试](tools/laser_hold_test.py) |
+| 激光主高度、短草地滤波与穿环交接 | [首版验证](docs/validation/2026-12-17-laser-primary.md) · [早期辅助方案](docs/LASER_HEIGHT_DESIGN.md) |
 | 四航点耗时、连续旋转估算、运动模糊测试、照片检测与闭环仿真 | [2026-12-15 验证记录](docs/validation/2026-12-15.md) |
 | 起飞到穿环的测试覆盖、红点侧视、1–10 m 模拟检出率与边界 | [侧视和覆盖评估](docs/validation/2026-12-15-reddot.md) · [数值结果](docs/validation/reddot_photo_sweep.csv) |
 | 开发约束、模块地图、改动后的检查命令 | [开发指南第 0 节及 A/B 节](docs/DEV_GUIDE.md) |

@@ -125,6 +125,31 @@ class PatrolPreviewTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(from_terminal["derived"]["patrol"], route)
 
+    def test_independent_laser_stages_round_trip_to_live_dry_run(self):
+        _, schema = self.request("/api/schema")
+        fields = {k["key"]: k for k in schema["knobs"]}
+        stages = dict(agl_takeoff="局部 Z", agl_manual="局部 Z", agl_patrol="激光定高",
+                      agl_dock="局部 Z", agl_landing="激光辅助")
+        for k, setting in stages.items():
+            self.assertEqual(fields[k]["default"], "沿用预设")
+            self.assertIn(setting, fields[k]["choices"])
+        knobs = dict(KNOBS, **stages, agl_primary="全局", agl_recovery="自动续飞",
+                     agl_wait_s="4.5", agl_reacquire_s="0.7", agl_loss="转手动")
+        plan = dict(PLAN, heading_reference="takeoff_heading")
+        body = {"name": "laser_split", "knobs": knobs, "patrol": {"enabled": True, "plan": plan}}
+        _, preview = self.request("/api/preview", body)
+        self.assertTrue(preview["launcher_ok"], preview)
+        effective = preview["derived"]["height_protection"]
+        self.assertEqual({k: effective[k] for k in stages}, stages)
+        self.assertEqual((effective["agl_wait_s"], effective["agl_reacquire_s"]), (4.5, .7))
+        code, saved = self.request("/api/save", dict(body, launcher=True))
+        self.assertEqual(code, 200, saved)
+        _, site = self.request("/api/site?name=laser_split")
+        self.assertEqual(site["knobs"]["agl_loss"], "转手动")
+        code, checked = self.terminal("laser_split", "--patrol-live", "--dry-run")
+        self.assertEqual(code, 0, checked)
+        self.assertEqual(checked["derived"]["height_protection"], effective)
+
     def test_takeoff_heading_preview_and_rehearsal_need_no_enu_bearing(self):
         plan = dict(PLAN, heading_reference="takeoff_heading")
         del plan["site_yaw_enu_deg"]

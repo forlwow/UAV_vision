@@ -108,10 +108,10 @@ function applyTaskFilter() {
     f.classList.toggle("other-task", offTask);
     if (offMode && el && el.value !== "") hiddenSet.push(k);
   }
-  const allLaser = document.querySelector('[data-k="agl_primary"]')?.value === "全局";
-  for (const name of ["agl_takeoff", "agl_landing"]) {
+  const immediate = document.querySelector('[data-k="agl_recovery"]')?.value === "直接处置";
+  for (const name of ["agl_wait_s", "agl_reacquire_s"]) {
     const field = document.querySelector(`.f[data-f="${name}"]`);
-    if (field) field.hidden = allLaser;
+    if (field) field.hidden = immediate;
   }
   for (const fs of $$("#cfg-form fieldset")) fs.hidden = ![...fs.querySelectorAll(".f")].some(f => !f.hidden);
   const adv = $("#cfg-adv");
@@ -414,9 +414,10 @@ function renderPreview(r) {
     const row = (k, val) => `<dt>${k}</dt><dd class="num">${val}</dd>`;
     const hc = d.height_protection;
     const heightRows = hc ? [
-      row("激光主高度", esc(hc.agl_primary || "关闭")),
-      hc.agl_primary && hc.agl_primary !== "关闭"
-        ? row("地面 / 垂直限速 / 失效", `${esc(hc.agl_surface)} / ${fx(hc.agl_cruise_vz, 2)} m/s / ${esc(hc.agl_loss)}`) : "",
+      row("手动 / 巡逻 / 定点停靠", [hc.agl_manual, hc.agl_patrol, hc.agl_dock].map(v => esc(v || "—")).join(" / ")),
+      [hc.agl_manual, hc.agl_patrol, hc.agl_dock].includes("激光定高")
+        ? row("地面 / 垂直限速", `${esc(hc.agl_surface)} / ${fx(hc.agl_cruise_vz, 2)} m/s`)
+          + row("断流处理", esc(laserRecoveryText(hc))) : "",
       row("飞行净空保护", esc(hc.agl_mode)),
       row("飞行净空下限 / 上限", ["min", "max"].map(side =>
         hc[`agl_${side}_enable`] === "启用" ? `${fx(hc[`agl_${side}_m`], 2)} m` : "关").join(" / ")),

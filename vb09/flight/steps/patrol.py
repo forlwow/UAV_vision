@@ -27,6 +27,14 @@ PATROL_DRIFT_MAX_M = 0.80
 PATROL_Z_SPEED_MAX = 1.0
 
 
+class _ResumeWaypoint(Exception):
+    """发布器已恢复定高，舍弃旧航段前馈、扫视样本及复核快照。"""
+
+    def __init__(self, position):
+        super().__init__("从实测位置重新接入航点")
+        self.position = position
+
+
 def _land(reason):
     request_land(reason)
     raise StepFail(reason, retry=False)
@@ -72,6 +80,7 @@ class PatrolObserve(Step):
             "transit_s": 0.0,
             "scan_s": 0.0,
             "review_wait_s": 0.0,
+            "laser_wait_s": 0.0,
             "end_reason": None,
         }
 
@@ -102,11 +111,13 @@ class PatrolObserve(Step):
             "transit_s": round(st["transit_s"], 2),
             "scan_s": round(st["scan_s"], 2),
             "review_wait_s": round(st["review_wait_s"], 2),
+            "laser_wait_s": round(st["laser_wait_s"], 2),
             "end_reason": st["end_reason"],
         }
 
     def _tick(self, ctx):
         started = time.monotonic()
+        paused = getattr(ctx, "laser_pause_s", 0.)
         while True:
             dt = ctx.tick()
             now = rospy.Time.now()
@@ -120,8 +131,12 @@ class PatrolObserve(Step):
             if status["stage"] == ref[0] and status["reason"] == "正常":
                 # 只对航段进度、到位与扫视使用等效航线高度，不动原始位姿和红点坐标。
                 z = ref[1] + status["filtered_m"] - F.height.policy.baseline
-                return now.to_sec(), dt, replace(est, position=(*est.position[:2], z))
-            if time.monotonic() - started > 1.0:
+                position = (*est.position[:2], z)
+                if ref[0] == "patrol" and getattr(ctx, "laser_pause_s", 0.) != paused:
+                    self._stats["laser_wait_s"] += ctx.laser_pause_s - paused
+                    raise _ResumeWaypoint(position)
+                return now.to_sec(), dt, replace(est, position=position)
+            if time.monotonic() - started > F.height.laser.timeout + .2:
                 _land("巡逻激光定高未就绪")
 
     def _leg(self, ctx, start, goal, waypoint_id, returning=False):
@@ -147,6 +162,7 @@ class PatrolObserve(Step):
         brake_dist = max(0.35, 0.50 * speed)
         a_max = 1.8
         t_start = rospy.Time.now().to_sec()
+        paused = getattr(ctx, "laser_pause_s", 0.)
         end = t_start + length / max(min(speed, 0.5 * leash), 0.1) + C.GATE_REPO_TIMEOUT
         progress, v_ff_cur, settle_s, unsteady_since = 0.0, 0.0, 0.0, None
         try:
@@ -188,10 +204,12 @@ class PatrolObserve(Step):
                     ctx.t_log = now
                     log_progress(f"    [patrol] {waypoint_id} 剩余 {vnorm(vsub(goal, est.position)):.2f} m")
         finally:
-            self._stats["transit_s"] += max(0.0, rospy.Time.now().to_sec() - t_start)
+            elapsed = rospy.Time.now().to_sec() - t_start - (getattr(ctx, "laser_pause_s", 0.) - paused)
+            self._stats["transit_s"] += max(0.0, elapsed)
 
     def _look(self, ctx, goal, yaw, dwell_s, *, reviewed_tracks=None):
         t_start = rospy.Time.now().to_sec()
+        paused = getattr(ctx, "laser_pause_s", 0.)
         end = t_start + abs(wrap_pi(yaw - ctx.yaw_sp)) / self.yaw_rate + C.GATE_REPO_TIMEOUT + dwell_s
         yaw_tol = math.radians(C.GATE_YAW_TOL_DEG)
         yaw_rate_max = math.radians(YAW_STILL_RATE_DEG)
@@ -256,7 +274,8 @@ class PatrolObserve(Step):
                 if now >= end:
                     _land("巡逻扫视到位超时")
         finally:
-            self._stats["scan_s"] += max(0.0, rospy.Time.now().to_sec() - t_start)
+            elapsed = rospy.Time.now().to_sec() - t_start - (getattr(ctx, "laser_pause_s", 0.) - paused)
+            self._stats["scan_s"] += max(0.0, elapsed)
 
     @staticmethod
     def _observe(ctx, now, began, stamps, tracks, excluded=(), scores=None):
@@ -340,6 +359,7 @@ class PatrolObserve(Step):
                           f"或 n 继续巡逻，然后按回车。")
         started = time.monotonic()
         end = started + budget
+        paused = getattr(ctx, "laser_pause_s", 0.)
         recover_until = None
         failed_at = None
         last_remaining = None
@@ -420,7 +440,7 @@ class PatrolObserve(Step):
                     rospy.loginfo(f"[巡逻] 已确认红点轨迹 {chosen}，结束巡逻并移交进入{mode_label}模式。")
                     return chosen
         finally:
-            elapsed = max(0.0, time.monotonic() - started)
+            elapsed = max(0.0, time.monotonic() - started - (getattr(ctx, "laser_pause_s", 0.) - paused))
             self._stats["review_wait_s"] += elapsed
             for tid in prompted:
                 budgets[tid] = max(0.0, budgets.get(tid, REVIEW_TIMEOUT_S) - elapsed)
@@ -475,8 +495,13 @@ class PatrolObserve(Step):
                 observed = f"{total_frames} 帧，红点轨迹 {sorted(seen_tracks)}" if total_frames else "缺少新鲜观测"
                 rospy.loginfo(f"[patrol] {point['id']} 扫视 {i + 1}/{count}，{observed}")
                 break
-        self._look(ctx, goal, yaw, 0.0)
-        return None
+        # 收尾回正时所有档位已完成，断流恢复只需重新回正，避免重复统计最后一档。
+        while True:
+            try:
+                self._look(ctx, goal, yaw, 0.0)
+                return None
+            except _ResumeWaypoint:
+                continue
 
     def _world_route(self, origin, anchor):
         ox, oy, oz = origin
@@ -523,7 +548,7 @@ class PatrolObserve(Step):
             raise ValueError("请先悬停稳住，再单独按 V")
         candidate = (tuple(est.position), est.yaw)
         self._world_route(origin, candidate)
-        if F.height is not None and F.height.config.primary_for("patrol"):
+        if F.height is not None and (F.height.config.primary_for("patrol") or F.height.config.primary_for("manual")):
             obs = F.height.observe()
             if not obs.valid:
                 raise ValueError("激光高度无效，不能设置 A")
@@ -583,13 +608,21 @@ class PatrolObserve(Step):
             reviewed0 = saved_reviewed if i == start_wp else set()
             if not (resume and i == start_wp and self._progress is not None):
                 self._progress = {"wp_idx": i, "sector_idx": sector0, "reviewed_tracks": set(reviewed0)}
-            self._leg(ctx, start, goal, point["id"])
             dx, dy, _ = vsub(goal, world[i - 1])
             if "look_yaw_deg" in point:
                 yaw = heading + math.radians(point["look_yaw_deg"])
             else:
                 yaw = math.atan2(dy, dx) if math.hypot(dx, dy) else ctx.yaw_sp
-            handoff = self._scan(ctx, goal, point, yaw, start_sector=sector0, reviewed_tracks=reviewed0)
+            while True:
+                try:
+                    self._leg(ctx, start, goal, point["id"])
+                    handoff = self._scan(ctx, goal, point, yaw, start_sector=sector0, reviewed_tracks=reviewed0)
+                    break
+                except _ResumeWaypoint as recovery:
+                    start = recovery.position
+                    sector0 = self._progress["sector_idx"]
+                    reviewed0 = set(self._progress["reviewed_tracks"])
+                    rospy.loginfo(f"[巡逻] 测距恢复，继续前往 {point['id']}，从第 {sector0 + 1} 档重新观察")
             if handoff is not None:
                 self._progress = None
                 handoff["z_ground"] = z_ground
@@ -608,5 +641,6 @@ class PatrolObserve(Step):
             f"统计：完成 {summary['completed_sectors']}/{summary['planned_sectors']} 档"
             f"（有效观测 {summary['valid_obs_sectors']}，缺测 {summary['missing_obs_sectors']}），"
             f"航行 {summary['transit_s']:.1f}s / 扫视 {summary['scan_s']:.1f}s / 确认等待 {summary['review_wait_s']:.1f}s"
+            f" / 激光等待 {summary['laser_wait_s']:.1f}s"
         )
         return None

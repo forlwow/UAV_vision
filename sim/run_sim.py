@@ -32,7 +32,11 @@ from std_msgs.msg import String                   # noqa: E402
 
 G = 9.81
 scenario = sys.argv[1] if len(sys.argv) > 1 else "normal"
-laser_primary = scenario in ("patrol_dot20_laser_dock", "patrol_dot20_laser_dash")
+dropouts = None
+if scenario in ("patrol_dot20_laser_resume", "patrol_dot20_laser_timeout"):
+    from laser_dropout import Dropouts
+    dropouts = Dropouts(timeout=scenario.endswith("_timeout"))
+laser_primary = dropouts is not None or scenario in ("patrol_dot20_laser_dock", "patrol_dot20_laser_dash")
 dot20_dash = scenario in ("patrol_dot20_dash", "patrol_dot20_side_dash", "patrol_dot20_laser_dash")
 dot20_height = scenario == "patrol_dot20_dock_height"
 dot20_follow = scenario in ("patrol_dot20_follow", "patrol_dot20_follow_loss")
@@ -116,7 +120,11 @@ with open(os.path.join(sites, "sim.conf"), "w") as f:
         f.write("mode=停靠\ndock_hold=12\ndock_follow=跟随红点\n")
     elif scenario.startswith("dock") or patrol:
         f.write("mode=停靠\ndock_hold=6\n")          # 停靠: 字符串旋钮只能写在档案里
-    if laser_primary:
+    if dropouts:
+        f.write("agl_takeoff=激光辅助\nagl_landing=激光辅助\nagl_manual=激光定高\n"
+                "agl_patrol=激光定高\nagl_dock=激光定高\nagl_surface=短草地\n"
+                "agl_mode=启用\nagl_min_enable=启用\nagl_max_enable=启用\n")
+    elif laser_primary:
         f.write("agl_primary=全局\nagl_surface=短草地\n")
     elif height_active:
         f.write("agl_mode=启用\nagl_min_enable=启用\nagl_max_enable=启用\nagl_takeoff=激光辅助\n")
@@ -336,7 +344,9 @@ if manual_land:
 def on_telemetry(m):
     data = json.loads(m.data)
     telem.append(data)
-    if dot20:
+    if dropouts:
+        dropouts.operator(data, scene, veh)
+    elif dot20:
         scene.operator(data, veh)
     if manual_land:
         seg = (data.get("gate") or {}).get("seg")
@@ -545,7 +555,11 @@ if height_active:
     ground_slant = ground_clearance - sensor_offset
 
     def simulated_clearance():
+        if dropouts and time.monotonic() < dropouts.until:
+            return GroundClearanceObservation(reason="stale_range")
         clearance = ground_clearance + veh.p[2]
+        if dropouts and time.monotonic() < dropouts.false_until:
+            clearance += .35
         if laser_primary and F.sub_mode_ref[0] in ("commit", "dash", "brake"):
             clearance = .30  # 纸张/下沿进入下视光路，不能改写轨迹。
         slant = clearance - sensor_offset
@@ -575,6 +589,11 @@ if os.environ.get("SIM_WEB_SEL"):                 # 手动测试: 起飞前网�
     threading.Thread(target=_web_sel, daemon=True).start()
 t_start = time.time()
 rc = S.main()
+if dropouts and dropouts.timeout:
+    # 故障退出只等到飞控确认接管。继续运行模拟机，另外检查自动降落到触地上锁。
+    until = time.monotonic() + 6.
+    while veh.armed and veh.mode == "AUTO.LAND" and time.monotonic() < until:
+        time.sleep(.02)
 rospy.signal_shutdown("done")
 if manual_land:
     os.close(terminal)
@@ -681,6 +700,15 @@ if height_active:
     print("高度状态 %s · AUTO.LAND 请求次数 %d · 交接 %s" %
           (", ".join(sorted(states)), veh.land_requests, F.landing_handoff[0]))
     assert {"laser_takeoff", "takeoff_reached"} <= states
+    if dropouts:
+        dropouts.verify(height_frames)
+        if dropouts.timeout:
+            assert rc != 0 and veh.land_requests == 1 and veh.mode == "AUTO.LAND"
+            assert F.landing_handoff[0] == "confirmed" and not veh.disarm_air
+            assert not veh.armed and veh.p[2] < .05, "模拟飞控接管后未触地上锁"
+            assert "patrol_review" not in segs and "hold" not in segs and not scene.bound
+            print("持续断流按期结束巡逻，仅交接 PX4 一次")
+            sys.exit(0)
     if laser_primary:
         flying = [r for r in height_frames if r["effective"]["mode"] == "LASER_VZ"]
         stages = {r["laser_hold"]["stage"] for r in flying}
@@ -731,6 +759,12 @@ if patrol:
     assert veh.land_requests == 1 and not veh.armed and not veh.disarm_air
     if dot20:
         scene.verify(veh, telem, segs, dot20_dash)
+        if dropouts:
+            handoff = next(p for p in progress if p["state"] == "patrol_handoff")
+            summary = handoff["summary"]
+            assert (handoff["waypoint_id"], handoff["sector_index"]) == ("P1", 2)
+            assert summary["completed_sectors"] == 1 and summary["review_count"] == 3, summary
+            assert 5.5 < summary["laser_wait_s"] < 9., summary
         assert rc == 0, rc
     elif scenario == "patrol_handoff_dock":
         assert any(p["state"] == "patrol_review" for p in progress), "没有进入人工确认阶段"

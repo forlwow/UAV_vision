@@ -203,6 +203,17 @@ class OperatorPanelTest(unittest.TestCase):
         self.assertNotIn("T 在 A", line)
         self.assertIn("L 紧急降落", line)
 
+    def test_laser_wait_overrides_review_and_manual_prompts(self):
+        self.t["patrol"].update(state="patrol_review", default_track_id=7, remaining_s=9, waypoint_id="P1")
+        laser = dict(stage="patrol", paused=True, remaining_s=2.15, reason="复核稳定回波")
+        self.t["height_protection"] = dict(latest=dict(laser_hold=laser))
+        for seg in ("patrol_review", "manual"):
+            line = self.show(seg)
+            for part in ("局部位置保持", "2.15s", "复核稳定回波", "L 紧急降落"):
+                self.assertIn(part, line)
+            for part in ("T 在 A", "y 回车", "n 回车"):
+                self.assertNotIn(part, line)
+
     def test_patrol_review_is_separate_from_commit(self):
         self.t["patrol"].update(state="patrol_review", default_track_id=7, remaining_s=9, waypoint_id="P1")
         self.hint["back"] = True
