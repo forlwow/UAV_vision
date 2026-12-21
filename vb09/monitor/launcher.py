@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import re
 import shlex
 import shutil
@@ -123,7 +124,50 @@ def _compare_clearance_fields(ros, local, ros_env, local_env):
     return diffs
 
 
-def _installed_ground_clearance(script, *, offline=False):
+def _sensor_preview(args, script, res):
+    """仅查看监控启动时指定的文件，绝不从网页请求接受任意文件路径。"""
+    if getattr(args, "no_tfmini", False):
+        res.setdefault("warnings", []).append("本次启动跳过 TFmini 和净空 YAML 加载，文件仅供参考，需另行核对节点和 ROS 实际参数。")
+        return
+    from tfmini_plus_node import NodeConfig
+
+    explicit = getattr(args, "tfmini_config", None)
+    path = Path(explicit).expanduser() if explicit else Path(script).resolve().parent / "config/tfmini_plus.json"
+    info = res.setdefault("height_sources", {})
+    info.update(tfmini_config=str(path), tfmini_default=not explicit)
+    values = {}
+    try:
+        values = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(values, dict):
+            raise ValueError("配置须为 JSON 对象")
+        cfg = NodeConfig(**values)
+    except (OSError, ValueError, TypeError) as exc:
+        minimum = values.get("min_distance_cm") if isinstance(values, dict) else None
+        note = f"TFmini 配置 {path} 无效，min_distance_cm={minimum!r}，{exc}"
+        if explicit:
+            res.setdefault("errors", []).append(note)
+            res["ok"] = False
+        else:
+            res.setdefault("warnings", []).append(note + "。尚未确认实际节点使用此文件。")
+        return
+    info.update(min_cm=cfg.min_distance_cm, max_cm=cfg.max_distance_cm, range_topic=cfg.range_topic)
+
+
+def _validate_ground_window(height, env, source, info):
+    gs = env["ground_slant_limits"]
+    if gs is None:
+        raise ValueError(f"{source} 缺少静置实测的 ground_slant_limits_m")
+    if gs[0] < env["reliable_slant_min"] and (not height.active or not env["has_bootstrap"]):
+        raise ValueError(f"{source} 静置斜距下限 {gs[0]:g} m 进入近端盲区，"
+                         f"可靠斜距下限 {env['reliable_slant_min']:g} m，缺少可用的独立近距参考")
+    if (not env["has_bootstrap"] and not info.get("tfmini_default", True) and "min_cm" in info
+            and info["range_topic"] == env["range_topic"]
+            and (gs[1] < info["min_cm"] / 100 or gs[0] > info["max_cm"] / 100)):
+        raise ValueError(f"{source} 静置斜距 {gs[0]:g}–{gs[1]:g} m 与指定 TFmini 量程 "
+                         f"{info['min_cm']}–{info['max_cm']} cm 无交集")
+
+
+def _installed_ground_clearance(script, *, offline=False, yaml_path=None):
     """优先核对 ROS 中已加载的装机范围，离线时读取脚本随附的配置，并比对两份配置的关键差异。"""
     try:
         import yaml
@@ -131,7 +175,8 @@ def _installed_ground_clearance(script, *, offline=False):
         raise ValueError("需要 PyYAML 才能核对离地观测装机配置") from exc
 
     ros_source = f"{SCRIPT_NODE}/ground_clearance"
-    yaml_source = os.path.join(os.path.dirname(os.path.realpath(script)), "config", "ground_clearance.yaml")
+    yaml_source = (os.path.expanduser(yaml_path) if yaml_path else
+                   os.path.join(os.path.dirname(os.path.realpath(script)), "config", "ground_clearance.yaml"))
     ros_contents = None
     if not offline and shutil.which("rosparam"):
         try:
@@ -156,11 +201,20 @@ def _installed_ground_clearance(script, *, offline=False):
     else:
         raise ValueError(f"无法读取离地观测装机配置 {yaml_source}")
 
-    try:
-        params = yaml.safe_load(contents)
-        env = ground_clearance_envelope(params)
-    except (yaml.YAMLError, ValueError) as exc:
-        raise ValueError(f"离地观测装机配置 {source} 无效：{exc}") from exc
+    def parse(text, name):
+        params = None
+        try:
+            params = yaml.safe_load(text)
+            env = ground_clearance_envelope(params)
+        except (yaml.YAMLError, ValueError) as exc:
+            value = (f" reliable_slant_min_m={params['reliable_slant_min_m']!r}，"
+                     if isinstance(params, dict) and "reliable_slant_min_m" in params else "")
+            raise ValueError(f"离地观测装机配置 {name} 无效，{value}{exc}") from exc
+        env.update(has_bootstrap=bool(params.get("bootstrap")),
+                   range_topic=params.get("range_topic", "/vb09/tfmini_plus/range"))
+        return params, env
+
+    params, env = parse(contents, source)
     if not env["enabled"] or env["control_limits"] is None:
         raise ValueError(f"{source} 须启用离地观测并配置装机实测 control_limits_m")
 
@@ -169,10 +223,9 @@ def _installed_ground_clearance(script, *, offline=False):
     if yaml_contents is None:
         return env, source, [], "unavailable"
     try:
-        local = yaml.safe_load(yaml_contents)
-        local_env = ground_clearance_envelope(local)
-    except (yaml.YAMLError, ValueError):
-        return env, source, [], "unavailable"
+        local, local_env = parse(yaml_contents, yaml_source)
+    except ValueError as exc:
+        return env, source, [str(exc)], "unavailable"
     diffs = _compare_clearance_fields(params, local, env, local_env)
     return env, source, diffs, "different" if diffs else "equal"
 
@@ -212,17 +265,26 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
             height = HeightConfig.from_knobs(res.get("knobs", knobs))
             if height.active:
                 try:
-                    env, source, diffs, comparison = _installed_ground_clearance(script, offline=getattr(args, "fake", False))
+                    _sensor_preview(args, script, res)
+                    env, source, diffs, comparison = _installed_ground_clearance(
+                        script, offline=getattr(args, "fake", False),
+                        yaml_path=getattr(args, "ground_clearance_config", None))
+                    res.setdefault("height_sources", {}).update(
+                        clearance_config=source, reliable_min_m=env["reliable_slant_min"],
+                        control_limits_m=env["control_limits"], ground_slant_limits_m=env["ground_slant_limits"])
                     lo, upper = env["control_limits"]
                     res["clearance_source"] = "ros" if source == f"{SCRIPT_NODE}/ground_clearance" else "yaml"
                     res["clearance_comparison"] = comparison
                     if comparison == "unavailable":
-                        res.setdefault("warnings", []).append("本地 YAML 无法读取或解析，无法与 ROS 参数比对。")
-                    if diffs:
+                        res.setdefault("warnings", []).append(
+                            ("；".join(diffs) if diffs else "本地 YAML 无法读取，无法与 ROS 参数比对。")
+                            + " 当前采用 ROS 实时净空参数。")
+                    elif diffs:
                         res["clearance_diff"] = diffs
                         res.setdefault("warnings", []).append(
-                            "ROS 实时净空参数与本地 config/ground_clearance.yaml 不一致：" + "；".join(diffs)
+                            "ROS 实时净空参数与所选装机 YAML 不一致：" + "；".join(diffs)
                         )
+                    _validate_ground_window(height, env, source, res["height_sources"])
                     takeoff_h = (res.get("derived") or {}).get("takeoff_height")
                     if not isinstance(takeoff_h, (float, int)) or not math.isfinite(takeoff_h):
                         raise ValueError("校验脚本未返回有效的起飞高度")
@@ -266,7 +328,7 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
                         )
                 except ValueError as exc:
                     res["ok"] = False
-                    res["errors"] = [str(exc)]
+                    res.setdefault("errors", []).append(str(exc))
         res["stderr"] = (p.stderr or "")[-2000:]
         res["exit_code"] = p.returncode
         res["script"] = os.path.basename(script)
@@ -286,7 +348,7 @@ def preview_config(args, knobs, sets):
         live = dry_run(args, knobs, sets, for_launcher=True)
         result["launcher_ok"] = bool(live.get("ok"))
         result["launcher_errors"] = live.get("errors", [])
-        for key in ("warnings", "clearance_source", "clearance_diff", "clearance_comparison"):
+        for key in ("warnings", "clearance_source", "clearance_diff", "clearance_comparison", "height_sources"):
             if key in live:
                 result["launcher_" + key] = live[key]
     return result

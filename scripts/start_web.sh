@@ -27,6 +27,17 @@ if [ ! -f "${PROJ_DIR}/flight_monitor.py" ]; then
     echo "[uav] 警告: 未找到 ${PROJ_DIR}/flight_monitor.py，请确认项目路径是否正确！" >&2
 fi
 
+# 监控进程在项目目录启动，相对配置路径按调用脚本时的目录解析。
+if [ "${DISABLE_TFMINI:-0}" = "1" ]; then
+    UAV_EXTRA_ARGS+=(--no-tfmini)
+fi
+if [ -n "${TFMINI_CONFIG:-}" ]; then
+    UAV_EXTRA_ARGS+=(--tfmini-config "$(uav_config_path "$TFMINI_CONFIG")")
+fi
+if [ -n "${GROUND_CLEARANCE_CONFIG:-}" ]; then
+    UAV_EXTRA_ARGS+=(--ground-clearance-config "$(uav_config_path "$GROUND_CLEARANCE_CONFIG")")
+fi
+
 EXTRA=""
 if [ ${#UAV_EXTRA_ARGS[@]} -gt 0 ]; then
     printf -v EXTRA ' %q' "${UAV_EXTRA_ARGS[@]}"

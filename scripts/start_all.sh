@@ -80,14 +80,16 @@ uav_wait_ros_master 15 || true
 
 # 5. 启动图传桥与网页监控
 "$SCRIPT_DIR/start_bridge.sh"
-"$SCRIPT_DIR/start_web.sh"
-
-# 6. 启动 TFmini Plus 测距节点并加载离地观测配置
-if [ "${DISABLE_TFMINI:-0}" != "1" ]; then
+if [ "${DISABLE_TFMINI:-0}" = "1" ]; then
+    "$SCRIPT_DIR/start_web.sh" --no-tfmini
+else
     TFMINI_ARGS=(--dir "$PROJ_DIR" --tfmini-config "$TFMINI_CONFIG")
     if [ -n "${GROUND_CLEARANCE_CONFIG:-}" ]; then
         TFMINI_ARGS+=(--ground-clearance-config "$GROUND_CLEARANCE_CONFIG")
     fi
+    "$SCRIPT_DIR/start_web.sh" "${TFMINI_ARGS[@]}"
+
+    # 6. 启动 TFmini Plus 测距节点并加载离地观测配置
     bash "$SCRIPT_DIR/start_tfmini_plus.sh" "${TFMINI_ARGS[@]}" || exit $?
 fi
 

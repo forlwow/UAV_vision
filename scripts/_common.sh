@@ -17,8 +17,18 @@ uav_expand_path() {
     local p="$1"
     case "$p" in
         "~")   echo "$HOME" ;;
-        "~/"*) echo "$HOME/${p#~/}" ;;
+        "~/"*) echo "$HOME/${p:2}" ;;
         *)     echo "$p" ;;
+    esac
+}
+
+# 保留最终文件的软链接，网页和测距节点都按调用时的目录解释路径。
+uav_config_path() {
+    local path
+    path="$(uav_expand_path "$1")"
+    case "$path" in
+        /*) printf '%s\n' "$path" ;;
+        *)  printf '%s/%s\n' "$PWD" "$path" ;;
     esac
 }
 

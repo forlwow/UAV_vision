@@ -333,6 +333,9 @@ def main():
     ap.add_argument("--host", default="127.0.0.1",
                     help="监听地址 (默认只本机, 通过 SSH 端口映射访问)")
     ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--tfmini-config", help="启动时指定的 TFmini JSON，仅用于静态核对")
+    ap.add_argument("--ground-clearance-config", help="启动时指定的装机 YAML，优先核对 ROS 参数")
+    ap.add_argument("--no-tfmini", action="store_true", help="启动脚本跳过了 TFmini，预览提示现场核实")
     ap.add_argument("--script", default=None,
                     help="只用这一个飞行脚本 (默认: 同目录编号最大的 stageNN_mission.py / stageNN_gate.py; "
                          "有 flight.py 软链接就只用它)")

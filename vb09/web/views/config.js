@@ -326,6 +326,19 @@ let LAST_PV = null;       // 最近一次预览结果, 窗口尺寸变化时重�
 function previewNotices(r) {
   const notes = ["仅做静态校验（dry-run），未执行实机预检。"];
   if (r.monitor_mode === "fake") notes.push("监控服务使用模拟数据。");
+  const p = r.params || {}, cfg = r.launcher_height_sources || r.height_sources;
+  const cm = v => Number((100 * v).toPrecision(6));
+  if ((r.ok || r.exit_code === 0) && Number.isFinite(p.STATIC_XY_STD_MAX) && Number.isFinite(p.STATIC_Z_STD_MAX))
+    notes.push(`本档案静置标准差上限 XY ${cm(p.STATIC_XY_STD_MAX)} cm，Z ${cm(p.STATIC_Z_STD_MAX)} cm。`);
+  if (cfg?.tfmini_config) {
+    const range = cfg.min_cm == null ? "" : `（${cfg.min_cm}–${cfg.max_cm} cm）`;
+    notes.push(`TFmini ${cfg.tfmini_default ? "默认文件" : "启动指定文件"} ${cfg.tfmini_config}${range}，未核实运行中的节点。`);
+  }
+  if (cfg?.clearance_config) {
+    const limits = cfg.control_limits_m ? `，控制范围 ${cfg.control_limits_m.join("–")} m` : "";
+    const ground = cfg.ground_slant_limits_m ? `，静置斜距 ${cfg.ground_slant_limits_m.join("–")} m` : "";
+    notes.push(`净空来源 ${cfg.clearance_config}，可靠斜距下限 ${cfg.reliable_min_m} m${limits}${ground}。`);
+  }
   const sources = new Set([r.clearance_source, r.launcher_clearance_source]);
   if (sources.has("yaml")) notes.push("净空配置来自本地 YAML，未核实 ROS 实时参数。");
   if (sources.has("ros")) notes.push("净空配置读取自 ROS 参数。");

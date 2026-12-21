@@ -33,6 +33,21 @@ test("preview reports static validation, simulated data and mixed sources", () =
     assert.ok($("#pv-verdict").textContent.includes(word));
 });
 
+test("preview shows profile thresholds and identifies configured sensor paths", () => {
+  const {$, run} = view();
+  run("renderPreview({ok:true, params:{STATIC_XY_STD_MAX:.0154,STATIC_Z_STD_MAX:.05}," +
+      "height_sources:{tfmini_config:'/field/node.json',clearance_config:'/flight_ctrl/ground_clearance'," +
+      "min_cm:5,max_cm:1200,reliable_min_m:.05,ground_slant_limits_m:[.05,.2]}})");
+  for (const word of ["1.54", "Z 5 cm", "node.json", "ground_clearance", "5–1200 cm", "静置斜距 0.05–0.2 m"])
+    assert.ok($("#pv-verdict").textContent.includes(word), word);
+});
+
+test("invalid profile cannot advertise fallback thresholds as effective", () => {
+  const {run} = view();
+  const notes = run("previewNotices({ok:false,exit_code:2,params:{STATIC_XY_STD_MAX:.015,STATIC_Z_STD_MAX:.03}})");
+  assert.ok(!notes.join(" ").includes("本档案静置"));
+});
+
 test("source depends on fresh telemetry, fake takes precedence", () => {
   const {run} = view();
   assert.match(run("monitorSource({mode:'fake',script_alive:true,telemetry:{}})"), /模拟数据/);
