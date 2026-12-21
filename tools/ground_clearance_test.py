@@ -79,6 +79,47 @@ class GroundClearanceTest(unittest.TestCase):
         self.observer.add_range(10.0, 2.0)
         self.assertEqual(self.observer.snapshot(10.0).reason, 'stale_attitude')
 
+    def test_0040_expired_pair_is_a_range_gap_only_with_live_attitude(self):
+        self.observer.add_attitude(9.9905, pitch(0))
+        self.observer.add_range(10., 6.85)
+        self.observer.add_attitude(10.19, pitch(0))
+        obs = self.observer.snapshot(10.198)
+        self.assertFalse(obs.valid)
+        self.assertIsNone(obs.clearance_m)
+        self.assertEqual(obs.reason, 'stale_range')
+        self.assertAlmostEqual(obs.paired_attitude_age_s, .2075)
+        self.assertAlmostEqual(obs.latest_attitude_age_s, .008)
+        self.assertEqual(self.observer.snapshot(10.22).reason, 'stale_range')
+        self.observer.add_range(10.21, 6.85)
+        self.assertTrue(self.observer.snapshot(10.22).valid)
+
+    def test_expired_tilted_pair_is_not_a_range_only_gap(self):
+        self.observer.add_attitude(9.9905, pitch(45))
+        self.observer.add_range(10., 6.85)
+        self.observer.add_attitude(10.19, pitch(0))
+        for t in (10.188, 10.198):
+            self.assertEqual(self.observer.snapshot(t).reason, 'beam_tilt')
+
+    def test_range_gap_cannot_hide_lost_or_invalid_attitude(self):
+        self.observer.add_attitude(9.9905, pitch(0))
+        self.observer.add_range(10., 6.85)
+        for now in (10.198, 10.21):
+            self.assertEqual(self.observer.snapshot(now).reason, 'stale_attitude')
+        self.observer.add_attitude(10.19, None)
+        self.assertEqual(self.observer.snapshot(10.198).reason, 'invalid_attitude')
+        self.assertEqual(self.observer.snapshot(10.22).reason, 'invalid_attitude')
+        self.observer.add_attitude(10.22, pitch(45))
+        self.assertEqual(self.observer.snapshot(10.23).reason, 'beam_tilt')
+        self.observer.add_attitude(11., pitch(0))
+        self.assertEqual(self.observer.snapshot(10.23).reason, 'attitude_skew')
+
+    def test_fresh_range_with_old_received_pair_is_still_an_attitude_failure(self):
+        self.observer.add_attitude(10., pitch(0))
+        self.clock.return_value = 100.21
+        self.observer.add_range(10., 1.)
+        self.observer.add_attitude(10.01, pitch(0))
+        self.assertEqual(self.observer.snapshot(10.02).reason, 'stale_attitude')
+
     def test_attitude_skew_and_tilt_are_invalid(self):
         self.observer.add_range(10.0, 2.0)
         self.observer.add_attitude(9.9, pitch(0))
