@@ -618,6 +618,8 @@ class HeightControl:
                 self.latest["laser_hold"] = self.laser.snapshot()
             if decision.state == "fault" and self.policy.motion_fault_details is not None:
                 self.latest["height_comparison"] = self.policy.motion_fault_details
+            if phase == "takeoff" and self.policy.takeoff_comparison is not None:
+                self.latest["takeoff_comparison"] = self.policy.takeoff_comparison
             self.records.append(self.latest)
 
     def telemetry(self):

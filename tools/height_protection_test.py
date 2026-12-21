@@ -269,6 +269,150 @@ class PolicyTest(unittest.TestCase):
         d = self.tick(p, 4.2, .43, phase="takeoff", z=.19)
         self.assertEqual(d.reason, "height_motion_reversed")
 
+    def test_takeoff_0037_stops_ascending_while_rechecking_and_cannot_reset_guard(self):
+        p = self.policy(agl_takeoff="激光辅助")
+        for t, dz in ((0., 0.), (.3, .12), (.5, .25)):
+            self.tick(p, t, .24 + dz, phase="takeoff", z=dz)
+        d = self.tick(p, 1., 1.07, phase="takeoff", z=1.17)
+        self.assertEqual((d.state, d.reason, d.vz), ("laser_takeoff", "checking_height_motion", 0.))
+        d = self.tick(p, 1.21, 1.07, phase="takeoff", z=1.17)
+        self.assertEqual(d.reason, "height_motion_disagrees")
+
+    def test_transient_disagreement_requires_settled_distinct_samples(self):
+        p = self.policy(agl_takeoff="激光辅助", agl_takeoff_max_m=4.)
+        for t, dz in ((0., 0.), (.3, .12), (.5, .25)):
+            self.tick(p, t, .24 + dz, phase="takeoff", z=dz)
+        for t, dz, dh, vz in ((1., 1.17, .83, 1.3), (1.02, 1.19, .96, 1.3), (1.2, 1.2, 1.2, 0.)):
+            d = self.tick(p, t, .24 + dh, phase="takeoff", z=dz, vz=vz)
+            self.assertEqual((d.reason, d.vz), ("checking_height_motion", 0.))
+        d = p.update(1.22, "takeoff", "", observation(1.2, 1.44), estimate(z=1.2))
+        self.assertEqual(d.vz, 0.)
+        self.assertGreater(self.tick(p, 1.24, 1.44, phase="takeoff", z=1.2).vz, 0.)
+
+    def test_recheck_does_not_accept_replay_or_unsettled_range(self):
+        p = self.policy(agl_takeoff="激光辅助")
+        for t, dz in ((0., 0.), (.3, .12), (.5, .25)):
+            self.tick(p, t, .24 + dz, phase="takeoff", z=dz)
+        for i, (stamp, dh) in enumerate(((1., .83), (.90, .83), (.92, .96), (.94, .96), (1.1, .96), (1.12, 1.11))):
+            d = p.update(1. + .02 * i, "takeoff", "", observation(stamp, .24 + dh), estimate(z=1.17))
+            self.assertEqual(d.reason, "checking_height_motion")
+        self.assertGreater(self.tick(p, 1.14, 1.36, phase="takeoff", z=1.17).vz, 0.)
+
+    def test_bootstrap_uses_the_on_ground_time_origin_for_paired_motion(self):
+        p = self.boot_policy()
+        p.takeoff_sample = lambda t: ((t - 100.) * .16, (t - 100.) * .16, 0)
+        for i in range(101):
+            t, z = i * .02, i * .02 * .16
+            laser = observation(t, .15 + z, .05 + z) if t >= 1.1 else observation(t, None)
+            d = p.update(t, "takeoff", "", laser, estimate(z=z, vz=.16), observation(t, .15 + z))
+            self.assertNotEqual(d.state, "fault", d)
+        self.assertEqual(d.state, "laser_takeoff")
+        self.assertAlmostEqual(p.takeoff_comparison["paired_dz_m"], .32)
+
+    def test_takeoff_aligned_local_and_vins_increments_do_not_rebase_local_control(self):
+        p = self.policy(agl_takeoff="激光辅助")
+        tele = Telemetry()
+        p.takeoff_sample = tele.takeoff_sample
+        # 故意给局部 Z 增加固定零偏，给激光 0.16 s 时延。
+        def rise(t):
+            return max(0., t - 100.2) + max(0., t - 100.6)
+
+        for i in range(51):
+            t = 100. + .02 * i
+            z = rise(t)
+            pose = PoseStamped()
+            pose.header.stamp = rospy.Time(t)
+            pose.pose.position.z = z + 2.2
+            pose.pose.orientation.w = 1.
+            vins = SimpleNamespace(header=SimpleNamespace(stamp=rospy.Time(t), frame_id="world"),
+                                   pose=SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(z=z-8.))))
+            with patch.object(rospy.Time, "now", return_value=rospy.Time(t)):
+                tele.set_pose(pose)
+                tele.set_vins_odom(vins)
+            if i >= 8:
+                dh = rise(t - .16)
+                d = self.tick(p, t - 100.16, .24 + dh, phase="takeoff", z=z + 2.2)
+                self.assertEqual(d.state, "laser_takeoff", (t, d, p.takeoff_comparison))
+        self.assertTrue(p.takeoff_comparison["used_pair"])
+        self.assertAlmostEqual(p.takeoff_comparison["paired_dz_m"], .88)
+        self.assertAlmostEqual(p.takeoff_comparison["vins_dz_m"], .88)
+        self.assertAlmostEqual(p.takeoff_comparison["latest_dz_m"], 1.2)
+        self.assertIsNone(tele.takeoff_sample(101.01)[0])
+        # 序列回退后不能跨重置插值。
+        with patch.object(rospy.Time, "now", return_value=rospy.Time(100.35)):
+            pose.header.stamp = rospy.Time(100.35)
+            tele.set_pose(pose)
+        self.assertIsNone(tele.takeoff_sample(100.4)[0])
+
+    def test_takeoff_multirate_smooth_climb_with_delayed_range(self):
+        def rise(t):
+            return max(0., t) ** 2 if t < 1. else 2. * t - 1.
+
+        for rate in (8, 10, 15):
+            p = self.policy(agl_takeoff="激光辅助", agl_takeoff_vz_max=2.)
+            p.takeoff_h = 7.
+            local, vision = devices._HeightWindow(), devices._HeightWindow()
+            p.takeoff_sample = lambda s: (local.at(s), vision.at(s), (local.epoch, vision.epoch))
+            paired = False
+            # 600 Hz 离散时基；位姿 15 Hz，测距 30 Hz，发布 50 Hz。
+            for i in range(-300, 1000):
+                t = i / 600.
+                if i % 40 == 0:
+                    local.add(100. + t, rise(t) + 2.2, 100. + t)
+                if i % (600 // rate) == 0:
+                    vision.add(100. + t, rise(t) - 8., 100. + t, vision=True)
+                if i % 12 or i < -120:
+                    continue
+                measured = (i // 20 * 20) / 600. - .16
+                obs = replace(observation(measured, .24 + rise(measured)), age_s=t - measured)
+                est = estimate(2.2 + rise(i // 40 * 40 / 600.), max(0., min(2., 2. * t)))
+                d = p.update(t + .2, "takeoff", "", obs, est)
+                self.assertNotEqual(d.state, "fault", (rate, t, d, p.takeoff_comparison))
+                c = p.takeoff_comparison
+                if abs(c["latest_dz_m"] - c["range_dh_m"]) > .25 and c["used_pair"]:
+                    paired = True
+            self.assertTrue(paired, rate)
+            self.assertEqual(vision.epoch, 0)
+            vision.add(101.75, 0., 101.75, vision=True)
+            self.assertGreater(vision.epoch, 0)
+
+    def test_takeoff_time_pair_rejects_broken_streams_and_no_extrapolation(self):
+        window = devices._HeightWindow()
+        window.add(1., .10, 1.)
+        window.add(1.10, .16, 1.11)
+        self.assertAlmostEqual(window.at(1.05), .13)
+        self.assertIsNone(window.at(1.11))
+        for t, z, received in ((1.10, .16, 1.11), (1.12, 1., 1.12), (1.60, 1., 1.60),
+                               (1.62, float("nan"), 1.62)):
+            epoch = window.epoch
+            window.add(t, z, received, vision=True)
+            self.assertGreater(window.epoch, epoch)
+        self.assertIsNone(window.at(1.60))
+
+    def test_vins_reversal_or_conflict_is_not_corroboration(self):
+        for vins in (-.105, .02):
+            p = self.policy(agl_takeoff="激光辅助")
+            p.takeoff_sample = lambda t: (0., 0., 0) if t == 100. else (.29, vins, 0)
+            for t, dz in ((0., 0.), (.3, .12), (.5, .14)):
+                self.tick(p, t, .24 + dz, phase="takeoff", z=dz)
+            d = self.tick(p, .6, .38, phase="takeoff", z=.40)
+            self.assertFalse(p.takeoff_comparison["used_pair"])
+            self.assertEqual(d.reason, "checking_height_motion")
+
+    def test_takeoff_alignment_keeps_gross_disagreement_and_vins_counterevidence(self):
+        for latest, vins in ((.95, .42), (.73, .73)):
+            p = self.policy(agl_takeoff="激光辅助")
+            p.takeoff_sample = lambda t: (0., 0., 0) if t == 100. else (.42, vins, 0)
+            self.tick(p, 0., .24, phase="takeoff", z=0.)
+            self.tick(p, .3, .66, phase="takeoff", z=.42)
+            d = self.tick(p, .6, .66, phase="takeoff", z=latest)
+            if latest == .95:
+                self.assertEqual(d.reason, "height_motion_disagrees")
+            else:
+                self.assertEqual(d.vz, 0.)
+                self.assertEqual(self.tick(p, .81, .66, phase="takeoff", z=latest).reason,
+                                 "height_motion_disagrees")
+
     def test_takeoff_disagreement_recovers_briefly_but_sustained_disagreement_faults(self):
         p = self.policy(agl_takeoff="激光辅助")
         for t, height, z in ((0, .24, 0), (.5, .44, .20), (.75, .49, .25),

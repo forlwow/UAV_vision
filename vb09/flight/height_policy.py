@@ -12,6 +12,7 @@ OBSERVE_SEGMENTS = frozenset(("commit", "dash", "brake"))
 _LIFTOFF_CONFIRM_S = 0.15
 _TAKEOFF_DISAGREEMENT_S = 0.20
 _TAKEOFF_RANGE_PROGRESS_M = 0.05
+_STABLE_RANGE_M = 0.08
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,9 @@ class HeightPolicy:
         self._lifted_at = None
         self._takeoff_disagreement_since = None
         self.motion_fault_details = None
+        self._recheck_stamp = self._recheck_good = None
+        self.takeoff_sample = None
+        self.takeoff_comparison = self._takeoff_pair = None
         self._sensor_floor = None
         self._sensor_slant_min = None
 
@@ -122,7 +126,7 @@ class HeightPolicy:
         self.decision = Decision("ready_local_z", "fresh_mission_target")
         return True
 
-    def _window(self, now, obs, value, eligible, seconds, tolerance=0.08):
+    def _window(self, now, obs, value, eligible, seconds, tolerance=_STABLE_RANGE_M):
         if not eligible:
             self._stable = None
             return False
@@ -148,6 +152,8 @@ class HeightPolicy:
             self._takeoff_progress = None
             if phase == "takeoff":
                 self._liftoff_sample = self._lifted_at = self._takeoff_disagreement_since = None
+                self.takeoff_comparison = self._takeoff_pair = None
+                self._recheck_stamp = self._recheck_good = None
 
         reset_guarded = (
             (phase in ("takeoff", "descend") and c.active)
@@ -196,6 +202,9 @@ class HeightPolicy:
                         and not range_in_window_m(obs.slant_m, *ground_slant))):
                 return self.fault("takeoff_baseline_changed")
             self._assist_reference = (z, self.baseline)
+            # 有独立近距参考时也从地面开始计增量，不能在主光束接入时重新取零点。
+            if c.laser_takeoff and self.takeoff_sample is not None:
+                self._takeoff_pair = (source.stamp_s, *self.takeoff_sample(source.stamp_s))
             self._takeoff_start = now
         elapsed = now - self._takeoff_start
         # 两段独立计时：等待离地用 liftoff_timeout_s（按低限速/显式总时限弹性放宽），
@@ -241,12 +250,29 @@ class HeightPolicy:
             if height + upward ** 2 >= takeoff_max - c.agl_margin_m:
                 return self.fault("takeoff_upper_limit")
 
-        fault = self._motion_fault(1, z, height, now=now if c.laser_takeoff and self.takeoff_lifted else None)
+        check_z = z
+        if c.laser_takeoff and self._takeoff_pair is not None and boot is None:
+            check_z = self._takeoff_check_z(obs, z, start_z, height - start_height)
+        fault = self._motion_fault(1, check_z, height, now=now if c.laser_takeoff and self.takeoff_lifted else None)
         if fault is not None:
             return self.fault(fault)
+        if self._takeoff_disagreement_since is not None:
+            self._recheck_stamp = max(self._recheck_stamp or obs.stamp_s, obs.stamp_s)
+            self._recheck_good = None
+        elif self._recheck_stamp is not None:
+            # 单帧回窗或同一帧重复发布均不足以重新给油。保持原分歧保护的独立计时。
+            if not estimate.settled:
+                self._recheck_good = None
+            elif obs.stamp_s > self._recheck_stamp:
+                self._recheck_stamp = obs.stamp_s
+                if self._recheck_good is None or abs(height - self._recheck_good) > _STABLE_RANGE_M:
+                    self._recheck_good = height
+                else:
+                    self._recheck_stamp = self._recheck_good = None
         error = self.takeoff_h - ((height - start_height) if c.laser_takeoff else (z - start_z))
         if self._window(now, obs, height,
-                        self.takeoff_lifted and abs(error) <= self.takeoff_tolerance and estimate.settled,
+                        self.takeoff_lifted and self._recheck_stamp is None
+                        and abs(error) <= self.takeoff_tolerance and estimate.settled,
                         self.takeoff_dwell):
             self.takeoff_z = z
             return Decision("takeoff_reached", "target_reached", 0.0)
@@ -269,6 +295,8 @@ class HeightPolicy:
             braking = approach < vz
             vz = min(vz, approach)
         state = "laser_takeoff" if c.laser_takeoff else "local_z_takeoff"
+        if self._recheck_stamp is not None:
+            return Decision("laser_takeoff", "checking_height_motion", 0.0)
         reason = "waiting_for_liftoff" if not self.takeoff_lifted else ("rising" if vz >= 0.0 else "settling")
         if braking and self.takeoff_lifted:
             reason = "braking"
@@ -286,11 +314,46 @@ class HeightPolicy:
             if now - since >= _LIFTOFF_CONFIRM_S and obs.stamp_s - stamp >= _LIFTOFF_CONFIRM_S:
                 self._lifted_at = now
 
+    @staticmethod
+    def _motion_tolerance(dz, dh):
+        return max(0.25, 0.20 * max(abs(dz), abs(dh)))
+
+    def _takeoff_check_z(self, obs, z, start_z, dh):
+        # 只校对运动增量。制动、反向、停稳和交接仍读取最新估计。
+        local, vision, epoch = self.takeoff_sample(obs.stamp_s)
+        origin, local0, vision0, first_epoch = self._takeoff_pair
+        if (local0 is None or vision0 is None) and first_epoch == epoch:
+            # 首帧测距可能先于同刻位姿抵达，只允许回填同一时间点。
+            ref_z, ref_vins, ref_epoch = self.takeoff_sample(origin)
+            if ref_epoch == first_epoch:
+                local0 = local0 if local0 is not None else ref_z
+                vision0 = vision0 if vision0 is not None else ref_vins
+                self._takeoff_pair = (origin, local0, vision0, first_epoch)
+        paired = vins = None
+        if epoch == first_epoch and obs.stamp_s is not None and origin is not None and obs.stamp_s >= origin:
+            if local is not None and local0 is not None:
+                paired = local - local0
+            if vision is not None and vision0 is not None:
+                vins = vision - vision0
+        raw = z - start_z
+        limit = self._motion_tolerance(raw, dh)
+        # 只有两路同刻增量均支持激光时，才允许解释一般性的时间错位。
+        # 不得掩盖原先的立刻触发、反向运动或未确认离地时的分歧。
+        use_pair = (self.takeoff_lifted and paired is not None and raw >= -.10
+                    and abs(raw - dh) < 2. * limit
+                    and (abs(raw - dh) <= limit or
+                         (vins is not None and vins >= -.10
+                          and abs(vins - dh) <= self._motion_tolerance(vins, dh)
+                          and abs(vins - paired) <= self._motion_tolerance(vins, paired))))
+        self.takeoff_comparison = dict(stamp_s=obs.stamp_s, latest_dz_m=raw, paired_dz_m=paired,
+                                       vins_dz_m=vins, range_dh_m=dh, used_pair=use_pair)
+        return start_z + paired if use_pair else z
+
     def _motion_fault(self, direction, z, height, *, now=None, independent_range=False):
         start_z, start_height = self._assist_reference
         dz, dh = z - start_z, height - start_height
         disagreement = abs(dz - dh)
-        tolerance = max(0.25, 0.20 * max(abs(dz), abs(dh)))
+        tolerance = self._motion_tolerance(dz, dh)
         over_limit_s = None
         reason = "height_motion_disagrees"
         if direction * dz < -0.10 or direction * dh < (-0.10 if direction > 0 else -0.15):

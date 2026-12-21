@@ -8,6 +8,7 @@ vb09/flight/devices.py —— 飞机的输入输出: 遥测汇聚 (Telemetry) / 
   SetpointState  三种发布模式 (速度 / 定高 / 轨迹) 和 PositionTarget 组包
   KeyReader      cbreak 读键盘, EOF = SSH 断连; _flush_stdin
 """
+from collections import deque
 import errno
 import math
 import os
@@ -28,6 +29,47 @@ from vb09.flight.height_policy import Estimate, VinsHeight
 
 # ==============================   Telemetry   ================================
 # =============================================================================
+class _HeightWindow:
+    """仅在同一连续段内按测距时间插值。由 Telemetry 的锁保护。"""
+
+    def __init__(self):
+        self.samples = deque(maxlen=64)
+        self.epoch = 0
+
+    def add(self, stamp, z, received, *, vision=False):
+        valid = (z is not None and math.isfinite(z) and 0. < stamp < math.inf
+                 and -.05 <= received - stamp <= .35)
+        if self.samples:
+            last, height, recv = self.samples[-1]
+            dt = stamp - last
+            continuous = valid and 0. < dt <= .35 and 0. <= received - recv <= .35
+            if continuous and vision:
+                # 低频 VINS 在持续爬升时相邻位移本来就大。用前两帧速度预测，
+                # 保留原有残差窗口，不用当前可疑跳变本身估计速度。
+                predicted = 0.
+                if len(self.samples) >= 2:
+                    before, previous_z, _ = self.samples[-2]
+                    predicted = (height - previous_z) * dt / (last - before)
+                continuous = min(abs(z - height), abs(z - height - predicted)) <= .10 + .8 * dt
+            if not continuous:
+                self.samples.clear()
+                self.epoch += 1
+        if valid:
+            self.samples.append((stamp, z, received))
+
+    def at(self, stamp):
+        if not self.samples or stamp is None or not self.samples[0][0] <= stamp <= self.samples[-1][0]:
+            return None
+        right_t, right_z, _ = self.samples[-1]
+        for t, z, _ in reversed(self.samples):
+            if t == stamp:
+                return z
+            if t < stamp:
+                return z + (right_z - z) * (stamp - t) / (right_t - t)
+            right_t, right_z = t, z
+        return None
+
+
 class Telemetry:
     """mavros/VINS 遥测汇聚。所有 setter 由 ROS 回调线程调用，必须极快。"""
 
@@ -38,6 +80,8 @@ class Telemetry:
         self.pose = None
         self.pose_time = None
         self.pose_stamp_prev = None
+        self._local_heights = _HeightWindow()
+        self._vision_heights = _HeightWindow()
         self.velocity = None
         self.velocity_time = None
         self.battery = None
@@ -89,6 +133,7 @@ class Telemetry:
             self.pose_stamp_prev = m.header.stamp
 
             z = m.pose.position.z
+            self._local_heights.add(m.header.stamp.to_sec(), z, self.pose_time.to_sec())
             if self._z_filt is None:
                 self._z_filt = z
             else:
@@ -140,8 +185,18 @@ class Telemetry:
         with self._lock:
             self.target_local = m
 
-    def set_vins_odom(self, m):
+    def takeoff_sample(self, stamp):
         with self._lock:
+            return (self._local_heights.at(stamp), self._vision_heights.at(stamp),
+                    (self._local_heights.epoch, self._vision_heights.epoch))
+
+    def set_vins_odom(self, m):
+        received = rospy.Time.now().to_sec()
+        z = None
+        if getattr(m.header, "frame_id", "").lstrip("/") == "world" and hasattr(m, "pose"):
+            z = m.pose.pose.position.z
+        with self._lock:
+            self._vision_heights.add(m.header.stamp.to_sec(), z, received, vision=True)
             self.vins_odom = m
             now = rospy.Time.now()
             self._record_vins_height(m, now)
