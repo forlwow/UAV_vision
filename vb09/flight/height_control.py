@@ -472,6 +472,11 @@ class HeightControl:
             if (decision.vz is not None and decision.vz > 0.0
                     and estimate.position[2] >= local_ceiling - self.config.agl_margin_m):
                 decision = self.policy.fault("local_z_ceiling_margin")
+            elif (decision.state == "laser_takeoff" and decision.vz == 0.0 and obs.valid
+                  and obs.clearance_m < self.policy.baseline + self.policy.takeoff_h
+                  and estimate.position[2] >= local_ceiling - self.config.agl_margin_m):
+                # 仍有上升需求时，暂时降至零指令不能取消原有的局部硬顶保护。
+                decision = self.policy.fault("local_z_ceiling_margin")
             if decision.state == "fault" and self._handoff is None:
                 self._handoff = {"state": "requested", "reason": decision.reason}
             request_packet = _packet(requested, mode)
@@ -504,6 +509,8 @@ class HeightControl:
                 self.latest["bootstrap_reference"] = asdict(reference)
             if decision.state == "fault" and self.policy.motion_fault_details is not None:
                 self.latest["height_comparison"] = self.policy.motion_fault_details
+            if phase == "takeoff" and self.policy.takeoff_comparison is not None:
+                self.latest["takeoff_comparison"] = self.policy.takeoff_comparison
             self.records.append(self.latest)
 
     def telemetry(self):

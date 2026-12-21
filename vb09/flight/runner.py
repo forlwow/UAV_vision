@@ -102,6 +102,8 @@ def main():
     height_config = HeightConfig.from_knobs((F.site_report or {}).get("knobs", {}))
     if height_config.active or height_config.agl_mode == "只记录" or read_ground_clearance is not None:
         F.height = HeightControl(height_config, read_ground_clearance, F.tele.height_estimate)
+        if height_config.laser_takeoff:
+            F.height.policy.takeoff_sample = F.tele.takeoff_sample
     threading.Thread(target=telemetry_loop, args=(telem_pub, read_ground_clearance), daemon=True).start()
     publish_config(config_pub)
 
