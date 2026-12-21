@@ -137,6 +137,8 @@ def phase_takeoff():
         timeout = f"等待离地 {liftoff_wait:g} s + 离地后爬升 {climb_budget:g} s"
         t_end_budget = liftoff_wait + climb_budget
     speed = f"爬升限速 {F.height.config.takeoff_vz_max:g} m/s。" if managed else ""
+    if laser:
+        speed += "接近目标时按剩余净空提前减速。"
     rospy.loginfo(f"[起飞] 以{mode}为高度参照，在起飞点上方升高 {C.TAKEOFF_HEIGHT:g} m。"
                   f"{speed}{timeout}。")
     if not managed:
