@@ -506,14 +506,21 @@ class HeightControl:
             if self.config.active and land_requested and phase in ("takeoff", "descend") and self._handoff is None:
                 self._handoff = {"state": "requested", "reason": "land_requested"}
             now = time.monotonic()
+            # 任务线程先切段再写设定值。只在两处明确的交接间隙接受已建立的手动参考。
+            previous = self.laser.ref
+            changing = (ref is not None and previous is not None and previous[0] == "manual" and (
+                (ref == previous and (segment == "" or (segment == "patrol_start" and self.config.primary_for("patrol"))))
+                or (ref[0] == "check" and segment == "manual")))
             laser_active = (ref is not None and phase == "gate" and not self.laser_released and not self._handoff
-                            and not land_requested and not takeover and matches_segment(ref[0], segment)
+                            and not land_requested and not takeover and (changing or matches_segment(ref[0], segment))
                             and self.config.primary_for("patrol" if ref[0] == "check" else ref[0]))
             if self._handoff is not None:
                 decision = self.policy.decision
             else:
                 if phase == "takeoff" and self.policy.bootstrap_pending:
                     reference = self._observe_bootstrap()
+                if laser_active:
+                    self.laser.transfer(ref, self.policy.baseline)
                 bridge = (laser_active and not obs.valid and self.laser.ref == ref
                           and self.laser.can_bridge(now, estimate, obs))
                 decision = self.policy.update(now, phase, segment, obs, estimate, reference, range_wait=bridge)
@@ -529,6 +536,10 @@ class HeightControl:
                         decision = self.policy.fault("local_z_ceiling_margin")
                     if self.laser.fault and self.config.agl_loss == "请求 PX4 降落":
                         decision = self.policy.fault("激光主高度失效：" + self.laser.fault)
+            elif (phase == "takeoff" and self.config.laser_takeoff and self.config.primary_for("manual")
+                  and decision.state in ("laser_takeoff", "takeoff_reached")
+                  and not takeover and not land_requested and not self._handoff):
+                self.laser.prepare_takeoff(now, self.policy, obs, estimate)
             else:
                 self.laser.leave()
             if (decision.vz is not None and decision.vz > 0.0

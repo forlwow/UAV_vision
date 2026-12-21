@@ -46,6 +46,7 @@ class LaserHold:
 
     def leave(self):
         self.ref = None
+        self.arrival_closed = False
         self.window.clear()
         self.last_stamp = self.last_sample = self.last_good = None
         self.filtered = self.offset = self.last_median = self.datum = self.last_z = None
@@ -88,6 +89,65 @@ class LaserHold:
         self.vz = 0.
         return self.vz
 
+    def prepare_takeoff(self, now, policy, obs, est):
+        """只在激光到高稳定期预填。到高后冻结证据，不因轮询或切段延长等待。"""
+        if self.arrival_closed:
+            return
+        target = policy.baseline + policy.takeoff_h
+        if self.ref is not None:
+            # 发布比起飞轮询快。到高锁存后仍须拒绝这几拍里的反证，不能重新授权。
+            if ((not obs.valid and obs.reason not in RANGE_GAPS)
+                    or (obs.valid and (obs.stamp_s < self.last_stamp
+                        or abs(obs.clearance_m - target) > policy.takeoff_tolerance
+                        or not self._in_band(obs.clearance_m, obs.clearance_m, est.velocity[2])))):
+                self.leave()
+                self.arrival_closed = True
+            elif not _fresh(obs):
+                self.gap = True
+            elif obs.stamp_s > self.last_stamp:
+                # 记录来帧时序防止反序或重复，仍冻结 last_good 和断流前的高度证据。
+                if now - self.last_sample > MAX_AGE or obs.stamp_s - self.last_stamp > MAX_AGE:
+                    self.gap = True
+                self.last_stamp, self.last_sample = obs.stamp_s, now
+            return
+        if (not _fresh(obs) or not est.settled or not policy.takeoff_lifted
+                or abs(obs.clearance_m - target) > policy.takeoff_tolerance):
+            self.leave()
+            return
+        stamp = obs.stamp_s
+        if self.last_stamp is not None and (stamp < self.last_stamp or stamp - self.last_stamp > MAX_AGE
+                                           or now - self.last_sample > MAX_AGE):
+            self.leave()
+        if stamp != self.last_stamp:
+            self.last_stamp, self.last_sample = stamp, now
+            self.window.append(obs.clearance_m)
+            self.last_good = now - (obs.age_s or 0.)
+            self.last_z, self.last_vins = est.position[2], _matched_vins(est, stamp)
+        if (policy.takeoff_z is None or len(self.window) < self.window.maxlen
+                or max(self.window) - min(self.window) > .10
+                or not self._in_band(obs.clearance_m, obs.clearance_m, est.velocity[2])):
+            return
+        self.datum = policy.takeoff_z - policy.takeoff_h
+        self.ref = ("manual", self.datum)
+        self.offset = policy.baseline - self.datum
+        self.filtered = self.last_median = median(self.window)
+        self.target, self.error = target, target - self.filtered
+        self.reason = "正常"
+
+    def transfer(self, ref, baseline):
+        """在净空保护判定之前移交，不重置回波时戳、暂停锚点和恢复时限。"""
+        if self.ref is None or self.fault:
+            return
+        if self.ref[0] == "manual" and ref[0] == "check":
+            self.ref, self.datum, self.offset = ref, ref[1], baseline - ref[1]
+            self.motion, self.vz = None, 0.
+            if self.anchor is None:
+                # 只继承可信证据，不用旧的手动帧直接通过巡逻核高。
+                self.window.clear()
+                self.reason = "等待巡逻核高"
+        elif self.ref == ("check", ref[1]) and ref[0] == "patrol":
+            self.ref = ref
+
     def can_bridge(self, now, est, obs):
         """只对带内的短时回波丢失提供等待窗口。已触发的保护不走此路径。"""
         if (self.last_median is None or self.fault or not est.valid or now >= self._deadline()
@@ -97,7 +157,9 @@ class LaserHold:
         # 用两路增量及制动余量保守核对，不把外推高度用于定高。
         _, h, z = self.verified or (self.last_good, self.last_median, self.last_z)
         projected = h + (est.position[2] - z)
-        vz = est.velocity[2]
+        return self._in_band(h, projected, est.velocity[2])
+
+    def _in_band(self, h, projected, vz):
         braking = projected + vz * abs(vz)
         c = self.config
         return ((c.lower is None or min(h, projected, braking) > c.lower + c.agl_margin_m)
@@ -131,8 +193,7 @@ class LaserHold:
         dh = m - self.last_median
         self.local_diff = dh - (est.position[2] - self.last_z)
         self.vins_diff = None
-        if (self.barometric and self.gap and self.ref[0] != "check"
-                and self.config.agl_recovery != "直接处置"):
+        if self.barometric and self.gap and self.config.agl_recovery != "直接处置":
             before, after = self.last_vins, _matched_vins(est, stamp)
             if before and after and before.epoch == after.epoch and after.stamp_s > before.stamp_s:
                 self.vins_diff = dh - (after.z - before.z)
@@ -142,7 +203,8 @@ class LaserHold:
                 return None
         if self.restore_started is None and abs(self.local_diff) <= .15:
             return "local"
-        if (self.vins_diff is not None and abs(self.local_diff) <= C.LaserRecovery.DRIFT_MAX_M
+        if (self.ref[0] != "check" and self.vins_diff is not None
+                and abs(self.local_diff) <= C.LaserRecovery.DRIFT_MAX_M
                 and abs(self.target - m) <= C.LaserRecovery.DRIFT_MAX_M + .05):
             return "vins"
         return None
@@ -250,8 +312,6 @@ class LaserHold:
     def update(self, now, ref, nominal_z, baseline, obs, est, limits):
         if self.fault:
             return 0.
-        if self.ref == ("check", ref[1]) and ref[0] == "patrol":
-            self.ref = ref
         if ref != self.ref:
             self.leave()
             self.ref, self.last_good = ref, now
@@ -270,7 +330,8 @@ class LaserHold:
         if self.last_stamp is not None:
             if stamp < self.last_stamp:
                 return self.stop("测距时戳回退")
-            if now - self.last_sample > MAX_AGE or stamp - self.last_stamp > MAX_AGE:
+            if ((self.gap and self.anchor is None) or now - self.last_sample > MAX_AGE
+                    or stamp - self.last_stamp > MAX_AGE):
                 self.window.clear()
                 # 已因姿态无效、量程异常或单纯阶跃暂停时，不把重建测距窗当成新断流。
                 if self.anchor is None:
@@ -285,9 +346,9 @@ class LaserHold:
             return 0.
         m = median(self.window)
         dt = min(.05, max(0., now - self.last_good))
+        if (self.last_median is None or ref[0] == "check") and max(self.window) - min(self.window) > .10:
+            return self._pause(now, est, "初始回波不稳")
         if self.last_median is None:
-            if max(self.window) - min(self.window) > .10:
-                return self._pause(now, est, "初始回波不稳")
             self.filtered = m
             self.offset = baseline - ref[1] if ref[1] is not None else m - est.position[2]
             self.datum = baseline - self.offset

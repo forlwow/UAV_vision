@@ -95,6 +95,7 @@ class MissionCtx:
         self.hold_deadline = None
         self.laser_ref = None
         self.laser_pause_s = 0.
+        self._back_after_laser = False
         self.takeoff_datum = z_hold - C.TAKEOFF_HEIGHT
 
     def set_mission_state(self, state, *, stage=None, pending=None, reason=""):
@@ -251,6 +252,9 @@ class MissionCtx:
         self.laser_pause_s += time.monotonic() - started
         self.last_t = rospy.Time.now().to_sec()
         self.yaw_sp = F.tele.yaw_measured()
+        if getattr(self, "_back_after_laser", False):
+            self._back_after_laser = False
+            raise GateBack("测距复核期间请求回手动")
         if h.config.agl_recovery == "恢复后转手动" and self.seg != "manual":
             if self.keys is None:
                 raise HeightFault("激光恢复后无法转手动，终端不可用")
@@ -346,6 +350,11 @@ class MissionCtx:
                 self.land_deferred = F.land_reason[0]
                 rospy.logwarn(f"[gate] LAND 请求 ({F.land_reason[0]}) —— 冲刺中, 推迟到刹停后执行")
         if allow_back and not dash and self.back_ok and ('m' in self.flags or self.move is not None):
+            if getattr(self, "laser_ref", None) is not None and F.height is not None and F.height.laser_status()["paused"]:
+                # 回手动不能重新开始断流计时。L/X/飞手接管已在上面优先处理。
+                self._back_after_laser = True
+                self.flags, self.move = set(), None
+                return
             raise GateBack("操作员按了 %s" % ("M" if 'm' in self.flags else "移动键"))
 
     def wait_height_protection(self):
@@ -550,6 +559,7 @@ class MissionCtx:
         """
         self.back_ok = False
         self._anchor_error = ""
+        self._back_after_laser = False
         F.dash_tilt_on[0] = False
         set_phase("gate", vel=C.GATE_PRE_VEL_LIM)
         has_paused_patrol = bool(
@@ -746,10 +756,15 @@ class MissionCtx:
                 vbx = vby = vz = yr = dt = 0.
                 t_key += self.laser_pause_s - pause_before
         self.check_laser()
-        if self.laser_ref is not None:
-            tz = self.pos()[2]
-            self.laser_ref = None
-        F.setpoint.set_zhold_mode(tx, ty, tz, yaw, 0.0, 0.0)
+        # T 后到巡逻核高的间隙保持名义高度和原参考，清掉平移前馈。
+        if (self.laser_ref is not None and self.patrol and action in ("start", "resume")
+                and F.height.config.primary_for("patrol")):
+            self.hold((tx, ty, tz))
+        else:
+            if self.laser_ref is not None:
+                tz = self.pos()[2]
+            F.setpoint.set_zhold_mode(tx, ty, tz, yaw, 0.0, 0.0)
+        self.laser_ref = None
         return action
 
     def manual_select(self):

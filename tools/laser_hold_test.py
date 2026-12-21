@@ -378,6 +378,171 @@ class LaserTests(unittest.TestCase):
             self.assertFalse(self.filter.ready)
         self.assertTrue(self.filter.fault)
 
+    def reach(self, *, surface="短草地", manual="激光定高", height=1.5, sparse=False):
+        self.est = estimate(z=0.)
+        self.source = GroundClearanceInput(lambda: self.obs, (.05, 10.), (.05, .2))
+        self.control = self.make(replace(self.cfg, agl_mode="启用", agl_max_enable="启用",
+                                         agl_max_m=height + 1., agl_manual=manual, agl_surface=surface))
+        self.control.policy.takeoff_h = height
+        self.sp.set_velocity_mode(0., 0., 0.)
+        for i in range(600):
+            t = i / 50.
+            rise = min(t, height)
+            self.est = replace(estimate(z=rise), vins=VinsHeight(100. + t, 20. + rise, 3))
+            if not sparse or rise < height - .2 or i % 7 == 0:
+                self.obs = observation(t, .1 + rise)
+            d = self.publish(t, "", phase="takeoff")["decision"]
+            self.assertNotEqual(d["state"], "fault", d)
+            if d["state"] == "takeoff_reached":
+                self.assertAlmostEqual(rise, height)
+                ref = ("manual", 0.) if manual == "激光定高" else None
+                self.sp.set_zhold_mode(.1, -.1, height, .3, laser_ref=ref)
+                return t
+        self.fail("未到高")
+
+    def test_first_gate_frame_can_wait_and_resume_on_the_original_datum(self):
+        for surface in ("硬地", "短草地"):
+            for height in (1.5, 8.):
+                with self.subTest(surface=surface, height=height):
+                    start = self.reach(surface=surface, height=height)
+                    last = self.control.laser.last_good
+                    self.assertEqual(self.control.laser.last_vins.epoch, 3)
+                    for i in range(1, 91):
+                        t = start + i / 50.
+                        self.obs = observation(t, None if i <= 44 else height + .1)
+                        r = self.publish(t, "" if i <= 2 else "manual")
+                        self.assertEqual(r["effective"]["mode"], "LASER_WAIT", r)
+                        self.assertEqual(self.control.laser.last_good, last)
+                        self.assertAlmostEqual(self.control.laser.target, height + .1)
+                    with patch("vb09.flight.height_control.time.monotonic", return_value=t):
+                        self.assertTrue(self.control.resume_laser(self.sp, ("manual", 0.)))
+
+    def test_takeoff_does_not_authorize_other_stages_or_invalid_evidence(self):
+        for case in ("local", "sparse", "vision", "attitude", "reset", "pilot", "land", "timeout"):
+            with self.subTest(case=case):
+                t = self.reach(manual="局部 Z" if case == "local" else "激光定高", sparse=case == "sparse")
+                self.obs = observation(t, None)
+                if case == "attitude":
+                    self.obs = replace(self.obs, reason="stale_attitude")
+                if case == "reset":
+                    self.est = replace(self.est, reset_count=1)
+                r = self.publish(t + (3.01 if case == "timeout" else .02),
+                                 "align" if case == "vision" else "manual",
+                                 takeover="POSCTL" if case == "pilot" else None, land=case == "land")
+                self.assertNotEqual(r["effective"]["mode"], "LASER_WAIT")
+                if case == "pilot":
+                    self.assertEqual(r["effective"]["mode"], "WITHHELD")
+                elif case != "land":
+                    self.assertEqual(r["decision"]["state"], "fault", r)
+
+    def test_patrol_check_handoff_preserves_pause_and_original_deadline(self):
+        t = self.reach()
+        self.obs = observation(t, None)
+        for i, (seg, ref) in enumerate((("manual", ("manual", 0.)), ("patrol_start", ("manual", 0.)),
+                                        ("patrol_start", ("check", .35)), ("patrol_transit", ("patrol", .35)))):
+            self.sp.set_zhold_mode(2., 3., 1.5, .8, .2, -.1, laser_ref=ref)
+            r = self.publish(t + .2 + i * .3, seg)
+            self.assertEqual(r["effective"]["mode"], "LASER_WAIT", r)
+            self.assertEqual(self.control.laser.ref, ref)
+            self.assertEqual(self.control.laser.last_good, t)
+            self.assertAlmostEqual(r["effective"]["px"], .1)
+            self.assertIsNone(r["effective"]["vx"])
+        self.assertEqual(self.publish(t + 3.)["decision"]["state"], "fault")
+
+    def test_extra_takeoff_ticks_can_revoke_but_never_refresh_arrival(self):
+        for case in ("gap", "duplicate", "out_of_band", "attitude", "replayed", "order"):
+            t = self.reach()
+            self.obs = {"gap": observation(t, None), "duplicate": self.obs,
+                        "out_of_band": observation(t + .02, 2.6),
+                        "attitude": replace(observation(t, None), reason="stale_attitude"),
+                        "replayed": observation(t - .1, 1.6), "order": observation(t + .02, 1.6)}[case]
+            self.publish(t + .02, "", phase="takeoff")
+            self.obs = observation(t + (.01 if case == "order" else .04), 1.6)
+            self.publish(t + .04, "", phase="takeoff")
+            self.obs = observation(t + .06, None)
+            r = self.publish(t + .06, "manual")
+            if case in ("gap", "duplicate"):
+                self.assertEqual(r["effective"]["mode"], "LASER_WAIT", case)
+                self.assertEqual(self.control.laser.last_good, t)
+            else:
+                self.assertEqual(r["decision"]["state"], "fault", case)
+
+    def test_arrival_tracks_new_frames_without_refreshing_the_recovery_clock(self):
+        for delta in (-.02, 0., .02):
+            t = self.reach()
+            for i in range(1, 7):
+                self.obs = observation(t + .02 * i, 1.6)
+                self.publish(t + .02 * i, "", phase="takeoff")
+            self.obs = observation(t + .12 + delta, 1.6)
+            r = self.publish(t + .14, "manual")
+            if delta < 0:
+                self.assertEqual(r["decision"]["state"], "fault")
+            else:
+                self.assertEqual(r["effective"]["mode"], "LASER_VZ")
+                self.assertAlmostEqual(self.control.laser.last_good, t if delta == 0 else t + .14)
+
+    def test_arrival_cannot_bridge_over_the_last_raw_height_or_brake_boundary(self):
+        for h, vz in ((1.67, 0.), (1.60, .12)):
+            laser = LaserHold(replace(self.cfg, agl_max_enable="启用", agl_max_m=1.66, agl_margin_m=.05))
+            p = SimpleNamespace(baseline=.1, takeoff_h=1.5, takeoff_lifted=True, takeoff_tolerance=.12,
+                                takeoff_z=None)
+            for i in range(4):
+                laser.prepare_takeoff(i / 50., p, observation(i / 50., 1.6), self.est)
+            p.takeoff_z = 11.5
+            laser.prepare_takeoff(.08, p, observation(.08, h), estimate(11.5, vz))
+            self.assertFalse(laser.can_bridge(.1, self.est, observation(.1, None)))
+
+    def test_patrol_check_rejects_vins_counterevidence_even_if_phase_read_races(self):
+        t = self.reach()
+        self.control.laser.barometric = True
+        ref = ("check", 0.)
+        self.sp.set_zhold_mode(.1, -.1, 1.5, .3, laser_ref=ref)
+        self.obs = observation(t, None)
+        # 发布器可能先取到旧段名，再取到新设定值。
+        self.assertEqual(self.publish(t + .02, "manual")["effective"]["mode"], "LASER_WAIT")
+        for i in range(1, 61):
+            now = t + .2 + i / 50.
+            self.obs = observation(now, 1.6)
+            self.est = replace(self.est, vins=VinsHeight(100. + now, 21.7, 3))
+            r = self.publish(now, "patrol_start")
+            self.assertFalse(r["laser_hold"]["ready"])
+        self.assertTrue(self.control.laser.vins_disputed)
+
+    def test_patrol_check_requires_an_entire_new_stable_window(self):
+        for first in (1.6, 1.9):
+            t = self.reach()
+            self.sp.set_zhold_mode(.1, -.1, 1.5, .3, laser_ref=("check", 0.))
+            for i in range(1, 6):
+                self.obs = observation(t + i / 50., first if i == 1 else 1.6)
+                r = self.publish(t + i / 50., "patrol_start")
+                if i < 5 or first == 1.9:
+                    self.assertNotEqual(r["laser_hold"]["reason"], "正常")
+                    self.assertEqual(self.control.laser.last_good, t)
+                else:
+                    self.assertEqual(r["laser_hold"]["reason"], "正常")
+
+    def test_request_manual_during_wait_is_deferred_until_verified(self):
+        for key in ("m", "w"):
+            h = Mock(config=self.cfg)
+            h.laser_status.return_value = dict(paused=True)
+            h.resume_laser.return_value = True
+            with patch.object(F, "tele", Mock(pose=None)):
+                ctx = MissionCtx(1.5)
+            ctx.keys, ctx.seg, ctx.back_ok, ctx.laser_ref = Mock(), "patrol_start", True, ("check", 0.)
+            ctx.keys.poll.side_effect = [(None, {"m"}, False, 1) if key == "m" else ("w", set(), False, 1),
+                                         (None, set(), False, 0)]
+            ctx.check_laser, ctx.wait_height_protection, ctx.clear_pending_auth = Mock(), Mock(), Mock()
+            with patch.multiple(F, height=h, tele=Mock(), setpoint=self.sp, takeover=[None], land_flag=Mock()), \
+                    patch("vb09.flight.mission.check_abort"):
+                F.land_flag.is_set.return_value = False
+                ctx._poll_operator(dash=False)
+                self.assertTrue(ctx._back_after_laser)
+                self.assertIsNone(ctx.move)
+                with self.assertRaisesRegex(StepBack, "请求回手动"):
+                    ctx.wait_laser()
+                h.resume_laser.assert_called_once()
+                ctx.clear_pending_auth.assert_called_once()
+
     def warm_control(self, cfg):
         self.control = self.make(cfg)
         for i in range(10):

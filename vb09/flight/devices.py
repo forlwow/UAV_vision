@@ -142,9 +142,9 @@ class Telemetry:
 
     def set_vins_odom(self, m):
         with self._lock:
+            self.vins_odom = m
             now = rospy.Time.now()
             self._record_vins_height(m, now)
-            self.vins_odom = m
             self.vins_odom_time = now
 
     def _record_vins_height(self, m, now):

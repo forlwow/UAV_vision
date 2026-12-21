@@ -196,7 +196,9 @@ def phase_takeoff():
                 if decision.state == "takeoff_reached":
                     z = F.height.takeoff_z()
                     x, y = F.tele.xy()
-                    F.setpoint.set_zhold_mode(x, y, z, F.INITIAL_YAW)
+                    cfg = F.height.config
+                    ref = ("manual", z - C.TAKEOFF_HEIGHT) if cfg.laser_takeoff and cfg.primary_for("manual") else None
+                    F.setpoint.set_zhold_mode(x, y, z, F.INITIAL_YAW, laser_ref=ref)
                     F.in_air[0] = True
                     rospy.loginfo(f"[起飞] {mode}起飞已到达目标高度。")
                     return z
