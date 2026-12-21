@@ -2,7 +2,7 @@
 """分阶段的离地保护策略。只处理观测和决策，可脱离 ROS 回放。"""
 
 from dataclasses import dataclass, replace
-from math import hypot
+from math import hypot, sqrt
 from typing import Optional, Tuple
 
 from vb09.perception.ground_clearance import range_in_window_m
@@ -253,12 +253,25 @@ class HeightPolicy:
         if error < -2 * self.takeoff_tolerance:
             return self.fault("takeoff_overshoot")
         vz = max(-min(0.20, c.agl_vz_max), min(c.takeoff_vz_max, 2.0 * error))
+        # 原有反向与卡死保护按爬升需求判定，避免减速至零时清空证据。
         if self._check_reversal(now, 1 if vz > 0.0 else 0, z, height):
             return self.fault("height_motion_reversed")
         if self._range_stalled(now, height, estimate.velocity[2], vz):
             return self.fault("takeoff_range_stalled")
+        braking = False
+        if c.laser_takeoff and vz > 0.0:
+            # 沿用上面的制动距离 v² 和原比例控制所需距离 v/2。
+            # 先扣除测距滞后期间已经上升的距离，再解 v² + v/2 <= 剩余距离。
+            # 硬保护仍使用实际速度，绝不用减速后的指令替代。
+            room = min(error, takeoff_max - c.agl_margin_m - height)
+            remaining = max(0.0, room - upward * max(0.0, obs.age_s or 0.0))
+            approach = sqrt(remaining + 0.25 ** 2) - 0.25
+            braking = approach < vz
+            vz = min(vz, approach)
         state = "laser_takeoff" if c.laser_takeoff else "local_z_takeoff"
         reason = "waiting_for_liftoff" if not self.takeoff_lifted else ("rising" if vz >= 0.0 else "settling")
+        if braking and self.takeoff_lifted:
+            reason = "braking"
         return Decision(state, reason, vz)
 
     def _check_liftoff(self, now, obs, baseline):

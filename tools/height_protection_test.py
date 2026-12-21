@@ -164,6 +164,54 @@ class PolicyTest(unittest.TestCase):
         self.tick(p, 13.5, 1.74, phase="takeoff", z=1.50)
         self.assertEqual(self.tick(p, 14.1, 1.74, phase="takeoff", z=1.50).state, "takeoff_reached")
 
+    def test_takeoff_0035_brakes_before_the_unchanged_ceiling(self):
+        p = self.policy(agl_takeoff="激光辅助", agl_takeoff_vz_max=2.)
+        p.takeoff_h, p.baseline = 7., .089
+        self.assertEqual(p.config.resolved_takeoff_max_m(7.), 7.75)
+        self.assertEqual(self.tick(p, 0, .089, phase="takeoff", z=2.177).vz, 2.)
+        self.tick(p, 1, .40, phase="takeoff", z=2.488)
+        d = self.tick(p, 7, 6.50, phase="takeoff", z=8.588, vz=.95)
+        self.assertLess(d.vz, .95)
+        self.assertEqual(d.reason, "braking")
+        self.assertGreater(d.vz, 0.)
+        # 继续上升并已触线时仍立即保护。故障报告的速度只有两位小数。
+        d = self.tick(p, 7.2, 6.696, phase="takeoff", z=8.922, vz=.951)
+        self.assertEqual((d.reason, d.vz), ("takeoff_upper_limit", 0.))
+
+    def test_braking_to_zero_cannot_hide_frozen_range_during_ascent(self):
+        p = self.policy(agl_takeoff="激光辅助", agl_takeoff_vz_max=2.)
+        p.takeoff_h, p.baseline = 7., .089
+        for i in range(700):
+            t = i * .02
+            z, dh = min(7.2, t * .6), min(6.94, max(0., t - .12) * .6)
+            obs = replace(observation(t - .12, p.baseline + dh), age_s=.12)
+            d = p.update(t, "takeoff", "", obs, estimate(z, .6 if z < 7.2 else 0.))
+            if d.state == "fault":
+                break
+        self.assertEqual(d.reason, "takeoff_range_stalled")
+
+    def test_laser_takeoff_brakes_with_tracking_lag_and_delayed_range(self):
+        for cap, tracking in ((2., .95), (2., 2.), (1., 1.), (.45, .45)):
+            with self.subTest(cap=cap, tracking=tracking):
+                p = self.policy(agl_takeoff="激光辅助", agl_takeoff_vz_max=cap)
+                p.takeoff_h, p.baseline = 7., .089
+                z = vz = 0.
+                history = [0., 0., 0.]
+                for i in range(1500):
+                    # 每拍 20 ms，测距落后两拍，速度响应有 0.25 s 的一阶滞后。
+                    t = i * .02
+                    obs = replace(observation(t - .04, p.baseline + history[-3]), age_s=.04)
+                    d = p.update(t, "takeoff", "", obs, estimate(2.177 + z, vz))
+                    self.assertNotEqual(d.state, "fault", (i, z, vz, d))
+                    self.assertLessEqual(d.vz, cap)
+                    if d.state == "takeoff_reached":
+                        break
+                    vz += (min(tracking, d.vz) - vz) * .02 / .25
+                    z += vz * .02
+                    history.append(z)
+                self.assertEqual(d.state, "takeoff_reached")
+                self.assertAlmostEqual(z, 7., delta=p.takeoff_tolerance)
+
     def test_configured_takeoff_speed_and_total_deadline(self):
         p = self.policy(agl_takeoff="激光辅助", agl_vz_max=0.45,
                         agl_takeoff_vz_max=1.0, takeoff_max_s=8.0)
@@ -567,6 +615,20 @@ class FlightIntegrationTest(unittest.TestCase):
         self.assertEqual(control.policy.baseline, .15)
         self.assertTrue(control.policy.bootstrap_pending)
         primary.assert_not_called()
+
+    def test_laser_takeoff_keeps_local_ceiling_guard_even_at_zero_demand(self):
+        cfg = HeightConfig(agl_takeoff="激光辅助")
+        source = GroundClearanceInput(lambda: self.obs, (.05, 12.))
+        for last_dh in (6.94, 5.30):
+            with patch.object(C, "TAKEOFF_HEIGHT", 7.):
+                c = HeightControl(cfg, source, lambda _: self.estimate)
+            c.policy.initialize(estimate(z=.42), .089)
+            for t, dz, vz in ((0., 0., 0.), (.5, .25, .55), (.8, .40, .55), (12., 6.94, .55)):
+                self.obs = replace(observation(t, .089 + (last_dh if t == 12. else dz)), age_s=.12)
+                self.estimate = estimate(.42 + dz, vz)
+                with patch("vb09.flight.height_control.time.monotonic", return_value=t):
+                    c.publish(self.pub, self.sp, "takeoff", "", None, False, 7.5)
+            self.assertEqual(c.latest["decision"]["reason"], "local_z_ceiling_margin")
 
     def test_local_z_takeoff_is_velocity_limited_and_agl_ceiling_stops_climb(self):
         self.obs = observation(0, .24)
