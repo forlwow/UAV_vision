@@ -10,7 +10,7 @@ MAX_AGE = .10
 RANGE_GAPS = ("stale_range", "no_range", "invalid_range", "weak_signal", "saturated")
 
 
-def _fresh(obs):
+def fresh_range(obs):
     stamp, h = obs.stamp_s, obs.clearance_m
     return (obs.valid and stamp is not None and h is not None and isfinite(stamp) and isfinite(h)
             and stamp > 0 and h > 0 and (obs.age_s is None or 0 <= obs.age_s <= MAX_AGE))
@@ -102,7 +102,7 @@ class LaserHold:
                         or not self._in_band(obs.clearance_m, obs.clearance_m, est.velocity[2])))):
                 self.leave()
                 self.arrival_closed = True
-            elif not _fresh(obs):
+            elif not fresh_range(obs):
                 self.gap = True
             elif obs.stamp_s > self.last_stamp:
                 # 记录来帧时序防止反序或重复，仍冻结 last_good 和断流前的高度证据。
@@ -110,7 +110,7 @@ class LaserHold:
                     self.gap = True
                 self.last_stamp, self.last_sample = obs.stamp_s, now
             return
-        if (not _fresh(obs) or not est.settled or not policy.takeoff_lifted
+        if (not fresh_range(obs) or not est.settled or not policy.takeoff_lifted
                 or abs(obs.clearance_m - target) > policy.takeoff_tolerance):
             self.leave()
             return
@@ -289,10 +289,10 @@ class LaserHold:
             return False
         # 任务轮询与发布线程不同步。最后一次检查后若又失去回波或停稳条件，须重新累计稳定时间。
         m = median(self.window)
-        if _fresh(obs) and obs.stamp_s < self.last_stamp:
+        if fresh_range(obs) and obs.stamp_s < self.last_stamp:
             self.stop("测距时戳回退")
             return False
-        if (not _fresh(obs) or now - self.last_sample > MAX_AGE or obs.stamp_s - self.last_stamp > MAX_AGE
+        if (not fresh_range(obs) or now - self.last_sample > MAX_AGE or obs.stamp_s - self.last_stamp > MAX_AGE
                 or abs(obs.clearance_m - m) > .10 or not self._settled_at_anchor(est)
                 or self._reference(est, m, obs.stamp_s) != ("vins" if self.restoring else "local")
                 or self.restoring and not self._at_target(est, obs.clearance_m)):
@@ -309,6 +309,27 @@ class LaserHold:
         self.error = self.target - self.filtered
         return True
 
+    def _range_stalled(self, now, m, measured_vz):
+        """只在新回波上累计位移，保留原 0.12 m/s 持续 0.85 s 的高速判据。"""
+        if not self.vz:
+            self.motion = None
+            return False
+        direction = 1 if self.vz > 0 else -1
+        if self.motion is None or self.motion[0] != direction:
+            self.motion = direction, m, 0.
+            return False
+        _, initial, travel = self.motion
+        if direction * (m - initial) >= .025:
+            self.motion = direction, m, 0.
+            return False
+        # 低速也累计。按上一拍指令和实测速度中较小者限幅，速度抖动按符号抵消。
+        # 反向回波不算进展。停发、换向、暂停和切段都会清空旧证据。
+        rate = min(.12, abs(self.vz))
+        dt = min(MAX_AGE, max(0., now - self.last_good))
+        travel += max(-rate, min(rate, measured_vz)) * dt
+        self.motion = direction, initial, travel
+        return abs(travel) >= .12 * .85
+
     def update(self, now, ref, nominal_z, baseline, obs, est, limits):
         if self.fault:
             return 0.
@@ -322,7 +343,7 @@ class LaserHold:
                 return self.stop("激光高度修正或再次复核超时")
             return self.stop("测距持续异常或断流")
         stamp, h = obs.stamp_s, obs.clearance_m
-        if not _fresh(obs):
+        if not fresh_range(obs):
             self.window.clear()
             if obs.reason in RANGE_GAPS or (obs.valid and obs.age_s is not None and obs.age_s > MAX_AGE):
                 self.gap = True
@@ -372,21 +393,12 @@ class LaserHold:
         if self.last_median is not None and abs(m - self.last_median) > .12 + abs(est.velocity[2]) * dt:
             self.window.clear()
             return self._pause(now, est, "测距突变")
+        if self._range_stalled(now, m, est.velocity[2]):
+            return self.stop("持续升降指令下测距无进展")
         self.filtered += (1. - exp(-dt / self.tau)) * (m - self.filtered)
         self.last_median, self.last_good, self.last_z = m, now, est.position[2]
         self.last_vins = _matched_vins(est, stamp)
         self.error = self.target - self.filtered
-        # 回波戳仍在增长但读数卡死时，不能持续向同一方向发速度。
-        if abs(self.vz) < .12:
-            self.motion = None
-        elif self.motion is None or self.vz * self.motion[2] < 0:
-            self.motion = now, m, self.vz
-        else:
-            start, initial, direction = self.motion
-            if abs(m - initial) >= .025 or abs(est.velocity[2]) < .12:
-                self.motion = now, m, direction
-            elif now - start >= .85:
-                return self.stop("持续升降指令下测距无进展")
         cap = self.config.agl_cruise_vz
         demand = max(-cap, min(cap, 1.6 * self.error)) if abs(self.error) > self.deadband else 0.
         self.vz = max(self.vz - dt, min(self.vz + dt, demand)) if ref[0] != "check" else 0.

@@ -293,6 +293,16 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
                         raise ValueError(f"起飞高度 {takeoff_h:g} m 与制动余量 {height.agl_margin_m:g} m "
                                          f"之和须低于装机净空上限 {upper:g} m（{source}），并预留实测静置净空")
                     gs = env.get("ground_slant_limits")
+                    if derived.get("patrol") or (derived.get("switches") or {}).get("GATE_MANUAL_START", True):
+                        # 静置斜距受姿态和安装偏移影响。零基准已不够才直接拒绝，
+                        # 接近上限提示现场复核，解锁前用实测的垂直净空做最终判定。
+                        problem = height.manual_handoff_error(takeoff_h, upper, 0.)
+                        if problem:
+                            raise ValueError(f"{problem}（{source}，按静置净空为零估算仍超限）")
+                        if gs and height.manual_handoff_error(takeoff_h, upper, gs[1]):
+                            res.setdefault("warnings", []).append(
+                                f"手动激光接管接近装机净空上限 {upper:g} m，按静置斜距上端 {gs[1]:g} m "
+                                "估算余量不足。机载预检会按实测净空核对。")
                     if height.primary_for("patrol") and derived.get("patrol"):
                         # 静置斜距与机体净空存在安装偏移。这里只提示，机载用实测基准独立核对。
                         for baseline in gs or (0.,):

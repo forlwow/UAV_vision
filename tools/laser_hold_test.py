@@ -15,8 +15,10 @@ from height_protection_test import (F, GroundClearanceInput, HeightConfig, Heigh
                                     observation, rospy)
 from nav_msgs.msg import Odometry
 from vb09.common.geom import quat_from_euler
+from vb09.flight import config as C
 from vb09.flight.height_policy import VinsHeight
 from vb09.flight.laser_hold import LaserHold
+from vb09.flight.steps import patrol as patrol_step
 from vb09.flight.steps.base import StepBack
 from vb09.perception.ground_clearance import GroundClearance, GroundClearanceConfig
 
@@ -292,6 +294,136 @@ class LaserTests(unittest.TestCase):
                                estimate(z=11.5 + t * .2, vz=.2), (.05, 5.))
         self.assertIn("无进展", self.filter.fault)
         self.assertEqual(self.filter.vz, 0.)
+
+    def test_slow_frozen_range_in_all_holds_and_moving_control(self):
+        # 50 Hz 发布、30 Hz 测距。6 cm 误差对应 0.096 m/s，速度内环用一阶响应近似。
+        for segment, ref in (("manual", ("manual", 10.)), ("patrol_transit", self.ref),
+                             ("hold", ("dock", None))):
+            for sign in (-1, 1):
+                for frozen in (True, False):
+                    with self.subTest(segment=segment, sign=sign, frozen=frozen):
+                        self.est = estimate(z=11.5)
+                        self.control = self.make(replace(self.cfg, agl_mode="启用", agl_min_enable="启用",
+                                                         agl_max_enable="启用"))
+                        self.sp.set_zhold_mode(.1, -.1, 11.5 + sign * .06, .3, laser_ref=ref)
+                        dz = vz = 0.
+                        for i in range(150):
+                            t, stamp = i / 50., (i * 30 // 50) / 30.
+                            if i == 0 or self.obs.stamp_s != 100. + stamp:
+                                self.obs = observation(stamp, 1.6 if frozen else round(1.6 + dz, 2))
+                            self.est = estimate(z=11.5 + dz, vz=vz)
+                            result = self.publish(t, segment)
+                            cmd = result["effective"]["vz"]
+                            if self.control.laser.fault:
+                                break
+                            vz += (cmd - vz) * .02 / .18
+                            dz += vz * .02
+                        if frozen:
+                            self.assertIn("无进展", self.control.laser.fault or "")
+                            self.assertEqual(result["decision"]["state"], "fault")
+                            self.assertEqual(cmd, 0.)
+                            self.assertLess(abs(dz), .15)
+                        else:
+                            self.assertIsNone(self.control.laser.fault)
+                            self.assertAlmostEqual(dz, sign * .06, delta=.035)
+
+    def test_slow_progress_uses_direction_and_resets_on_reversal(self):
+        def step(i, direction, h):
+            t = i / 30.
+            self.filter.update(t, self.ref, 11.5 + direction * .2, .1,
+                               observation(t, h), estimate(vz=direction * .08), (.05, 5.))
+
+        # 微小反向抖动和升降换向不应累计为同一个方向的卡值。
+        for i in range(120):
+            direction = 1 if (i // 26) % 2 else -1
+            step(i, direction, 1.6 + .01 * (-1) ** i)
+        self.assertIsNone(self.filter.fault)
+        # 真正的反向回波不能当作前进，每 0.6 s 反向变化 3 cm。
+        self.filter.leave()
+        for i in range(72):
+            step(i, 1, 1.6 - .03 * (i // 18))
+        self.assertIn("无进展", self.filter.fault or "")
+
+    def test_reanchor_uses_stable_manual_samples_and_preserves_hold(self):
+        route = dict(speed_mps=1., turn_rate_deg_s=30., height_range_m=[.5, 3.5], outbound=[
+            dict(id="A", x_m=0., y_m=0., z_m=1.5), dict(id="P1", x_m=3., y_m=0., z_m=1.5)])
+        for manual in (True, False):
+            with self.subTest(manual=manual):
+                self.control = self.make(self.cfg if manual else replace(self.cfg, agl_manual="局部 Z"))
+                # 局部 Z 已偏高 0.5 m。按 V 不能把它写回原来的激光悬停目标。
+                self.est = estimate(z=12.)
+                ref = ("manual", 10.) if manual else None
+                self.sp.set_zhold_mode(.1, -.1, 11.5 if manual else 12., .3, laser_ref=ref)
+                step = patrol_step.PatrolObserve(route, 0, heading=.3, takeoff_z=11.5)
+                with patch.multiple(F, height=self.control, setpoint=self.sp, tele=Mock(pose=None),
+                                    INITIAL_X=0., INITIAL_Y=0., INITIAL_Z=10., site_report=None), \
+                        patch.object(patrol_step, "navigation_estimate", return_value=self.est), \
+                        patch.object(MissionCtx, "pos", return_value=self.est.position), \
+                        patch.object(MissionCtx, "set_mission_state"), patch.object(MissionCtx, "clear_pending_auth"), \
+                        patch("vb09.flight.mission.telem_put"), patch.object(rospy, "logwarn"):
+                    ctx = MissionCtx(11.5, patrol=True)
+                    ctx._patrol_step, ctx.laser_ref, ctx.flags = step, ref, {"v"}
+
+                    def press(t):
+                        with patch("vb09.flight.height_control.time.monotonic", return_value=t):
+                            return ctx._reanchor_patrol()
+
+                    for i in range(10):
+                        self.obs = observation(i / 30., 1.6)
+                        self.publish(i / 30., "manual")
+                    self.assertTrue(press(.3))
+                    self.assertAlmostEqual(step.anchor_clearance, 1.6)
+                    self.assertEqual(ctx.laser_ref, ref)
+                    previous = step.anchor
+                    # 新帧刚到尚未发布、已经进窗两种时序均拒绝。失败保留原 A。
+                    for i, spike in ((10, 2.1), (11, 1.1)):
+                        self.obs = observation(i / 30., spike)
+                        self.assertFalse(press(i / 30.))
+                        self.publish(i / 30., "manual")
+                        self.assertFalse(press(i / 30.))
+                        self.assertIs(step.anchor, previous)
+                        self.assertAlmostEqual(step.anchor_clearance, 1.6)
+                    for i in range(12, 18):
+                        self.obs = observation(i / 30., 1.6)
+                        r = self.publish(i / 30., "manual")
+                        if manual:
+                            self.assertAlmostEqual(r["laser_hold"]["target_m"], 1.6)
+                            self.assertEqual(r["effective"]["vz"], 0.)
+                    self.assertTrue(press(17 / 30.))
+                    self.assertFalse(press(.8))   # 旧窗口过期
+                    self.obs = observation(.82, None)
+                    self.publish(.82, "manual")
+                    self.obs = observation(.84, 1.6)
+                    for _ in range(8):
+                        self.publish(.84, "manual")
+                    self.assertFalse(press(.84))  # 同一帧不能填满窗口
+
+    def test_manual_v_keeps_laser_target_after_half_metre_local_drift(self):
+        tele = Mock(pose=None)
+        tele.yaw_measured.return_value = .3
+        step = Mock(anchor_clearance=1.6)
+        step.has_progress.return_value = False
+        step.reanchor.return_value = ((.1, -.1, 12.), .3)
+        with patch.multiple(F, height=self.control, setpoint=self.sp, tele=tele, INITIAL_X=0., INITIAL_Y=0.,
+                            INITIAL_Z=10., site_report=None, sub_mode_ref=["manual"]), \
+                patch.multiple(C, create=True, TELEOP_XY_MAX=8., TELEOP_DZ_MAX=3.5, GATE_PRE_VEL_LIM=1.2), \
+                patch("vb09.flight.mission.set_phase"), patch("vb09.flight.mission.telem_put"), \
+                patch.object(rospy, "logwarn"), patch.object(MissionCtx, "clear_pending_auth"), \
+                patch.object(MissionCtx, "set_mission_state"):
+            ctx = MissionCtx(11.5, patrol=True)
+            ctx.keys, ctx._patrol_step, ctx.t_log = Mock(), step, float("inf")
+            keys = iter(("v", "t"))
+
+            def tick():
+                ctx.flags, ctx.nkeys = {next(keys)}, 1
+                return .02
+
+            ctx.tick = tick
+            self.assertEqual(ctx.manual(), "start")
+            step.reanchor.assert_called_once()
+            msg, _, ref = self.sp.build_msg(with_reference=True)
+            self.assertEqual(ref, ("manual", 10.))
+            self.assertEqual((msg.position.x, msg.position.y, msg.position.z), (.1, -.1, 11.5))
 
     def test_waypoint_range_includes_mount_and_protection(self):
         route = dict(outbound=[dict(id="P1", z_m=2.3)])

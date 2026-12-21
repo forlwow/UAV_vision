@@ -164,6 +164,16 @@ class HeightConfig:
         target_with_margin = baseline_m + height_m + self.agl_margin_m
         return target_with_margin < min(upper_m, self.resolved_takeoff_max_m(height_m))
 
+    def manual_handoff_error(self, height_m, upper_m, baseline_m):
+        """普通局部 Z 起飞后立即接入手动激光。受保护起飞已有独立的上限检查。"""
+        if self.active or not self.primary_for("manual"):
+            return None
+        target = height_m + baseline_m
+        if target + self.agl_margin_m >= upper_m:
+            return (f"手动激光接管目标净空 {target:g} m（升高 {height_m:g} m 加静置净空 {baseline_m:g} m）"
+                    f"与制动余量 {self.agl_margin_m:g} m 之和须低于装机净空上限 {upper_m:g} m")
+        return None
+
     def recovery(self):
         """返回恢复边界和修正目标，每对数值按下限、上限排列。"""
         low, high = self.lower, self.upper

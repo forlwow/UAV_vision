@@ -522,7 +522,7 @@ def preflight(param_get, set_mode, param_pull=None):
 
     if F.height is not None:
         try:
-            F.height.preflight(vals)
+            F.height.preflight(vals, manual_start=bool(patrol) or C.GATE_MANUAL_START)
             if patrol and F.height.config.primary_for("patrol"):
                 problem = F.height.config.patrol_range_error(patrol, F.height.limits, F.height.policy.baseline)
                 if problem:

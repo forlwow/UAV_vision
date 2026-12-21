@@ -539,9 +539,7 @@ class MissionCtx:
         self.p_hover, self.z_hold, self.yaw_sp = p, p[2], yaw
         self.acq = self.locked = self.plan = self.dock = self.track = self.pre = None
         self.outcome = self.last_why = self._anchor_error = ""
-        if self.laser_ref is not None:
-            self.laser_ref = ("manual", p[2] - self._patrol_step.anchor_clearance + F.height.policy.baseline)
-        self.hold(p)
+        # 手动循环在本拍统一更新设定值。V 不重建激光基准，也不清空滤波和故障计时。
         reason = (f"新 A 相对起飞点 ({p[0]-origin[0]:+.2f}, {p[1]-origin[1]:+.2f}, "
                   f"{p[2]-origin[2]:+.2f}) m，局部航向 {math.degrees(yaw):+.1f}°，航点高度不变")
         self.set_mission_state("idle", stage="patrol", pending="start_or_switch", reason=reason)
@@ -636,7 +634,9 @@ class MissionCtx:
                 # V 不放行。同批 T/N/移动键不能启动、切模式或改变新 A。
                 t_key = now
                 if self._reanchor_patrol():
-                    tx, ty, tz = self.p_hover
+                    tx, ty = self.p_hover[:2]
+                    if self.laser_ref is None:
+                        tz = self.p_hover[2]
                     yaw = self.yaw_sp
                     start_label = "从新 A 点开始巡逻"
                 self.flags, self.move = set(), None

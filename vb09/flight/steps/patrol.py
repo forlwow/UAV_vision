@@ -550,10 +550,7 @@ class PatrolObserve(Step):
         candidate = (tuple(est.position), est.yaw)
         self._world_route(origin, candidate)
         if F.height is not None and (F.height.config.primary_for("patrol") or F.height.config.primary_for("manual")):
-            obs = F.height.observe()
-            if not obs.valid:
-                raise ValueError("激光高度无效，不能设置 A")
-            self.anchor_clearance = obs.clearance_m
+            self.anchor_clearance = F.height.patrol_anchor_clearance()
         self.anchor = candidate
         return candidate
 

@@ -717,6 +717,21 @@ class FlightIntegrationTest(unittest.TestCase):
         self.assertEqual(control.latest["decision"]["state"], "laser_takeoff")
         self.assertEqual(control.latest["effective"]["vz"], .45)
 
+    def test_local_takeoff_checks_measured_manual_laser_handoff_only(self):
+        # 1.50 m 起飞、0.10 m 静置、0.15 m 余量，接管至少需要超过 1.75 m 的装机上限。
+        manual = HeightConfig(agl_manual="激光定高", agl_takeoff_max_m=1.)
+        self.assertFalse(manual.active)
+        for cfg, upper, start, reject in ((manual, 1.55, True, True), (manual, 1.75, True, True),
+                                         (manual, 1.76, True, False), (manual, 1.55, False, False),
+                                         (HeightConfig(agl_dock="激光定高"), 1.55, True, False)):
+            with self.subTest(upper=upper, stage=cfg.hold_summary, manual_start=start):
+                samples = Mock(side_effect=[observation(t, .1) for t in (0., .25, .50)])
+                source = GroundClearanceInput(samples, (.05, upper), (.05, .20))
+                control = HeightControl(cfg, source, lambda _: estimate(z=0.))
+                with patch("vb09.flight.height_control.time.sleep"), \
+                        (self.assertRaisesRegex(HeightFault, "手动激光") if reject else nullcontext()):
+                    control.preflight(PX4_SETTINGS, manual_start=start)
+
     def test_slant_rounding_does_not_allow_blind_range_or_bypass_flight_limits(self):
         for slant, clearance, reason in ((.04, .05, "below_reliable_slant"),
                                           (.05, .0492, "below_calibrated_range")):
@@ -1256,6 +1271,33 @@ class WebProfileTest(unittest.TestCase):
             path.write_text(launcher.fp.format_conf(knobs), encoding="utf-8")
             self.assertEqual(launcher.regen_launcher(args, body)[0], 422)
             self.assertFalse(Path(args.launcher).exists())
+
+    def test_web_local_takeoff_checks_manual_laser_handoff_before_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = str(ROOT / "stage14_mission.py")
+            gc = Path(tmp) / "airframe.yaml"
+            args = SimpleNamespace(sites_dir=tmp, task="gate", script=script, scripts={"gate": script},
+                                   launcher=str(Path(tmp) / "fly.sh"), fake=True, ground_clearance_config=str(gc))
+            knobs = dict(mode="停靠", target="红点", agl_manual="激光定高", takeoff_h=1.5)
+            body = {"name": "manual_range", "knobs": knobs, "launcher": True}
+            gc.write_text("enabled: true\ncontrol_limits_m: [0.05, 1.55]\nground_slant_limits_m: [0.05, 0.20]\n")
+            result = launcher.preview_config(args, knobs, [])
+            self.assertFalse(result["ok"])
+            self.assertIn("手动激光", result["errors"][0])
+            self.assertEqual(launcher.save_site(args, body)[0], 422)
+            self.assertFalse(Path(args.launcher).exists())
+            self.assertFalse((Path(tmp) / "manual_range.conf").exists())
+            # 使用最终生效高度，局部 Z 起飞不套用激光起飞限速和上限。
+            ok = launcher.dry_run(args, dict(knobs, agl_takeoff_max_m=1.), ["TAKEOFF_HEIGHT=1.0"])
+            self.assertTrue(ok["ok"], ok.get("errors"))
+            self.assertNotIn("TAKEOFF_VZ_MAX", ok["derived"]["speeds"])
+            later = dict(knobs, agl_manual="局部 Z", agl_dock="激光定高")
+            self.assertTrue(launcher.dry_run(args, later, [])["ok"])
+            self.assertTrue(launcher.dry_run(args, knobs, ["GATE_MANUAL_START=False"])["ok"])
+            gc.write_text("enabled: true\ncontrol_limits_m: [0.05, 1.8]\nground_slant_limits_m: [0.05, 0.20]\n")
+            borderline = launcher.dry_run(args, knobs, [])
+            self.assertTrue(borderline["ok"], borderline.get("errors"))
+            self.assertIn("手动激光", " ".join(borderline["warnings"]))
 
     def test_web_uses_ros_range_and_effective_takeoff_height(self):
         script = str(ROOT / "stage14_mission.py")

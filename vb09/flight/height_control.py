@@ -6,6 +6,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import asdict, replace
+from statistics import median
 
 import rospy
 from mavros_msgs.msg import PositionTarget
@@ -14,7 +15,7 @@ from vb09.flight import config as C
 from vb09.flight.devices import height_velocity_msg
 from vb09.flight.height_config import PX4_HEIGHT_SOURCES
 from vb09.flight.height_policy import HeightPolicy
-from vb09.flight.laser_hold import LaserHold, matches_segment
+from vb09.flight.laser_hold import MAX_AGE, LaserHold, fresh_range, matches_segment
 from vb09.perception.ground_clearance import GroundClearanceObservation, range_in_window_m
 from vb09.perception.tfmini_plus import HARDWARE_MIN_DISTANCE_CM
 
@@ -211,6 +212,8 @@ class HeightControl:
         self.records = deque(maxlen=8192)
         self.laser = LaserHold(config)
         self.laser_released = False
+        # 手动用局部 Z、巡逻用激光时也需要可信的 A 点净空。独立采样，不授权定高或续飞。
+        self._manual_ranges = deque(maxlen=self.laser.window.maxlen)
 
     def observe(self, *, allow_ground_baseline=False):
         if self.read_ground_clearance is None:
@@ -243,10 +246,10 @@ class HeightControl:
         except Exception:
             return GroundClearanceObservation(reason="bootstrap_reference_error")
 
-    def preflight(self, vals):
+    def preflight(self, vals, *, manual_start=True):
         self.px4 = {k: vals.get(k) for k in (*PX4_HEIGHT_PARAMS, "COM_OBL_ACT")}
         try:
-            self._check_preflight(vals)
+            self._check_preflight(vals, manual_start=manual_start)
             self.laser.barometric = self.px4["EKF2_HGT_MODE"] == PX4_HEIGHT_SOURCES["气压计"]
         except HeightFault as error:
             self.records.append({
@@ -256,7 +259,7 @@ class HeightControl:
             })
             raise
 
-    def _check_preflight(self, vals):
+    def _check_preflight(self, vals, *, manual_start):
         c = self.config
         if not c.requires_range:
             self.records.append({
@@ -343,6 +346,10 @@ class HeightControl:
                     if max(heights) - min(heights) <= 0.05:
                         baseline = sum(heights) / len(heights)
                         target = baseline + C.TAKEOFF_HEIGHT
+                        if manual_start:
+                            problem = c.manual_handoff_error(C.TAKEOFF_HEIGHT, hi, baseline)
+                            if problem:
+                                raise HeightFault(problem)
                         if ((boot is not None and not baseline + boot.agreement_m < boot.max_clearance_m < target)
                                 or not c.takeoff_fits_clearance(C.TAKEOFF_HEIGHT, hi, baseline_m=baseline)
                                 or not C.TAKEOFF_HEIGHT + c.agl_margin_m < C.MAX_HEIGHT) and c.active:
@@ -460,6 +467,45 @@ class HeightControl:
         with self._lock:
             return self.laser.snapshot()
 
+    def _sample_manual_range(self, now, obs, estimate, decision):
+        samples = self._manual_ranges
+        if (not fresh_range(obs) or not estimate.valid or not estimate.settled
+                or estimate.reset_count != self.policy.reset_count or decision.vz is not None
+                or (self.config.agl_mode == "启用" and decision.state != "local_z")
+                or (self.config.primary_for("manual") and
+                    (not self.laser.ref or self.laser.ref[0] != "manual" or self.laser.anchor is not None))):
+            samples.clear()
+            return
+        if samples:
+            last, stamp, _ = samples[-1]
+            if now - last > MAX_AGE or not 0 <= obs.stamp_s - stamp <= MAX_AGE:
+                samples.clear()
+            elif obs.stamp_s == stamp:
+                return
+        samples.append((now, obs.stamp_s, obs.clearance_m))
+
+    def patrol_anchor_clearance(self):
+        """V 只读已发布的稳定窗口。按键时新读到的回波只能否决，不能直接写入 A。"""
+        with self._lock:
+            samples = self._manual_ranges
+            obs = self.observe()
+            if (self._handoff or self.laser_released or self.laser.fault or self.laser.anchor is not None
+                    or len(samples) < samples.maxlen or not fresh_range(obs)
+                    or time.monotonic() - samples[-1][0] > MAX_AGE
+                    or not 0 <= obs.stamp_s - samples[-1][1] <= MAX_AGE):
+                raise ValueError("请等激光恢复并稳定后再按 V")
+            heights = [h for _, _, h in samples]
+            if self.config.primary_for("manual"):
+                h = self.laser.filtered
+                if h is None or self.laser.target is None or abs(self.laser.target - h) > .10:
+                    raise ValueError("请等激光定高停稳后再按 V")
+            else:
+                h = median(heights)
+            heights.extend((h, obs.clearance_m))
+            if max(heights) - min(heights) > .10:
+                raise ValueError("激光净空波动过大，请稳定后再按 V")
+            return h
+
     def resume_laser(self, setpoint, ref):
         """任务线程确认已暂停。新设定值生效前发布器始终锁住原地位置。"""
         with self._lock:
@@ -552,6 +598,13 @@ class HeightControl:
                 decision = self.policy.fault("local_z_ceiling_margin")
             if decision.state == "fault" and self._handoff is None:
                 self._handoff = {"state": "requested", "reason": decision.reason}
+
+            if (phase == "gate" and segment == "manual" and not takeover and not land_requested
+                    and not self._handoff and not self.laser_released
+                    and (self.config.primary_for("patrol") or self.config.primary_for("manual"))):
+                self._sample_manual_range(now, obs, estimate, decision)
+            else:
+                self._manual_ranges.clear()
             request_packet = _packet(requested, mode)
             msg = requested
             if ((self.config.requires_range and takeover)
