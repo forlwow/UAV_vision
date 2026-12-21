@@ -5,6 +5,7 @@ vb09/monitor/checks.py —— 机况检查 (run_checks) + 文件与路径 (paths
 2026-10-30 第 5 步从 flight_monitor.py 原样搬来 (tools/dev/split_monitor.py)。
 """
 
+import math
 import os
 import time
 
@@ -202,6 +203,20 @@ def camera_check(add, g, s, bridges, args):
     add("识别相机", st, val, "; ".join(notes))
 
 
+def _static_limits(snapshot, settings):
+    """只有当前飞行编号的机载配置可代表本次预检，避免沿用上一次的锁存值。"""
+    cfg = settings.get("config") or {}
+    log_dir = (snapshot.get("telemetry") or {}).get("log_dir")
+    if (snapshot.get("script_alive") and settings.get("source") == "live"
+            and log_dir and cfg.get("log_dir") == log_dir):
+        p = cfg.get("params") or {}
+        limits = tuple(p.get(key) for key in ("STATIC_CHECK_S", "STATIC_XY_STD_MAX", "STATIC_Z_STD_MAX"))
+        if all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in limits):
+            return (*limits, "本次机载档案")
+    from vb09.flight import config as C
+    return C.STATIC_CHECK_S, C.STATIC_XY_STD_MAX, C.STATIC_Z_STD_MAX, "默认参考，未核实当前档案"
+
+
 def run_checks(args):
     s = STORE.snapshot()
     now = time.time()
@@ -308,16 +323,17 @@ def run_checks(args):
     if mv.get("armed"):
         add("静止漂移", "info", "已解锁, 不适用")
     else:
-        dr = STORE.static_drift()
+        window, xy_limit, z_limit, source = _static_limits(s, STORE.get_config())
+        dr = STORE.static_drift(window)
         if dr is None:
             add("静止漂移", "warn", "样本不足")
         else:
             st = "ok"
-            if dr["xy_std"] > 0.015 or dr["z_std"] > 0.03:
+            if dr["xy_std"] > xy_limit or dr["z_std"] > z_limit:
                 st = "fail"
-            add("静止漂移 (3s)", st, "xy %.1f cm  z %.1f cm"
+            add(f"静止漂移 ({window:g}s)", st, "xy %.2f cm  z %.2f cm"
                 % (dr["xy_std"] * 100, dr["z_std"] * 100),
-                "preflight 门限 xy<1.5cm z<3cm; 不过就会拒绝起飞" if st != "ok" else "")
+                f"{source}，标准差上限 XY {xy_limit*100:g} cm，Z {z_limit*100:g} cm。以机载预检采样为准。")
 
     # ---- 脚本 / 档案
     if s["script_alive"]:

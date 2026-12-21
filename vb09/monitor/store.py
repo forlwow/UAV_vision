@@ -282,8 +282,8 @@ class Store:
         xs = [p[1] for p in pts]
         ys = [p[2] for p in pts]
         zs = [p[3] for p in pts]
-        return {"xy_std": math.hypot(statistics.pstdev(xs), statistics.pstdev(ys)),
-                "z_std": statistics.pstdev(zs), "n": len(pts)}
+        return {"xy_std": math.hypot(statistics.stdev(xs), statistics.stdev(ys)),
+                "z_std": statistics.stdev(zs), "n": len(pts)}
 
 
 STORE = Store()

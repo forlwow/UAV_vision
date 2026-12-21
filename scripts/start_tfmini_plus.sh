@@ -18,8 +18,7 @@ if [ ! -r "$TFMINI_CONFIG" ] || [ ! -f "$PROJ_DIR/tfmini_plus_node.py" ]; then
     echo "[uav] 找不到 TFmini Plus 配置文件或节点入口，请检查路径: ${TFMINI_CONFIG}" >&2
     exit 2
 fi
-CONFIG_DIR="$(cd -- "$(dirname -- "$TFMINI_CONFIG")" && pwd)" || exit 2
-TFMINI_CONFIG="$CONFIG_DIR/$(basename -- "$TFMINI_CONFIG")"
+TFMINI_CONFIG="$(uav_config_path "$TFMINI_CONFIG")"
 python3 "$PROJ_DIR/tfmini_plus_node.py" --config "$TFMINI_CONFIG" --check-config >/dev/null || exit $?
 
 GC_CONFIG=""
@@ -34,8 +33,7 @@ elif [ -r "$PROJ_DIR/$DEFAULT_GROUND_CLEARANCE_REL" ]; then
 fi
 
 if [ -n "$GC_CONFIG" ]; then
-    GC_DIR="$(cd -- "$(dirname -- "$GC_CONFIG")" && pwd)" || exit 2
-    GC_CONFIG="$GC_DIR/$(basename -- "$GC_CONFIG")"
+    GC_CONFIG="$(uav_config_path "$GC_CONFIG")"
     uav_source_ros
     if command -v rosparam >/dev/null 2>&1; then
         if rosparam load "$GC_CONFIG" /flight_ctrl/ground_clearance 2>/dev/null; then

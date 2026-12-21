@@ -1,5 +1,8 @@
 """Offline status tests. Run with python3 tools/monitor_status_test.py."""
+import os
+import subprocess
 import sys
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -63,6 +66,40 @@ class PreviewTest(unittest.TestCase):
             local.write_text(content, encoding="utf8")
             self.assertEqual(launcher._installed_ground_clearance(script)[3], "equal")
             self.assertEqual(launcher._installed_ground_clearance(script, offline=True)[3], "not_compared")
+
+    def test_static_drift_matches_airborne_sample_standard_deviation(self):
+        from vb09.monitor.store import Store
+        store = Store()
+        for i in range(60):
+            store.pose_hist.append((time.time(), .01499 * (-1) ** i, 0., 0.))
+        self.assertGreater(store.static_drift()["xy_std"], .015)
+
+    @unittest.skipIf(os.name == "nt", "机载 Bash 脚本")
+    def test_sensor_path_preserves_tilde_spaces_and_final_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "现场 node.json"
+            path.symlink_to("config.json")
+            for arg in ("现场 node.json", "~/现场 node.json", str(path)):
+                out = subprocess.check_output(
+                    ["bash", "-c", 'source "$1"; uav_config_path "$2"', "test",
+                     str(ROOT / "scripts/_common.sh"), arg], cwd=tmp, env=dict(os.environ, HOME=tmp), text=True)
+                self.assertEqual(out.strip(), str(path))
+
+    def test_sensor_and_static_distance_windows_can_touch_at_either_end(self):
+        info = dict(tfmini_default=False, range_topic="range", min_cm=29, max_cm=57)
+        for limits in ((.05, .29), (.57, .70)):
+            env = dict(ground_slant_limits=limits, reliable_slant_min=.05,
+                       has_bootstrap=False, range_topic="range")
+            launcher._validate_ground_window(SimpleNamespace(active=True), env, "test.yaml", info)
+
+    def test_static_limits_only_use_matching_live_flight(self):
+        from vb09.monitor.checks import _static_limits
+        snap = {"script_alive": True, "telemetry": {"log_dir": "flight_0048"}}
+        settings = {"source": "live", "config": {"log_dir": "flight_0048", "params": {
+            "STATIC_XY_STD_MAX": .02, "STATIC_Z_STD_MAX": .05, "STATIC_CHECK_S": 3.}}}
+        self.assertEqual(_static_limits(snap, settings)[:3], (3., .02, .05))
+        settings["config"]["log_dir"] = "flight_0041"
+        self.assertIn("默认参考", _static_limits(snap, settings)[3])
 
     def test_fake_error_is_not_live(self):
         with patch.object(launcher, "dry_run", return_value={"ok": False}):

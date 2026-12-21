@@ -1179,6 +1179,65 @@ class WebProfileTest(unittest.TestCase):
             self.assertTrue(legacy["ok"], legacy)
             self.assertNotIn("height_protection", legacy["derived"])
 
+    def test_preview_reports_both_external_range_conflicts_without_rewriting(self):
+        script = str(ROOT / "stage14_mission.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tf, gc = Path(tmp) / "sensor custom.json", Path(tmp) / "floor custom.yaml"
+            data = json.loads((ROOT / "config/tfmini_plus.json").read_text())
+            data["min_distance_cm"] = 1
+            tf.write_text(json.dumps(data))
+            gc.write_text("enabled: true\ncontrol_limits_m: [0.005, 12]\nreliable_slant_min_m: 0.005\n")
+            args = SimpleNamespace(task="gate", script=script, scripts={"gate": script}, fake=True,
+                                   tfmini_config=str(tf), ground_clearance_config=str(gc))
+            knobs = {"mode": "停靠", "agl_takeoff": "激光辅助"}
+            r = launcher.preview_config(args, knobs, [])
+            self.assertFalse(r["ok"])
+            for part in (str(tf), str(gc), "min_distance_cm=1", "0.005", "0.05"):
+                self.assertIn(part, " ".join(r["errors"]))
+            self.assertEqual(json.loads(tf.read_text()), data)
+            self.assertTrue(launcher.preview_config(args, {"mode": "停靠"}, [])["ok"])
+            data["min_distance_cm"] = 5
+            tf.write_text(json.dumps(data))
+            gc.write_text((ROOT / "config/ground_clearance.yaml").read_text())
+            r = launcher.preview_config(args, knobs, [])
+            self.assertTrue(r["ok"], r.get("errors"))
+            self.assertEqual(r["height_sources"]["tfmini_config"], str(tf))
+            self.assertEqual(r["height_sources"]["clearance_config"], str(gc))
+
+    def test_web_detects_unusable_static_windows_and_keeps_ros_priority(self):
+        script = str(ROOT / "stage14_mission.py")
+        knobs = {"mode": "停靠", "agl_takeoff": "激光辅助"}
+        with tempfile.TemporaryDirectory() as tmp:
+            tf, gc = Path(tmp) / "sensor.json", Path(tmp) / "custom.yaml"
+            data = json.loads((ROOT / "config/tfmini_plus.json").read_text())
+            data["min_distance_cm"] = 25
+            tf.write_text(json.dumps(data))
+            args = SimpleNamespace(task="gate", script=script, scripts={"gate": script}, fake=True,
+                                   tfmini_config=str(tf), ground_clearance_config=str(gc))
+            base = "enabled: true\ncontrol_limits_m: [0.05, 12]\n"
+            for limits, expected in (("", "ground_slant_limits_m"), ("[0.005, 0.20]", "独立近距参考"),
+                                     ("[0.05, 0.20]", "无交集")):
+                gc.write_text(base + ("ground_slant_limits_m: " + limits if limits else ""))
+                r = launcher.preview_config(args, knobs, [])
+                self.assertFalse(r["ok"])
+                self.assertIn(expected, " ".join(r["errors"]))
+            args.fake = False
+            gc.write_text(base + "reliable_slant_min_m: 0.005\n")
+            run = subprocess.run
+
+            def ros(command, **kw):
+                if command[:2] == ["rosparam", "get"]:
+                    return SimpleNamespace(returncode=0, stdout=base + "ground_slant_limits_m: [0.25, 0.30]")
+                return run(command, **kw)
+
+            with patch.object(launcher.shutil, "which", return_value="rosparam"), \
+                    patch.object(launcher.subprocess, "run", side_effect=ros):
+                r = launcher.preview_config(args, knobs, [])
+            self.assertTrue(r["ok"], r.get("errors"))
+            self.assertEqual(r["clearance_source"], "ros")
+            for part in (str(gc), "0.005", "0.05"):
+                self.assertIn(part, " ".join(r["warnings"]))
+
     def test_web_takeoff_checks_installed_range_before_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
             script = str(ROOT / "stage14_mission.py")
@@ -1207,12 +1266,13 @@ class WebProfileTest(unittest.TestCase):
         def run_with_ros_params(command, **kwargs):
             if command[:2] == ["rosparam", "get"]:
                 self.assertEqual(command[2], "/flight_ctrl/ground_clearance")
-                return SimpleNamespace(returncode=0, stdout="enabled: true\ncontrol_limits_m: [0.08, 2.0]")
+                return SimpleNamespace(returncode=0, stdout="enabled: true\ncontrol_limits_m: [0.08, 2.0]\n"
+                                       "ground_slant_limits_m: [0.05, 0.20]\n")
             return run(command, **kwargs)
 
         with patch.object(launcher.shutil, "which", return_value="rosparam"), \
                 patch.object(launcher.subprocess, "run", side_effect=run_with_ros_params):
-            self.assertTrue(launcher.dry_run(args, knobs, ["TAKEOFF_HEIGHT=1.8"])["ok"])
+            self.assertTrue(launcher.dry_run(args, knobs, ["TAKEOFF_HEIGHT=1.79"])["ok"])
             preview = launcher.dry_run(args, knobs, ["TAKEOFF_HEIGHT=1.85"])
             self.assertFalse(preview["ok"])
             self.assertIn("装机净空上限 2 m（/flight_ctrl/ground_clearance）", preview["errors"][0])

@@ -438,8 +438,8 @@ def preflight(param_get, set_mode, param_pull=None):
             return False
 
     rospy.loginfo(f"[5/6] 检查静置时的位置波动（{C.STATIC_CHECK_S}s, "
-                  f"xy_std<{C.STATIC_XY_STD_MAX*100:.0f}cm "
-                  f"z_std<{C.STATIC_Z_STD_MAX*100:.0f}cm）")
+                  f"xy_std≤{C.STATIC_XY_STD_MAX*100:g}cm "
+                  f"z_std≤{C.STATIC_Z_STD_MAX*100:g}cm）")
     xs, ys, zs, tilts = [], [], [], []
     t_end = rospy.Time.now() + rospy.Duration(C.STATIC_CHECK_S)
     while rospy.Time.now() < t_end:
@@ -460,11 +460,11 @@ def preflight(param_get, set_mode, param_pull=None):
     rospy.loginfo(f"    xy_std={xy_std*100:.2f}cm  z_std={z_std*100:.2f}cm  "
                   f"(z peak-to-peak={((max(zs)-min(zs))*100):.1f}cm)")
     if xy_std > C.STATIC_XY_STD_MAX:
-        rospy.logerr(f"    静置水平位置波动 {xy_std*100:.2f} cm 超过 {C.STATIC_XY_STD_MAX*100:.1f} cm"
+        rospy.logerr(f"    静置水平位置波动 {xy_std*100:.2f} cm 超过 {C.STATIC_XY_STD_MAX*100:g} cm"
                      "（如确认定位正常，可在网页「高级」调大「起飞前水平波动容忍」）。")
         return False
     if z_std > C.STATIC_Z_STD_MAX:
-        rospy.logerr(f"    PX4 估算高度的静置波动 {z_std*100:.2f} cm 超过 {C.STATIC_Z_STD_MAX*100:.1f} cm。"
+        rospy.logerr(f"    PX4 估算高度的静置波动 {z_std*100:.2f} cm 超过 {C.STATIC_Z_STD_MAX*100:g} cm。"
                      "请检查定位状态（如确认气压/定位正常，可在网页「高级」调大「起飞前高度波动容忍」）。")
         return False
 
