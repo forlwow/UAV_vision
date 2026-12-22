@@ -126,6 +126,27 @@ class ReaderTest(unittest.TestCase):
         health = self.reader.health()
         self.assertEqual((health.state, health.frames, health.valid_frames), ('weak_signal', 4, 3))
 
+    def test_frame_status_counters_count_every_frame_in_a_batch(self):
+        # 同一批读进来：ok → 弱信号 → 饱和 → 越界 → ok（末帧已恢复正常）
+        self.port.data = (make_frame(150, 300) + make_frame(0, 80) + make_frame(150, 65535)
+                          + make_frame(0, 300) + make_frame(150, 300))
+        self.reader.poll()
+        health = self.reader.health()
+        self.assertEqual(health.state, 'ok')            # 末帧正常 → 状态 ok（不能掩盖中间的坏帧）
+        self.assertEqual((health.frames, health.valid_frames), (5, 2))
+        self.assertEqual(health.weak_signal_frames, 1)
+        self.assertEqual(health.saturated_frames, 1)
+        self.assertEqual(health.out_of_range_frames, 1)
+        self.assertEqual(self.reader.take_latest().sample.distance_m, 1.5)
+        # 再读一批（只有弱信号）→ 累计继续加，不重置
+        self.port.data = make_frame(0, 80) + make_frame(0, 80)
+        self.reader.poll()
+        health = self.reader.health()
+        self.assertEqual((health.frames, health.valid_frames), (7, 2))
+        self.assertEqual((health.weak_signal_frames, health.saturated_frames,
+                          health.out_of_range_frames), (3, 1, 1))
+        self.assertEqual(health.state, 'weak_signal')
+
     def test_stale_sample_and_buffered_frames_after_pause(self):
         self.port.data = make_frame(200, 300)
         self.reader.poll()
@@ -244,6 +265,37 @@ class RangeNodeTest(unittest.TestCase):
         diagnostic = self.published[config.diagnostics_topic][-1].status[0]
         self.assertEqual((diagnostic.message, diagnostic.level), ('disconnected', ROSMessage.ERROR))
         self.assertIn('USB removed', [v.value for v in diagnostic.values])
+
+    def test_diagnostics_expose_optional_frame_counters(self):
+        config = NodeConfig(serial_device='fake', diagnostics_hz=10.0)
+        node = RangeNode(self.ros, config, self.reader, clock=lambda: self.now)
+        node.step()
+        self.now = 0.12
+        # 一批：弱信号 + 越界 + 饱和 + ok（末帧正常）
+        self.port.data = (make_frame(0, 80) + make_frame(0, 300) + make_frame(150, 65535)
+                          + make_frame(150, 300))
+        node.step()
+        diag = self.published[config.diagnostics_topic][-1].status[0]
+        values = {v.key: v.value for v in diag.values}
+        self.assertEqual(diag.message, 'ok')
+        self.assertEqual(values['weak_signal_frames'], '1')
+        self.assertEqual(values['saturated_frames'], '1')
+        self.assertEqual(values['out_of_range_frames'], '1')
+        self.assertEqual(values['frames'], '4')
+        self.assertEqual(values['valid_frames'], '1')
+
+    def test_diagnostics_omit_optional_counters_when_health_has_none(self):
+        # 旧 health（没有这三个字段）→ 不写这三个 key（不能让消费者以为是 0）
+        config = NodeConfig(serial_device='fake')
+        node = RangeNode(self.ros, config, self.reader, clock=lambda: self.now)
+        old = SimpleNamespace(state='ok', latest=None, age_s=None, frames=10, valid_frames=9,
+                              checksum_errors=1, discarded_backlogs=0, last_error='')
+        node._publish_diagnostics(old)
+        diag = self.published[config.diagnostics_topic][-1].status[0]
+        values = {v.key: v.value for v in diag.values}
+        self.assertEqual(values['frames'], '10')
+        for key in ('weak_signal_frames', 'saturated_frames', 'out_of_range_frames'):
+            self.assertNotIn(key, values)
 
     def test_reject_topic_collision_after_remapping(self):
         config = NodeConfig(serial_device='fake')

@@ -27,6 +27,11 @@ class RangeHealth:
     checksum_errors: int
     discarded_backlogs: int
     last_error: str
+    # 逐帧累计的可选诊断计数（2026-12-22，#39）：按每批里**每一帧**的 status 分类累加。
+    # 末帧恢复正常也不会掩盖同一批里前面的弱信号/饱和/越界帧。旧的使用方不读这三个字段。
+    weak_signal_frames: int = 0
+    saturated_frames: int = 0
+    out_of_range_frames: int = 0
 
 
 class TFminiPlusReader:
@@ -44,6 +49,7 @@ class TFminiPlusReader:
         self._last_poll = None
         self._last_error = ''
         self._frames = self._valid_frames = self._checksum_errors = self._discarded_backlogs = 0
+        self._weak_signal_frames = self._saturated_frames = self._out_of_range_frames = 0
         self._reset_stream()
 
     def _reset_stream(self):
@@ -91,6 +97,16 @@ class TFminiPlusReader:
             if samples:
                 self._frames += len(samples)
                 self._valid_frames += sum(sample.distance_m is not None for sample in samples)
+                # 按这一批里的**每一帧**累计非 ok 状态（2026-12-22，#39）：
+                # 一次读取中间有坏帧、末帧已恢复正常时，坏帧的计数也要留下。
+                for sample in samples:
+                    status = sample.status
+                    if status == 'weak_signal':
+                        self._weak_signal_frames += 1
+                    elif status == 'saturated':
+                        self._saturated_frames += 1
+                    elif status == 'out_of_range':
+                        self._out_of_range_frames += 1
                 self._latest = ReceivedRange(samples[-1], self._clock())
                 self._pending = self._latest if self._latest.sample.distance_m is not None else None
                 return self._latest
@@ -119,4 +135,6 @@ class TFminiPlusReader:
         else:
             state = latest.sample.status
         return RangeHealth(state, latest, age, self._frames, self._valid_frames,
-                           self._checksum_errors, self._discarded_backlogs, self._last_error)
+                           self._checksum_errors, self._discarded_backlogs, self._last_error,
+                           self._weak_signal_frames, self._saturated_frames,
+                           self._out_of_range_frames)

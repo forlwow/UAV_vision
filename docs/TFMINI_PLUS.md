@@ -35,6 +35,7 @@ rosparam get /flight_ctrl/ground_clearance
 
 - `/vb09/tfmini_plus/range` 的类型为 `sensor_msgs/Range`，`range` 是沿光束测到的斜距，单位为米。`header.stamp` 是节点收帧时的 ROS 时间。任务代码可以订阅该话题用于监控和记录，按自身需求检查时间戳和持续断流。
 - `/diagnostics` 的类型为 `diagnostic_msgs/DiagnosticArray`，状态项名称为节点的 ROS 名称。记录最新通过校验帧的原始距离、强度、芯片温度、样本年龄和累计收帧统计。无设备或串口故障时提供错误信息。
+  - **可选字段（2026-12-22，issue #39）**：`weak_signal_frames`、`saturated_frames`、`out_of_range_frames` —— 在串口读帧处按**每批里的每一帧**的 `status` 累计（末帧恢复正常时，同一批里前面的弱信号 / 饱和 / 越界帧仍然计数），与 `frames` / `valid_frames` 同域、不重置。旧节点没有这三个 key → 读的人按「可选」处理：缺 = 不知道，**不是 0**。
 - 节点每次发布取最新有效帧，按单调时钟丢弃过期数据。串口故障或有效期内出现过量积压后清空数据，从新帧恢复。校验失败计数，最近的完整测距帧若为弱信号、过曝或超出有效范围，会撤销待发样本。
 
 ## MAVROS 转发台架验收

@@ -139,6 +139,13 @@ class RangeNode:
         values = {'mode': self._config.mode, 'frames': health.frames,
                   'valid_frames': health.valid_frames, 'checksum_errors': health.checksum_errors,
                   'discarded_backlogs': health.discarded_backlogs}
+        # 可选字段（2026-12-22，issue #39）：逐帧累计的 weak_signal / saturated / out_of_range。
+        # 只在这份 health 带这些计数时才写；旧的 health / 旧节点没有这几项，读的人应按「可选」处理
+        # （缺 = 不知道，不是 0）。
+        for name in ('weak_signal_frames', 'saturated_frames', 'out_of_range_frames'):
+            value = getattr(health, name, None)
+            if value is not None:
+                values[name] = value
         if health.latest is not None:
             sample = health.latest.sample
             values.update(raw_distance_cm=sample.distance_cm, strength=sample.strength,
