@@ -376,6 +376,11 @@ def main():
                     f.close()
                 except Exception:
                     pass
+        try:                                   # 写 summary 行并落盘 tfmini_diag.jsonl（失败不影响收尾）
+            from vb09.flight import tfmini_diag
+            tfmini_diag.close()
+        except Exception:
+            pass
         rospy.loginfo(f"All logs closed (fsync 完成). Dir: {F.log_dir}")
         fsync_all_logs()                     # 把上面这行 events.log 也落盘
 

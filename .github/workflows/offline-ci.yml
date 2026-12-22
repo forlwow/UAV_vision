@@ -63,6 +63,7 @@ jobs:
         run: |
           python tools/tfmini_plus_test.py
           python tools/ground_clearance_test.py
+          python tools/tfmini_diag_test.py
           python tools/height_protection_test.py
           python tools/laser_hold_test.py
           python tools/patrol_live_test.py

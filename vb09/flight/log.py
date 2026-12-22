@@ -229,6 +229,14 @@ def init_log_dir():
     except Exception as _e:
         rospy.logwarn(f"开 events.log 失败(不影响飞行): {_e}")
 
+    # TFmini 诊断（/diagnostics 1 Hz + 离地观测状态变化）→ tfmini_diag.jsonl（2026-12-21，issue #39）
+    try:
+        from vb09.flight import tfmini_diag
+        if not tfmini_diag.init(os.path.join(F.log_dir, "tfmini_diag.jsonl")):
+            rospy.logwarn(f"开 tfmini_diag.jsonl 失败(不影响飞行): {tfmini_diag.error()}")
+    except Exception as _e:
+        rospy.logwarn(f"开 tfmini_diag.jsonl 失败(不影响飞行): {_e}")
+
     rospy.loginfo(f"Log dir: {F.log_dir}  (编号 {flight_seq})")
     fsync_all_logs()            # 表头 / site_config.txt 先落盘
 
@@ -260,6 +268,11 @@ def fsync_all_logs():
                     os.close(fd)
             except OSError:
                 pass
+    try:
+        from vb09.flight import tfmini_diag
+        tfmini_diag.fsync()
+    except Exception:
+        pass
 
 
 def fsync_loop():

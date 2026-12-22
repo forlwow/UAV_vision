@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import Callable, Optional, Tuple
 
+from vb09.flight import tfmini_diag
 from vb09.flight.height_config import TakeoffBootstrap
 from vb09.perception.ground_clearance import GroundClearance, GroundClearanceConfig, range_in_window_m
 from vb09.perception.tfmini_plus import HARDWARE_MIN_DISTANCE_CM
@@ -90,6 +91,9 @@ def start_ground_clearance(ros):
     range_topic = _name(settings.pop('range_topic', '/vb09/tfmini_plus/range'), 'range_topic')
     attitude_topic = _name(settings.pop('attitude_topic', '/mavros/imu/data'), 'attitude_topic')
     range_frame_id = _name(settings.pop('range_frame_id', 'tfmini_plus_down'), 'range_frame_id')
+    # TFmini 诊断（节点 1 Hz 发布）→ flight 目录 tfmini_diag.jsonl（2026-12-21，issue #39）
+    diagnostics_topic = _name(settings.pop('diagnostics_topic', '/diagnostics'), 'diagnostics_topic')
+    tfmini_node = _name(settings.pop('tfmini_node', '/tfmini_plus'), 'tfmini_node')
     settings.pop('control_limits_m', None)
     ground_slant = _limits(settings.pop('ground_slant_limits_m', None), 'ground_clearance.ground_slant_limits_m')
     minimum = HARDWARE_MIN_DISTANCE_CM / 100
@@ -100,6 +104,62 @@ def start_ground_clearance(ros):
     observer = GroundClearance(GroundClearanceConfig(**settings))
 
     from sensor_msgs.msg import Imu, Range
+    from diagnostic_msgs.msg import DiagnosticArray
+
+    def on_tfmini_diagnostics(msg):
+        """TFmini 节点的 /diagnostics（1 Hz）→ tfmini_diag.jsonl；解析/写日志失败都不影响飞行。"""
+        try:
+            now = ros.Time.now().to_sec()
+        except Exception:
+            now = time.time()
+        stamp = None
+        try:
+            stamp = msg.header.stamp.to_sec()
+        except Exception:
+            pass
+        try:
+            for status in getattr(msg, 'status', None) or ():
+                if getattr(status, 'name', None) != tfmini_node:
+                    continue
+                values = {}
+                for pair in getattr(status, 'values', None) or ():
+                    key = getattr(pair, 'key', None)
+                    if key is not None:
+                        values[key] = getattr(pair, 'value', None)
+
+                def _num(name, cast):
+                    try:
+                        return cast(values[name])
+                    except Exception:
+                        return None
+
+                def _opt(name, cast):
+                    # 节点侧可选字段（新节点才有：逐帧 weak_signal/saturated/out_of_range 计数）。
+                    # 旧节点没有这个 key → 记 None，**不记 0**（缺 = 不知道）。
+                    if name not in values:
+                        return None
+                    return _num(name, cast)
+
+                tfmini_diag.diag({
+                    't': round(float(now), 4),
+                    'stamp': round(float(stamp), 4) if stamp is not None else None,
+                    'status': getattr(status, 'message', None),
+                    'raw_distance_cm': _num('raw_distance_cm', int),
+                    'strength': _num('strength', int),
+                    'age_s': _num('age_s', float),
+                    'frames': _num('frames', int),
+                    'valid_frames': _num('valid_frames', int),
+                    'checksum_errors': _num('checksum_errors', int),
+                    'discarded_backlogs': _num('discarded_backlogs', int),
+                    'mode': values.get('mode'),
+                    # 可选字段（节点侧 PR 才有）：缺失 → None
+                    'weak_signal_frames': _opt('weak_signal_frames', int),
+                    'saturated_frames': _opt('saturated_frames', int),
+                    'out_of_range_frames': _opt('out_of_range_frames', int),
+                })
+                break
+        except Exception:
+            pass                       # 诊断记录失败不影响控制
 
     def range_callback(target, frame):
         def on_range(msg):
@@ -113,7 +173,8 @@ def start_ground_clearance(ros):
         return on_range
 
     ref = bootstrap = None
-    subscribers = [(range_topic, Range, range_callback(observer, range_frame_id))]
+    subscribers = [(range_topic, Range, range_callback(observer, range_frame_id)),
+                   (diagnostics_topic, DiagnosticArray, on_tfmini_diagnostics)]
     if bootstrap_settings is not None:
         if not isinstance(bootstrap_settings, dict):
             raise ValueError('ground_clearance.bootstrap 须为参数字典')
@@ -184,6 +245,9 @@ def start_ground_clearance(ros):
     ros.loginfo(f'离地观测已启用，测距 {range_topic}，姿态 {attitude_topic}')
 
     def snapshot():
-        return observer.snapshot(ros.Time.now().to_sec())
+        now = ros.Time.now().to_sec()
+        obs = observer.snapshot(now)
+        tfmini_diag.observe(now, obs)   # valid/reason 变化（20 Hz 采样，补 1 Hz 诊断的间隙）
+        return obs
 
     return GroundClearanceInput(snapshot, control_limits, ground_slant, reliable_slant, bootstrap)
