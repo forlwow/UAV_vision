@@ -12,7 +12,7 @@ import uuid
 import numpy as np
 
 from .contract import make_reply
-from .edges import refine_corners
+from .temporal import CornerHistory, predicted_box_source
 from .locate import REFINE_MIN_M, REFINE_MAX_M, WindowLocator
 from .plan import WindowPlan
 from .plugin import _match, _quad
@@ -113,6 +113,8 @@ class WindowSession:
         self.required_hits = max(cfg.min_hits, self.plan.window_handoff_frames)
         self.clock, self.review_s = clock, review_s
         self.tracker = LocalWindowTracker(cfg)
+        self.history = CornerHistory(cfg) if localize_only else None
+        self.anchor_check = None
         self.lock = threading.Condition()
         self.task_id = uuid.uuid4().hex
         self.attempt_id = 0
@@ -140,7 +142,9 @@ class WindowSession:
         self.worker.cancel()
         self.search_seq = None
         self.tracker.reset()
+        self.anchor_check = None
         if self.localize_only:
+            self.history.reset()
             self.locator.position.reset()
         self.pending = self.selection = self.frozen = None
         self.key, self.candidates, self.geometry = "", [], {}
@@ -179,6 +183,8 @@ class WindowSession:
                 self._reset_progress()
                 if self.localize_only:
                     self.locator.position.reset()
+                    self.history.reset()
+                    self.anchor_check = None
                     self.geometry = {}
                 self.stage, self.reason = "DONE", "回放结束，末帧仅供复盘"
 
@@ -214,6 +220,7 @@ class WindowSession:
                          waypoint_id=waypoint, sector_index=sector, stage=self.stage,
                          reason=self.reason, candidates=deepcopy(self.candidates),
                          geometry=deepcopy(self.geometry), actions=self._actions(),
+                         anchor_check=deepcopy(self.anchor_check),
                          plan=None if self.localize_only else asdict(self.plan), dock=deepcopy(self.dock),
                          continuous_corners=self.continuous_corners, localize_only=self.localize_only,
                          calib_id=self.calib_id, capture_seq=self.last_seq, t_cap=self.last_t,
@@ -375,7 +382,7 @@ class WindowSession:
                 raise ValueError("worker_not_accepting")
             self.pending = (meta, left.copy())
 
-    def _current_corners(self, left, right, seq, t):
+    def _current_corners(self, left, right, seq, t, T_WC):
         """在视觉线程等本对图的四角。等待中允许桌面取消，绝不把迟到的角点套到下一帧。"""
         meta, key = self._request_meta(seq, t), self.key
         # 录像采集时钟暂停，进程执行受独立的墙钟超时约束。实时输入仍按采集超时。
@@ -394,19 +401,24 @@ class WindowSession:
                 raise ValueError(reply["error"])
             if reply.get("meta") != meta:
                 raise ValueError("wrong_request")
-            item = _reidentify(self.selection, reply["candidates"])
-            q = _provided_corners(item, left.shape[:2], self.cfg)
-            original = q
-            edge_count = 0
+            source = self.selection
             if self.localize_only:
-                q, edge_count = refine_corners(left, q)
-                _check_quad(q, left.shape[:2], self.cfg.min_edge_px)
-            disparities = _match(left, right, q, self.cfg)
+                source = predicted_box_source(source, self.geometry.get("position"), self.camera,
+                                              self.locator.R1, T_WC)
+            item = _reidentify(source, reply["candidates"])
+            original = _provided_corners(item, left.shape[:2], self.cfg)
+            if self.localize_only:
+                from .stereo import match_window
+                q, details = self.history.measure(left, original, t, locked=self.locator.position.anchor is not None)
+                disparities = match_window(left, right, q, self.cfg, self.camera)
+            else:
+                q, details = original, dict(refined_edges=0)
+                disparities = _match(left, right, q, self.cfg)
             if sum(d is not None for d in disparities) < 3:
                 raise ValueError("few_matches")
             self.selection = item
             return dict(idx=0, boundary=self.boundary, score=item.get("score"),
-                        polygon=original.tolist(), quad=q.tolist(), disp=disparities, refined_edges=edge_count)
+                        polygon=original.tolist(), quad=q.tolist(), disp=disparities, **details)
         return None
 
     def _try_handoff(self, result, stamp, distances, previous_hits):
@@ -518,6 +530,8 @@ class WindowSession:
                     self._frame(fr, left, right, seq, t_cap, checkpoint, T_WC, status)
             except (ValueError, TypeError, KeyError, RuntimeError, OSError, OverflowError) as exc:
                 self._stop(str(exc)[:160])
+                # 仅保留本次复核的误差用于诊断，不保留失效坐标。
+                self.anchor_check = fr.dbg.get("window", {}).get("anchor_check")
                 fr.cands, fr.track_key = [], ""
             fr.stage = self.stage.lower()
             fr.t_ms["total"] = (time.perf_counter() - started) * 1000
@@ -565,7 +579,7 @@ class WindowSession:
             if t - last > self.cfg.lost_timeout:
                 raise ValueError("geometry_timeout")
         if self.continuous_corners:
-            candidate = self._current_corners(left, right, seq, t)
+            candidate = self._current_corners(left, right, seq, t, T_WC)
             if candidate is None:
                 return
         else:
@@ -578,5 +592,6 @@ class WindowSession:
         self._show(seq, left, fr.cands)
         if not self.bridge:
             self.locator.update(fr, T_WC, t)
+            self.anchor_check = fr.dbg["window"].get("anchor_check")
             self._geometry(dict(t=t, pose="ok" if T_WC is not None else "missing",
                                 window=fr.dbg["window"]), t)

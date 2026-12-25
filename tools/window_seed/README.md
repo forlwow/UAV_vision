@@ -17,6 +17,8 @@ python run_session.py --dry-run --localize-only --manifest clip.json --window-st
 - `--localize-only` 自动开启逐帧四角。选窗后先进入 `LOCATING`，首次满足多视角、连续性和误差判据后进入 `POSITIONED`。两阶段均为 `patrol=WAIT`。不使用交接计划，不产生停靠点，不能同时传 `--window-plan`。
 - 每次输入可保存一行完整状态。用 `task_id, attempt_id, track_key, capture_seq, t_cap` 关联任务、目标和采集帧。`seq` 是画面编号，选窗冻结期间可与采集帧不同。`geometry.position` 为当前联合解，`reason` 说明状态。只在 `stage=POSITIONED` 且 `position.ready=true` 时读取 `position.anchor`。单帧有解或 `geometry.consistent` 均不代表已定窗。
 - `position.anchor` 含首次固定的 `center_world_m, normal_world, corners_world_m, width_m, height_m, t_cap`。同名实时值在 `position` 下。`plane_distance_m` 是当前左目光心到窗面的垂距，`range_m` 是到窗心的直线距离。`parallax_deg` 衡量光心移动带来的视角变化，`reprojection_p95_px` 和 `disparity_p95_px` 说明像素拟合质量。
+- 当前四角来自同帧检测。优先使用本帧三条以上可靠直边。直边不足且满足帧间双向光流和外观检查时，`candidates[0].temporal=true`，同时给出 `flow_max_fb_px, flow_max_offset_px, flow_min_ncc`。否则仅细化当帧直边。两种路径都重新做左右目匹配。提供稳定编号时，关联会考虑这段时间内相机的实际移动。
+- 固定后，观察台显示角点来源、固定四角投回左图的误差和最大视差残差。日志顶层 `anchor_check` 的 `corner_errors_px` 顺序与输入一致，`max_disp_error_px` 只统计有效视差。`shift_m, angle_deg` 比较当前联合解和固定值。若本次固定值检查失败，`failed` 区分位置或朝向、距离、左图投影、双目视差四种原因。未执行到该项时没有对应误差。
 - 没有足够光心位移时只给候选。首次固定后即使相机静止，也持续用新图复核。遇到缺角、错窗、复核冲突或低于 3 m，当前定位撤销。查看 `reason` 并重新选窗。没有新图时宿主仍须调用 `session.tick()`。不要缓存上次成功值冒充当前观测。
 
 ## 可选的历史交接对照
@@ -26,7 +28,7 @@ python run_session.py --dry-run --localize-only --manifest clip.json --window-st
 ```bash
 python run_session.py --dry-run --window-corners --window-plan window_plan_near.json --auto-demo
 python run_session.py --dry-run --window-corners --window-plan window_plan.json --auto-demo
-python -m unittest test_handoff test_stage test_desk test_session test_position
+python -m unittest test_handoff test_stage test_desk test_session test_position test_stereo test_temporal
 ```
 
 可直接编辑计划 JSON 并在启动时传 `--window-plan 文件路径`，每次启动读取一次。

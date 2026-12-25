@@ -97,6 +97,9 @@ dd {text-align:right;margin:0;overflow-wrap:anywhere}
         <dt>重投影 P95</dt><dd id="residual">—</dd>
         <dt>视差残差 P95</dt><dd id="disparity">—</dd>
         <dt>中心 / 法向 σ</dt><dd id="fitSigma">—</dd>
+        <dt>角点来源</dt><dd id="cornerSource">—</dd>
+        <dt>固定框四角误差 (px)</dt><dd id="anchorCorners">—</dd>
+        <dt>固定框视差最大误差</dt><dd id="anchorDisp">—</dd>
       </dl>
       <p class="muted">绿色虚线为拟合窗框在当前左目的投影。σ 只计图像误差，未计定位和标定偏差。</p>
       </div>
@@ -276,6 +279,11 @@ dd {text-align:right;margin:0;overflow-wrap:anywhere}
     const fit = g.position;
     $('positionInfo').hidden = !state.localize_only;
     $('handoffInfo').hidden = !!state.localize_only;
+    const observation = state.candidates?.[0], check = state.anchor_check;
+    put('cornerSource', !observation?.quad ? null : observation.temporal ? '本帧检测 + 帧间光流' :
+      observation.refined_edges ? '本帧直边细化' : '本帧检测');
+    put('anchorCorners',check?.corner_errors_px?.map(n => n.toFixed(2)).join(' / '));
+    put('anchorDisp',check?.max_disp_error_px == null ? null : check.max_disp_error_px.toFixed(2)+' px');
     put('anchorCenter',vec(fit?.anchor?.center_world_m));
     put('anchorNormal',vec(fit?.anchor?.normal_world));
     put('dimensions',fit ? fit.width_m.toFixed(2)+' × '+fit.height_m.toFixed(2) : null);

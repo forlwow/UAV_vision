@@ -8,7 +8,7 @@ from .contract import MAX_POINTS, MAX_WINDOWS
 MSG_VERSION = 2
 OBSERVE_ONLY = True
 LIB_FILES = tuple("vb09/perception/window/" + s + ".py"
-                  for s in ("config", "contract", "edges", "plugin", "wire", "locate", "multiview", "tracker", "plan", "session"))
+                  for s in ("config", "contract", "edges", "plugin", "wire", "locate", "multiview", "temporal", "stereo", "tracker", "plan", "session"))
 
 
 @dataclass

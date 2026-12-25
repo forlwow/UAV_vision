@@ -166,18 +166,24 @@ class WindowPosition:
             a = self.anchor
             delta = np.linalg.norm(np.subtract(a["center_world_m"], fit["center_world_m"]))
             dot = np.dot(a["normal_world"], fit["normal_world"])
+            check = dict(shift_m=float(delta), angle_deg=float(np.degrees(np.arccos(np.clip(dot, -1., 1.)))))
+            single["anchor_check"] = check
             if delta > cfg.max_anchor_shift_m or dot < np.cos(np.radians(cfg.max_anchor_angle_deg)):
+                check["failed"] = "pose"
                 raise ValueError("anchor_changed")
             # 始终用本次左右目验证首个固定矩形。相机停下后不再需要重复制造视差。
             _, _, f, cx, cy, baseline = camera
             xyz = (np.asarray(a["corners_world_m"]) - origin) @ rotation
             if (np.min(xyz[:, 2]) <= 0 or
                     (origin - a["center_world_m"]) @ a["normal_world"] < cfg.position_min_m - 1e-9):
+                check["failed"] = "distance"
                 raise ValueError("anchor_changed")
             projected = xyz[:, :2] * (f / xyz[:, 2:]) + [cx, cy]
-            anchor_px = np.linalg.norm(projected - uv, axis=1).max()
+            pixels = np.linalg.norm(projected - uv, axis=1)
             anchor_disp = np.nanmax(np.abs(f * baseline / xyz[:, 2] - disp))
-            if anchor_px > cfg.max_reprojection_px or anchor_disp > cfg.max_disp_residual_px:
+            check.update(corner_errors_px=pixels.tolist(), max_disp_error_px=float(anchor_disp))
+            if pixels.max() > cfg.max_reprojection_px or anchor_disp > cfg.max_disp_residual_px:
+                check["failed"] = "projection" if pixels.max() > cfg.max_reprojection_px else "disparity"
                 raise ValueError("anchor_changed")
             if reason in ("ready", "low_parallax"):
                 reason = "reconfirmed"

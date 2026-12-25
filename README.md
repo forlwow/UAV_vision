@@ -18,7 +18,7 @@ OWL2 / VB09 自主视觉识别与飞行控制代码（PX4 v1.12.3 + ROS Noetic +
 python tools/window_seed/run_session.py --dry-run --localize-only --auto-demo
 ```
 
-[巡检组插件和录像格式](tools/window_seed/README.md) · [求解方案](tools/window_seed/APPROACH.md) · [室外回放结果和限制](docs/validation/2026-12-25-window-position.md)
+[巡检组插件和录像格式](tools/window_seed/README.md) · [求解方案](tools/window_seed/APPROACH.md) · [室外回放结果和限制](docs/validation/2026-12-25-window-recheck.md)
 
 ## TFmini Plus 下视测距台架测试（Windows）
 

@@ -28,13 +28,13 @@ def _check_quad(q, shape, min_edge):
     return edges
 
 
-def _patches(gray, q):
+def _patches(gray, q, size=15):
     import cv2
-    patches = np.array([cv2.getRectSubPix(gray, (15, 15), (float(x), float(y)))
+    patches = np.array([cv2.getRectSubPix(gray, (size, size), (float(x), float(y)))
                         for x, y in q], dtype=np.float32).reshape(4, -1)
     patches -= patches.mean(axis=1, keepdims=True)
     norm = np.linalg.norm(patches, axis=1, keepdims=True)
-    if np.any(norm < 3 * 15):
+    if np.any(norm < 3 * size):
         raise ValueError("weak_corner")
     return patches / norm
 
