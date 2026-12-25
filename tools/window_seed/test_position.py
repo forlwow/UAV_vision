@@ -1,4 +1,4 @@
-"""≥3 m 单窗定位回归。合成投影验证几何，图像和进程回放验证同机入口。"""
+"""单窗定位回归。合成投影验证几何，图像和进程回放验证同机入口。"""
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -29,12 +29,12 @@ def yaw(deg):
     return np.array([[c, 0., s], [0., 1., 0.], [-s, 0., c]])
 
 
-def sample(x, t, *, tilt=25., depth=4.7, turn=0., key="same"):
+def sample(x, t, *, tilt=25., depth=4.7, turn=0., key="same", scale=1.):
     """未知宽高、左右斜视、非零相机安装偏移、不共轴的原始/校正相机。"""
     offset = np.array([.10, -.07, .18])
     center = offset + [0., 0., depth]
     corners = np.array([[-.54, -.71, 0], [.54, -.71, 0], [.54, .71, 0], [-.54, .71, 0]])
-    world = center + corners @ yaw(tilt).T
+    world = center + scale * corners @ yaw(tilt).T
     pose = np.eye(4)
     pose[:3, 3] = offset + [x, 0., 0.]
     pose[:3, :3] = yaw(turn) @ yaw(7.)
@@ -111,12 +111,53 @@ class PositionTest(unittest.TestCase):
         self.assertIsNone(loc.position.anchor)
 
     def test_distance_is_perpendicular_and_boundary_inclusive(self):
-        self.assertEqual(add(locator(), 0., 0., tilt=30., depth=3.2)["stage"], "below_position_min")
+        self.assertEqual(add(locator(), 0., 0., tilt=30., depth=2.2, scale=.5)["stage"], "below_position_min")
+        p = add(locator(), 0., 0., tilt=30., depth=3.2)["position"]
+        self.assertTrue(p["below_safety_min"])
+        self.assertGreater(p["range_m"], 3.)
+        p = add(locator(), 0., 0., tilt=0., depth=2., scale=.5)["position"]
+        self.assertTrue(p["below_safety_min"])
+        self.assertAlmostEqual(p["min_distance_m"], 2.)
         p = add(locator(), 0., 0., tilt=0., depth=3.)["position"]
         self.assertAlmostEqual(p["plane_distance_m"], 3.)
+        self.assertFalse(p["below_safety_min"])
         self.assertFalse(p["ready"])
-        with self.assertRaises(ValueError):
-            locator(position_min_m=2.99)
+        for params in (dict(position_min_m=0.), dict(position_min_m=3.1),
+                       dict(safety_min_m=float("nan")), dict(min_hits=13)):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                locator(**params)
+
+    def test_safety_crossing_does_not_reset_or_grant_authority(self):
+        for limit in (3., 3.4):
+            loc = locator(safety_min_m=limit)
+            fixed = None
+            for i, d in enumerate([3.6]*5 + [3.2, 3., 2.95, 2.8, 3.1, 3.6]):
+                # 相机沿 Z 运动，窗面在世界系中保持静止。
+                fr, pose, _ = sample(min(i, 4)*.02, i*.1, tilt=0., depth=d)
+                pose[2, 3] += 3.6-d
+                loc.update(fr, pose, fr.t)
+                g = fr.dbg["window"]
+                self.assertFalse(g["approach_allowed"])
+                p = g["position"]
+                self.assertEqual(p["below_safety_min"], d < limit)
+                self.assertAlmostEqual(p["min_distance_m"], d)
+                if i == 4:
+                    fixed = p["anchor"]
+                if i >= 4:
+                    self.assertTrue(p["ready"])
+                    self.assertEqual(p["anchor"], fixed)
+            self.assertEqual(g["hits"], 11)
+
+    def test_position_floor_and_parallax_are_independent(self):
+        self.assertEqual(add(locator(position_min_m=2.8), 0., 0., tilt=0., depth=2.7)["stage"],
+                         "below_position_min")
+        for angle, ready in ((.75, True), (1., False)):
+            loc = locator(min_parallax_deg=angle)
+            for i in range(5):
+                p = add(loc, .015*i, .1*i, tilt=0., depth=4.)["position"]
+            self.assertGreater(p["parallax_deg"], .75)
+            self.assertLess(p["parallax_deg"], 1.)
+            self.assertEqual(p["ready"], ready)
 
     def test_pure_rotation_and_weak_far_view_are_only_candidates(self):
         loc = locator()
@@ -181,7 +222,7 @@ class PositionTest(unittest.TestCase):
                 if trigger == "geometry_changed":
                     fr.cands[0]["boundary"] = "frame_outer"
                 if trigger == "below_position_min":
-                    fr, pose, _ = sample(.2, .6, depth=2.8)
+                    fr, pose, _ = sample(.2, .6, depth=1.8, scale=.5)
                 if trigger == "disparity_conflict":
                     fr.cands[0]["disp"] = [8., 8., 15., 15.]
                 loc.update(fr, pose, fr.t)
@@ -230,6 +271,7 @@ class PositionTest(unittest.TestCase):
             self.assertFalse(state["dock"] or state["approach_allowed"])
             self.assertNotEqual(state["patrol"], "HANDOFF")
         self.assertEqual(state["stage"], "POSITIONED", state)
+        self.assertEqual(state["limits"], dict(position_min_m=2., safety_min_m=3., min_parallax_deg=.75))
         self.assertTrue(state["geometry"]["position"]["ready"])
         worker.post = lambda items: []
         session.push(left, right, 12, 11.2, T_WC=pose)
@@ -258,8 +300,10 @@ class PositionTest(unittest.TestCase):
     def test_process_demo_and_jsonl(self):
         with tempfile.TemporaryDirectory() as folder:
             log = Path(folder) / "result.jsonl"
+            params = Path(folder) / "params.json"
+            params.write_text(json.dumps(dict(position_min_m=2.2, safety_min_m=5.)), encoding="utf-8")
             args = [sys.executable, str(Path(run_session.__file__).resolve()), "--dry-run",
-                    "--localize-only", "--auto-demo", "--results", str(log)]
+                    "--localize-only", "--auto-demo", "--window-params", str(params), "--results", str(log)]
             result = subprocess.run(args, timeout=40, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
             rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
@@ -267,6 +311,8 @@ class PositionTest(unittest.TestCase):
             self.assertEqual([r["capture_seq"] for r in rows], list(range(1, len(rows) + 1)))
             self.assertEqual(rows[-1]["stage"], "POSITIONED")
             pos = rows[-1]["geometry"]["position"]
+            self.assertTrue(pos["below_safety_min"])
+            self.assertEqual(rows[-1]["limits"], dict(position_min_m=2.2, safety_min_m=5., min_parallax_deg=.75))
             self.assertEqual(json.loads(result.stdout.splitlines()[-1]), pos)
             np.testing.assert_allclose(pos["center_world_m"], [.9, 0., 12.], atol=.04)
             self.assertAlmostEqual(pos["plane_distance_m"], 4.5, delta=.04)

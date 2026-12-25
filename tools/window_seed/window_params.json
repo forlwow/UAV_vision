@@ -1,0 +1,5 @@
+{
+  "position_min_m": 2.0,
+  "safety_min_m": 3.0,
+  "min_parallax_deg": 0.75
+}

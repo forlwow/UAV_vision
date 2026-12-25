@@ -18,10 +18,10 @@ class WindowConfig:
     max_normal_change_deg: float = 10.0
     min_hits: int = 5
     # 多帧定位的初始工程阈值，单位对应实际输入图像和采集时钟。
-    position_min_m: float = 3.
+    position_min_m: float = 2.  # 纯定位的观测下限。安全距离内仍可测量。
     fit_frames: int = 12
     min_fit_span_s: float = .4
-    min_parallax_deg: float = 1.
+    min_parallax_deg: float = .75
     corner_sigma_px: float = .8
     disparity_sigma_px: float = .30
     max_reprojection_px: float = 3.
@@ -30,6 +30,7 @@ class WindowConfig:
     max_normal_sigma_deg: float = 1.5
     max_anchor_shift_m: float = .12
     max_anchor_angle_deg: float = 3.
+    safety_min_m: float = 3.  # 只报告越界，不据此撤销窗位或授权移动。
 
     def __post_init__(self):
         if type(self.min_hits) is not int or self.min_hits < 2:
@@ -39,8 +40,13 @@ class WindowConfig:
         for name, value in vars(self).items():
             if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
                 raise ValueError("%s 必须为有限正数" % name)
+        if self.position_min_m > self.safety_min_m:
+            raise ValueError("观测下限 position_min_m 不能高于安全距离 safety_min_m")
 
     @classmethod
     def load(cls, path):
-        with open(path, encoding="utf-8") as f:
-            return cls(**json.load(f))
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.keys() - vars(cls()).keys():
+            raise ValueError("请提供单窗参数 JSON 对象并核对字段名")
+        return cls(**data)

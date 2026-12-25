@@ -87,13 +87,16 @@ dd {text-align:right;margin:0;overflow-wrap:anywhere}
       </dl>
       <hr>
       <div id="positionInfo" hidden>
-      <h2>单窗定位 · 3 m 及以外</h2>
+      <h2>单窗定位 · 仅观测</h2>
       <dl>
+        <dt>观测下限 / 安全距离</dt><dd id="limits">—</dd>
+        <dt>最小垂距</dt><dd id="nearest">—</dd>
+        <dt>安全距离检查</dt><dd id="safety">—</dd>
         <dt>固定窗心 (m)</dt><dd id="anchorCenter">—</dd>
         <dt>固定单位法向</dt><dd id="anchorNormal">—</dd>
         <dt>宽 × 高 (m)</dt><dd id="dimensions">—</dd>
         <dt>联合帧数 / 跨度</dt><dd id="fitSpan">—</dd>
-        <dt>最大视线夹角</dt><dd id="parallax">—</dd>
+        <dt>视线夹角 / 首次门限</dt><dd id="parallax">—</dd>
         <dt>重投影 P95</dt><dd id="residual">—</dd>
         <dt>视差残差 P95</dt><dd id="disparity">—</dd>
         <dt>中心 / 法向 σ</dt><dd id="fitSigma">—</dd>
@@ -288,7 +291,11 @@ dd {text-align:right;margin:0;overflow-wrap:anywhere}
     put('anchorNormal',vec(fit?.anchor?.normal_world));
     put('dimensions',fit ? fit.width_m.toFixed(2)+' × '+fit.height_m.toFixed(2) : null);
     put('fitSpan',fit ? fit.frames+' 帧 / '+fit.span_s.toFixed(2)+' s' : null);
-    put('parallax',fit ? fit.parallax_deg.toFixed(2)+'°' : null);
+    const limits = state.limits;
+    put('limits',limits ? fmt(limits.position_min_m)+' / '+fmt(limits.safety_min_m) : null);
+    put('nearest',fmt(fit?.min_distance_m));
+    put('safety',!fit ? '暂无有效测量' : fit.below_safety_min ? '低于安全距离，禁止前进' : '达到距离要求，仅观测');
+    put('parallax',limits ? (fit ? fit.parallax_deg.toFixed(2)+'°' : '—')+' / '+limits.min_parallax_deg+'°' : null);
     put('residual',fit ? fit.reprojection_p95_px.toFixed(2)+' px' : null);
     put('disparity',fit ? fit.disparity_p95_px.toFixed(2)+' px' : null);
     put('fitSigma',fit ? (fit.center_sigma_m*100).toFixed(1)+' cm / '+fit.normal_sigma_deg.toFixed(2)+'°' : null);

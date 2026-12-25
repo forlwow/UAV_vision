@@ -18,7 +18,7 @@ def main():
         for name in ("check.py", "pair.py", "provider.py", "handoff.py", "test_handoff.py",
                      "stage.py", "example_stage.py", "test_stage.py", "desk.py", "desk.html",
                      "test_desk.py", "run_session.py", "test_session.py", "test_position.py", "test_temporal.py",
-                     "test_stereo.py", "window_plan.json",
+                     "test_stereo.py", "window_plan.json", "window_params.json",
                      "window_plan_near.json", "APPROACH.md", "README.md"):
             z.write(HERE / name, "window_observation/" + name)
         for name in files:

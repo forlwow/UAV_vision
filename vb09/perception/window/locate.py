@@ -70,8 +70,8 @@ class WindowLocator:
     kind = "window"
 
     def __init__(self, cfg, f, R1, *, localize_only=False):
-        if localize_only and (cfg.position_min_m < 3. or cfg.min_hits > cfg.fit_frames):
-            raise ValueError("定位要求垂距至少 3 m，缓存帧数须覆盖最少观测帧数")
+        if localize_only and cfg.min_hits > cfg.fit_frames:
+            raise ValueError("定位缓存帧数须覆盖最少观测帧数")
         self.position = WindowPosition(cfg) if localize_only else None
         self.cfg, self.f, self.R1 = cfg, f, np.asarray(R1, float)
         self.last_t = None

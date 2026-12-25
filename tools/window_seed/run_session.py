@@ -127,11 +127,14 @@ def main():
     parser.add_argument("--manifest", type=Path, help="含标定、同步位姿和图像路径的 JSON")
     parser.add_argument("--auto-demo", action="store_true", help="仅在内置合成图上自动点选第二扇窗并退出")
     parser.add_argument("--localize-only", action="store_true",
-                        help="只定位垂距 ≥3 m 的单窗，启用逐帧四角，不进入交接或停靠")
+                        help="使用逐帧四角定位单窗，不进入交接或停靠")
+    parser.add_argument("--window-params", type=Path, help="纯定位参数 JSON，未指定的字段沿用默认值")
     parser.add_argument("--results", type=Path, help="逐帧保存 JSONL，不覆盖已有文件")
     args = parser.parse_args()
     if args.localize_only and args.window_plan:
         parser.error("--localize-only 不使用交接计划")
+    if args.window_params and not args.localize_only:
+        parser.error("--window-params 只适用于 --localize-only")
     if args.localize_only:
         args.window_corners = True
     if args.auto_demo:
@@ -142,15 +145,20 @@ def main():
         parser.error("回放真实图片时请指定 --window-stage")
     try:
         plan = WindowPlan.load(args.window_plan) if args.window_plan else WindowPlan()
+        cfg = WindowConfig.load(args.window_params) if args.window_params else WindowConfig()
+        if args.localize_only and cfg.min_hits > cfg.fit_frames:
+            parser.error("定位缓存帧数须覆盖最少观测帧数")
     except (ValueError, OSError) as exc:
-        parser.error("窗户计划无效，%s" % exc)
-    print("单窗多帧定位 · 垂距 ≥3 m · 不交接、不控制飞机" if args.localize_only else plan.summary(), flush=True)
+        parser.error("窗户参数无效，%s" % exc)
+    print((f"单窗定位 · 观测下限 {cfg.position_min_m:g} m · 安全距离 {cfg.safety_min_m:g} m"
+           f" · 首次视差角 ≥{cfg.min_parallax_deg:g}° · 不交接、不控制飞机")
+          if args.localize_only else plan.summary(), flush=True)
     print("四角来源", "巡检组逐帧提供" if args.window_corners else "选窗后本地光流跟踪", flush=True)
     rig, frames = _manifest(args.manifest) if args.manifest else (example_rig(), None)
     worker = StageWorker(args.window_stage or HERE / "example_stage.py", timeout_s=5. if args.auto_demo else 2.)
     replay_clock = [0.]
     recording = bool(args.manifest or args.auto_demo)
-    session = WindowSession(rig, WindowConfig(), worker, recording=recording, plan=None if args.localize_only else plan,
+    session = WindowSession(rig, cfg, worker, recording=recording, plan=None if args.localize_only else plan,
                             localize_only=args.localize_only,
                             continuous_corners=args.window_corners,
                             clock=(lambda: replay_clock[0]) if recording else time.monotonic)

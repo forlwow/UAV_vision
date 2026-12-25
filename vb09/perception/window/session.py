@@ -229,6 +229,10 @@ class WindowSession:
                                       t_cap=self.handoff_stamp, plane_distance_m=self.handoff_distance,
                                       confirmed=self.confirm_after is not None),
                          sim=True, approach_allowed=False, track_key=self.key)
+            if self.localize_only:
+                state["limits"] = dict(position_min_m=self.cfg.position_min_m,
+                                       safety_min_m=self.cfg.safety_min_m,
+                                       min_parallax_deg=self.cfg.min_parallax_deg)
             if self.stage == "PATROL":
                 state["patrol"] = "RESUME" if self.skipped else "SCAN"
             elif self.stage in ("SELECT", "VERIFY", "LOCATING", "POSITIONED"):
@@ -496,13 +500,14 @@ class WindowSession:
             self.dock = {}
         self.geometry = dict(result, t_cap=stamp)
         distances = (result["plane_distance_m"], result["filtered_plane_distance_m"])
-        if min(distances) < 1.:
-            raise ValueError("below_one_meter")
         if self.localize_only:
+            # 纯定位已由定位器逐项检查 position_min_m，不套用交接演练的 1 m 门限。
             position = self.geometry["position"]
             self.stage = "POSITIONED" if position["ready"] else "LOCATING"
             self.reason = position["reason"]
             return
+        if min(distances) < 1.:
+            raise ValueError("below_one_meter")
         if not self.committed:
             self._try_handoff(result, stamp, distances, previous_hits)
             if not self.committed:

@@ -162,6 +162,9 @@ class WindowPosition:
             reason = "low_parallax"
         else:
             reason = "ready"
+        # 单帧、滤波、拟合和固定窗位的垂距取最小值。安全告警不改变定位状态。
+        nearest = min(single["plane_distance_m"], single["filtered_plane_distance_m"],
+                      fit["plane_distance_m"])
         if self.anchor is not None:
             a = self.anchor
             delta = np.linalg.norm(np.subtract(a["center_world_m"], fit["center_world_m"]))
@@ -174,8 +177,9 @@ class WindowPosition:
             # 始终用本次左右目验证首个固定矩形。相机停下后不再需要重复制造视差。
             _, _, f, cx, cy, baseline = camera
             xyz = (np.asarray(a["corners_world_m"]) - origin) @ rotation
-            if (np.min(xyz[:, 2]) <= 0 or
-                    (origin - a["center_world_m"]) @ a["normal_world"] < cfg.position_min_m - 1e-9):
+            anchor_distance = float((origin - a["center_world_m"]) @ a["normal_world"])
+            nearest = min(nearest, anchor_distance)
+            if np.min(xyz[:, 2]) <= 0 or anchor_distance < cfg.position_min_m - 1e-9:
                 check["failed"] = "distance"
                 raise ValueError("anchor_changed")
             projected = xyz[:, :2] * (f / xyz[:, 2:]) + [cx, cy]
@@ -193,4 +197,5 @@ class WindowPosition:
             self.anchor["t_cap"] = stamp
         ready = reason in ("ready", "reconfirmed")
         return dict(fit, ready=ready, reason=reason, t_cap=stamp,
+                    min_distance_m=nearest, below_safety_min=nearest < cfg.safety_min_m - 1e-9,
                     anchor=deepcopy(self.anchor) if ready else None)
