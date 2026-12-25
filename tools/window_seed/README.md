@@ -1,0 +1,152 @@
+# 巡检组四角与单窗定位联调包
+
+**本轮只验证垂距 3 m 及以外的一格窗。** 巡检组在校正左图上逐帧给四角，我们用同步右图和拍摄位姿估计世界系窗心、单位法向、四角和宽高。无需窗宽先验、模型权重或整栋楼平面。详见[计算方法和默认判据](APPROACH.md)。
+
+在解压后的 `window_observation` 或仓库 `tools/window_seed` 目录运行。需要 Python 3.8+、NumPy、OpenCV，本次在 Python 3.11 和 OpenCV 4.12 下验证。无需 ROS 或飞机。观察台仅监听本机 127.0.0.1。
+
+## 先跑纯定位
+
+```bash
+python run_session.py --dry-run --localize-only --auto-demo
+python run_session.py --dry-run --localize-only --results positions.jsonl
+python run_session.py --dry-run --localize-only --manifest clip.json --window-stage inspection.py --results replay.jsonl
+```
+
+第一条命令在内置 4.5 m 合成场景中自动选右窗，成功后打印联合结果并退出。第二条命令会打印观察台地址，打开后选一格窗并确认，按 Ctrl+C 退出。黄线是输入四角，绿线是联合解投回当前左图的结果。第三条命令使用下文的真实录像清单和可信插件。结果文件可省略，指定时只创建新文件。会话不发送飞行命令。
+
+- `--localize-only` 自动开启逐帧四角。选窗后先进入 `LOCATING`，首次满足多视角、连续性和误差判据后进入 `POSITIONED`。两阶段均为 `patrol=WAIT`。不使用交接计划，不产生停靠点，不能同时传 `--window-plan`。
+- 每次输入可保存一行完整状态。用 `task_id, attempt_id, track_key, capture_seq, t_cap` 关联任务、目标和采集帧。`seq` 是画面编号，选窗冻结期间可与采集帧不同。`geometry.position` 为当前联合解，`reason` 说明状态。只在 `stage=POSITIONED` 且 `position.ready=true` 时读取 `position.anchor`。单帧有解或 `geometry.consistent` 均不代表已定窗。
+- `position.anchor` 含首次固定的 `center_world_m, normal_world, corners_world_m, width_m, height_m, t_cap`。同名实时值在 `position` 下。`plane_distance_m` 是当前左目光心到窗面的垂距，`range_m` 是到窗心的直线距离。`parallax_deg` 衡量光心移动带来的视角变化，`reprojection_p95_px` 和 `disparity_p95_px` 说明像素拟合质量。
+- 没有足够光心位移时只给候选。首次固定后即使相机静止，也持续用新图复核。遇到缺角、错窗、复核冲突或低于 3 m，当前定位撤销。查看 `reason` 并重新选窗。没有新图时宿主仍须调用 `session.tick()`。不要缓存上次成功值冒充当前观测。
+
+## 可选的历史交接对照
+
+以下两份计划只用于复现已有的离线交接演示，独立于本轮定位。运行时不加 `--localize-only`。
+
+```bash
+python run_session.py --dry-run --window-corners --window-plan window_plan_near.json --auto-demo
+python run_session.py --dry-run --window-corners --window-plan window_plan.json --auto-demo
+python -m unittest test_handoff test_stage test_desk test_session test_position
+```
+
+可直接编辑计划 JSON 并在启动时传 `--window-plan 文件路径`，每次启动读取一次。
+
+| 字段 | 随包示例 | 含义 |
+| --- | --- | --- |
+| `window_handoff` | 手动 | 可改为「自动」。两种方式都要先选窗，手动还要在条件达标后确认交接。 |
+| `window_handoff_min` 和 `window_handoff_max` | 近距 4.5 和 6.5 m，远距 10 和 15 m | 含两端，瞬时和滤波垂距都须在内。超过上限重新计数，低于下限停止本轮。 |
+| `window_handoff_frames` | 5 | 连续合格帧数，取此值与双目几何要求中较大者。默认几何要求为 5 帧。 |
+| `window_stable_s` | 0.5 s | 上述连续帧首尾采集时间之差，填 0 表示只检查帧数。 |
+| `dock_dist` | 4 m | 允许 1–20 m，须满足停靠距离 ≤ 交接下限 < 交接上限。 |
+
+未传计划时使用自动交接、10–15 m、5 帧、0 s、停靠 4 m。样例中的区间仅供联调。交接前观察位不会自动朝窗移动，应让区间覆盖预定的观察位。比如在约 6 m 选窗，可填 5–7 m，停靠填 2 m。手动确认后，还要有点击之后新采集的合格帧。离开区间、重选或超时会撤销原确认。
+
+距离统一按左相机光心到所选单窗平面的垂距计算。外框和玻璃可能不共面，护桨与窗台净空需另算。任一垂距小于 1 m 即停止观察。内置演示会按计划选取初始深度和固定窗宽，停靠距离为 1 m 时演示相机留在 1.04 m。合成窗和轨迹只用于检查软件逻辑。
+
+## 巡检组提供一个 Python 文件
+
+复制 `example_stage.py` 为 `inspection.py`。将示例中的合成窗识别换成自己的检测程序。以下为一次回复的格式示意，实际要在每张新图上重新计算坐标。
+
+```python
+def observe(left_bgr, meta):
+    return [{
+        "polygon": [[315.2, 110.8], [506.4, 129.1], [502.6, 329.7], [310.9, 355.3]],
+        "boundary": "frame_outer",
+        "track_id": "B-07",
+        "score": 0.96
+    }]
+```
+
+- **必填 `polygon` 和 `boundary`**。按左上、右上、右下、左下给出同一格、同一圈实体框角。用校正左图原尺寸像素，可保留小数，以左上为原点，向右、向下为正。优先约定外框 `frame_outer`，若用单格玻璃边缘则全程用 `glass`。外框与玻璃可能有进深差。
+- **可靠性约定**。分开返回相邻窗格，斜视保留真实透视。遮挡、出画或角点不确定就略过该格，不用水平框顶点、邻窗或上一帧坐标补齐。编号可选，提供后当前任务内须稳定且每帧唯一。选定目标缺失、歧义或改变边界时本轮停止，重新选窗后才可继续。
+- 连续四角模式会传入 `meta["four_corners"]=True`。如果已选窗有编号，还会传入 `meta["selected_track_id"]`。选窗后每次处理一对同步双目，视觉线程等待这张左图的答复，实时输入默认最长 1 s，离线录像等待子进程默认最长 2 s。插件需核实内部检测服务返回的帧对应本次请求。不要在飞控线程执行推理。
+- 可选的 `start(context)` 在每次尝试开始时调用一次。context 含 `v=1, task_id, attempt_id`。在此初始化模型或复用常驻服务。可选的 `cancel()` 用于释放连接。卡死时进程会被终止，清理回调不保证执行。
+- 输入是本次的**校正左图**，H×W×3、uint8、BGR，无叠字。meta 包含上述任务标识、`seq, t_cap, view=left_rect, size=[W,H], calib_id, waypoint_id, sector_index`。采集时间用秒，朝向序号从 0 开始。模型缩放、裁剪和补边后请映射回输入像素。
+- 上游若使用 8098，只留一个客户端。现有控制台负责连接时，由它转交本次请求和结果，或先关闭旧连接再由插件独占。避免使用异步截图、旧缓存或按 1920×1080 原始图简单除二。原始镜头畸变和校正投影也会改变坐标。
+- 每项对应一扇窗，相邻窗分开返回。无目标返回 `[]`，出错抛异常。每帧最多 32 项。单个候选可选 `score`（0–1）和 `track_id`（非空字符串或非负整数，同窗需稳定）。候选序号只在当前画面有效。模型无需提供深度、法向、右图或已知窗宽。
+- 宿主仅加载操作员指定的可信插件。每次尝试用单独子进程，一次只处理一张图。默认启动超时 15 s、单次推理超时 2 s，流式交接还会丢弃采集时间已超过 1 s 的答复。模型进程与观察台都不应占用飞控键盘。
+
+### 兼容原有联调
+
+不传 `--localize-only` 和 `--window-corners` 可继续用旧的 `observe` 或 `segment(left_bgr)`。此时接受以下格式，交接后关闭插件并使用本地光流跟踪。各模式须在启动时选定，不会在运行中自行切换。
+
+| 旧模式单窗返回项 | 接入方式 |
+| --- | --- |
+| `{"bbox":[x1,y1,x2,y2],"score":0.93}` | 半开区间，右下端允许为 W、H。人工在冻结图上沿同一扇窗依次点四个真实角，选边界种类。合并窗框无法区分单窗时跳过。 |
+| `{"mask":mask_hw,"boundary":"glass"}` | 同尺寸 H×W 二值 bool 或 uint8，背景 0，前景 1 或 255，仅一个连通实例。 |
+| `{"polygon":[[u,v],...],"boundary":"frame_outer"}` | 输入图像素，左上为原点，右为 u、下为 v，沿轮廓排列，最多 256 点。斜视需保留透视四边形。 |
+
+`glass` 指单块可见玻璃边界，`frame_outer` 指目标窗的外框。两者所在平面可能有偏移。一个候选只选一种表示，使用 mask 或 polygon 时必须提供 boundary。检测框和模型得分本身无法产生三维测量。
+
+## 历史交接演示的阶段
+
+| 观察台阶段 | 宿主读到的 patrol | 条件和处理 |
+| --- | --- | --- |
+| PATROL | SCAN | 宿主保持当前观察位，插件找窗。 |
+| SELECT | WAIT | 冻结候选帧，人工选窗。跳过或正常流式等待 30 s 后返回 RESUME，宿主推进至下一朝向。 |
+| VERIFY | WAIT | 在新图排除邻窗歧义，再复核双目、位姿、交接垂距、连续帧数和时长。手动时等待确认和新帧。 |
+| LOCAL | HANDOFF | 我方接管几何复核。连续四角模式继续请求同窗四角。宿主继续送入同步双目和位姿。 |
+| REFINE / OBSERVE | HANDOFF | 3–5 m 连续复核统计独立于停靠距离。到点后也会进入 OBSERVE，继续更新。到点看 `dock.arrived`。 |
+| PAUSED / HOLD / FAULT / DONE | STOP | 禁止沿用历史观测。交接前可按页面提示重试。交接后失锁、定位异常或人工暂停须结束本次尝试，重新建立远距观测。 |
+
+`HANDOFF` 仅移交观测。所有结果均带 `sim=true, approach_allowed=false`。程序不会发飞行命令。窗口里没有接近或降落按钮。
+
+## 用自己的双目录像验证
+
+```bash
+python run_session.py --dry-run --localize-only --manifest clip.json --window-stage inspection.py
+```
+
+清单按采集顺序填写。下方只展示一行，验证时需要多帧。路径以 JSON 所在目录为基准，左右目必须为同一时刻的水平校正图。焦距和主点用实际分辨率的像素，要求左右同主点、fx=fy、doffs=0。基线和位姿平移用米。
+
+```json
+{
+  "camera":{"size":[960,540],"fx":800,"fy":800,"cx":480,"cy":270,"baseline":0.06,"doffs":0},
+  "frames":[
+    {"seq":1,"t_cap":100.1,"left":"L/0001.png","right":"R/0001.png",
+     "waypoint_id":"B","sector_index":0,
+     "T_WC":[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]}
+  ]
+}
+```
+
+`T_WC` 是采集时刻从原始左相机到同一局部世界系的刚体变换，须含相机外参。可在 camera 内给出从原始左目旋转到校正左目的 3×3 矩阵 `R1`。若位姿已是校正左目位姿，则省略 R1。示例单位矩阵只用于说明格式。请勿用单位阵填补失效位姿。导航重置或标定变化后须分成新任务。
+
+回放等待选窗和本帧推理完成再读下一帧，按采集时间计时，人工查看时暂停录像时钟。因此回放不验证实时延迟。末帧只供复盘。
+
+## 直接集成到已有的桌面程序
+
+在本目录可导入 `stage.StageWorker`、`vb09.perception.window.session.WindowSession` 和 `vb09.perception.window.config.WindowConfig`。在主入口保护内创建，参照 `run_session.py`。rig 须提供 `size, f, cx, cy, B, R1`，字段含义同上。示意调用如下。
+
+```python
+from stage import StageWorker
+from vb09.perception.window.config import WindowConfig
+from vb09.perception.window.session import WindowSession
+
+session = WindowSession(rig, WindowConfig(), StageWorker("inspection.py"),
+                        localize_only=True)
+try:
+    for left, right, seq, t_cap, T_WC, waypoint, sector in capture():
+        session.push(left, right, seq, t_cap, T_WC=T_WC, checkpoint=(waypoint, sector))
+        state = session.snapshot()
+        display(state, session.image())
+finally:
+    session.close()
+```
+
+宿主在无新图时也须定时调用 `session.tick()`。人工确认可直接使用 `desk.make_server`，或从 `session.view()` 原子读取状态与 JPEG，再调用 `session.action({...})`。动作带当前 `task_id, attempt_id, stage, seq, action`，仅使用 `state["actions"]` 中的动作。select 还要传 `idx`，检测框需额外传 `polygon, boundary`。handoff 还要传 `ready_key=state["handoff"]["ready_key"]`。冻结后继续采集，勿重发同一帧。收到降落、任务取消或导航重置时调用 `session.interrupt(reason)`，下一任务使用新会话。
+
+仅历史交接对照模式使用 `state["plan"]`。交接后 `handoff.t_cap` 和 `handoff.plane_distance_m` 记录实际交接时刻和滤波垂距。`dock.point_world_m` 是窗心沿朝向相机的单位法向偏移停靠距离得到的目标光心位置。瞬时与滤波的三维位置误差均不超过 0.10 m，且连续达到几何复核帧数时，`dock.arrived` 才为真。垂距相符但横向或高度仍偏离会判为未到点。该标识不验证机头姿态、速度或悬停时长。
+
+`state["geometry"]` 中的 `filtered_center_world_m` 和 `filtered_normal_world` 是最近通过复核的世界坐标和朝相机的单位法向。中心直线距离 `filtered_range_m` 与平面垂距 `filtered_plane_distance_m` 都以相机为原点。两者都没有扣除护罩、机臂或窗台突出量。按 `track_key` 和 `t_cap` 取新值，勿把页面重复刷新当成新测量。
+
+## 仅做单帧检查
+
+```bash
+python check.py --dry-run
+python check.py --dry-run --left left.png --mask window.png --boundary glass
+python pair.py --dry-run
+python pair.py --dry-run --left left.png --right right.png --camera camera.json --window-provider provider.py
+```
+
+`check.py` 和 `pair.py` 使用传统 `segment(left_bgr)` 的 mask 或 polygon 接口。camera.json 为上文 camera 对象本身。也可直接调用 `pair.measure(left_bgr, right_bgr, calib_dict, segment)`。单帧只给相机系结果。仅有检测框请走观察台。早期 `handoff.py` 仅模拟事件，正式联调入口用 `run_session.py`。

@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>单窗巡检 · 离线观察</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0; background:#f2f5f8; color:#172d43; font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif}
+main {max-width:1370px;margin:auto;padding:22px}
+header,.row {display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header {justify-content:space-between;margin-bottom:18px}
+h1,h2,p,dl {margin:0}
+h1 {font-size:22px}
+h2 {font-size:17px}
+header span {color:#814e08;background:#fff2cc;border-radius:5px;padding:4px 10px}
+.layout {display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:18px}
+section,aside {background:#fff;border:1px solid #d9e2ea;border-radius:12px;padding:16px;min-width:0}
+.muted,dt {color:#51687b;font-size:14px}
+.row {margin:10px 0}
+.heading {justify-content:space-between;margin:0 0 12px}
+#frame {background:#132231;position:relative;border-radius:7px;overflow:hidden}
+svg {width:100%;aspect-ratio:16/9;display:block;touch-action:manipulation}
+svg [data-idx] {stroke:#f4c535;fill:#ffdb3215}
+svg.pick [data-idx] {cursor:pointer}
+svg [data-idx].focus {stroke:#30f8b8;fill:#30f8b81f}
+svg text {font-weight:650;fill:#fff;stroke:#132231;paint-order:stroke;pointer-events:none}
+svg.mark,svg.mark [data-idx] {cursor:crosshair}
+#empty {position:absolute;inset:42% 0 auto;color:white;text-align:center;pointer-events:none}
+button,select {font:inherit;color:inherit;background:white;border:1px solid #a9bdce;border-radius:7px;padding:7px 12px;cursor:pointer}
+button:enabled:hover,button[aria-pressed=true] {border-color:#006b57;background:#e5f7ef;color:#00634d}
+button[aria-pressed=true] {box-shadow:inset 0 0 0 1px #006b57}
+button.primary {color:white;background:#126a56;border-color:#126a56;font-weight:600}
+button.primary:enabled:hover {color:white;background:#085344}
+button:disabled {cursor:default;opacity:.5}
+#manual {background:#f1f7fa;padding:10px 12px;border-radius:7px}
+hr {margin:15px 0;border:0;border-top:1px solid #dbe4eb}
+dl {display:grid;grid-template-columns:auto minmax(0,1fr);gap:9px 14px;margin-top:12px;font-variant-numeric:tabular-nums}
+dd {text-align:right;margin:0;overflow-wrap:anywhere}
+#message,#status {margin-top:8px;overflow-wrap:anywhere}
+#message {color:#ad331b}
+[hidden] {display:none}
+@media(max-width:880px){main{padding:12px}.layout{grid-template-columns:minmax(0,1fr)}section,aside{padding:12px}}
+</style>
+</head>
+<body>
+<main>
+  <header><h1>单窗巡检</h1><span>仅模拟与观察 · 不发送飞控指令</span></header>
+  <div class="layout">
+    <section>
+      <div class="row heading"><h2>校正左目</h2><span id="seq" class="muted"></span></div>
+      <div id="frame">
+        <svg id="scene" aria-label="候选窗轮廓与四角标注"></svg>
+        <div id="empty">等待画面</div>
+      </div>
+      <div id="choices" class="row" aria-label="选择一扇窗"></div>
+      <p id="hint" class="muted"></p>
+      <div id="manual" hidden>
+        <div class="row">
+          <label>实际边界 <select id="boundary">
+            <option value="">请选择</option><option value="glass">玻璃可见区域</option>
+            <option value="frame_outer">窗框外沿</option>
+          </select></label>
+          <button id="zoom">显示全图</button><button id="clear">重画四角</button>
+        </div>
+        <p id="marked"></p>
+      </div>
+      <div class="row" id="commands">
+        <button class="primary" data-action="select" hidden>确认此窗</button>
+        <button class="primary" data-action="handoff" hidden>确认交接</button>
+        <button data-action="skip" hidden>跳过本轮候选</button>
+        <button data-action="pause" hidden>暂停观察</button>
+        <button data-action="resume" hidden>原位恢复搜索</button>
+        <button data-action="retry" hidden>原位重选</button>
+        <button data-action="cancel" hidden>结束本次观察</button>
+      </div>
+      <p id="message" role="alert"></p>
+    </section>
+    <aside>
+      <h2 id="stage" aria-live="polite">读取会话</h2>
+      <p id="status" class="muted"></p>
+      <dl>
+        <dt>巡逻状态</dt><dd id="patrol">—</dd>
+        <dt>巡逻断点</dt><dd id="checkpoint">—</dd>
+        <dt>任务</dt><dd id="task">—</dd>
+        <dt>尝试编号</dt><dd id="attempt">—</dd>
+      </dl>
+      <hr>
+      <div id="positionInfo" hidden>
+      <h2>单窗定位 · 3 m 及以外</h2>
+      <dl>
+        <dt>固定窗心 (m)</dt><dd id="anchorCenter">—</dd>
+        <dt>固定单位法向</dt><dd id="anchorNormal">—</dd>
+        <dt>宽 × 高 (m)</dt><dd id="dimensions">—</dd>
+        <dt>联合帧数 / 跨度</dt><dd id="fitSpan">—</dd>
+        <dt>最大视线夹角</dt><dd id="parallax">—</dd>
+        <dt>重投影 P95</dt><dd id="residual">—</dd>
+        <dt>视差残差 P95</dt><dd id="disparity">—</dd>
+        <dt>中心 / 法向 σ</dt><dd id="fitSigma">—</dd>
+      </dl>
+      <p class="muted">绿色虚线为拟合窗框在当前左目的投影。σ 只计图像误差，未计定位和标定偏差。</p>
+      </div>
+      <div id="handoffInfo">
+      <h2>交接与停靠</h2>
+      <dl>
+        <dt>交接垂距</dt><dd id="handoffRange">—</dd>
+        <dt>连续合格</dt><dd id="handoffProgress">—</dd>
+        <dt>实际交接垂距</dt><dd id="handoffActual">—</dd>
+        <dt>停靠垂距</dt><dd id="dockDistance">—</dd>
+        <dt>目标点 (m)</dt><dd id="dockPoint">—</dd>
+        <dt>垂距偏差</dt><dd id="dockNormal">—</dd>
+        <dt>窗面内偏移</dt><dd id="dockLateral">—</dd>
+        <dt>到点复核</dt><dd id="dockStatus">—</dd>
+      </dl>
+      </div>
+      <hr>
+      <h2>单窗几何</h2>
+      <dl>
+        <dt>本地轨迹</dt><dd id="track">—</dd>
+        <dt>边界</dt><dd id="surface">—</dd>
+        <dt>中心距离</dt><dd id="range">—</dd>
+        <dt>平面垂距</dt><dd id="plane">—</dd>
+        <dt>本帧垂距</dt><dd id="rawPlane">—</dd>
+        <dt>世界坐标 (m)</dt><dd id="center">—</dd>
+        <dt>世界法向</dt><dd id="normal">—</dd>
+        <dt>中心离散</dt><dd id="spread">—</dd>
+        <dt>法向离散</dt><dd id="angle">—</dd>
+        <dt>连续帧数</dt><dd id="hits">—</dd>
+        <dt>3–5 m 连续帧</dt><dd id="band">—</dd>
+        <dt>多帧一致</dt><dd id="stable">—</dd>
+      </dl>
+      <hr>
+      <p class="muted">中心与法向优先显示多帧估计。平面垂距不代表护桨净空。多帧一致仅用于观察。</p>
+    </aside>
+  </div>
+</main>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const put = (id, value) => { $(id).textContent = value ?? '—'; };
+  const scene = $('scene');
+  const commands = Array.from(document.querySelectorAll('[data-action]'));
+  const stages = {PATROL:'巡逻搜索', SELECT:'巡检组选窗', VERIFY:'同窗接管校验', LOCAL:'本地跟踪',
+    LOCATING:'多帧定位中', POSITIONED:'已定窗 · 持续复核', REFINE:'3–5 m 连续精估', OBSERVE:'持续观测', HOLD:'等待复核', PAUSED:'已暂停', DONE:'已结束', FAULT:'任务中断'};
+  const patrol = {SCAN:'搜索中',WAIT:'等待交接',HANDOFF:'已移交',RESUME:'等待下一观察档',STOP:'已停止'};
+  const boundaries = {glass:'玻璃可见区域',frame_outer:'窗框外沿'};
+  const fmt = v => Number.isFinite(v) ? v.toFixed(2) + ' m' : '—';
+  const vec = v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite) ? v.map(x => x.toFixed(2)).join(', ') : '—';
+  const identity = s => ({task_id:s.task_id, attempt_id:s.attempt_id, seq:s.seq, stage:s.stage});
+  let state, picture, chosen, timer, busy = false, generation = 0, corners = [], zoom = false;
+  const allowed = name => state && state.actions.includes(name);
+  const marking = () => chosen && !chosen.polygon && chosen.bbox;
+
+  function updateCommands() {
+    for (const b of commands) {
+      const name = b.dataset.action;
+      b.hidden = !allowed(name);
+      b.disabled = busy || (name === 'select' && (!picture || !chosen ||
+        (marking() && (corners.length !== 4 || !$('boundary').value))));
+    }
+  }
+  function shape(tag, props, label) {
+    const el = document.createElementNS('http://www.w3.org/2000/svg',tag);
+    for (const [k,v] of Object.entries(props)) el.setAttribute(k,v);
+    if (label) el.textContent = label;
+    scene.appendChild(el);
+  }
+  function draw() {
+    scene.replaceChildren();
+    $('empty').hidden = !!picture;
+    $('manual').hidden = !marking();
+    scene.classList.toggle('pick',!!allowed('select'));
+    scene.classList.toggle('mark',!!marking());
+    if (!picture) return;
+    const W = picture.naturalWidth, H = picture.naturalHeight;
+    let view = [0,0,W,H];
+    if (marking() && zoom) {
+      const [x,y,u,v] = chosen.bbox;
+      const margin = Math.max(10, (u-x)*0.25, (v-y)*0.25);
+      view = [x-margin,y-margin,u-x+2*margin,v-y+2*margin];
+    }
+    scene.setAttribute('viewBox',view.join(' '));
+    shape('image',{href:picture.src, width:W, height:H});
+    const unit = Math.max(view[2]/800, view[3]/450);
+    for (const c of state.candidates) {
+      if (marking() && c.idx !== chosen.idx) continue;
+      const [x,y,u,v] = c.bbox || [];
+      const points = c.polygon || c.quad || [[x,y],[u,y],[u,v],[x,v]];
+      shape('polygon',{points:points.join(' '),'data-idx':c.idx,class:c.idx === chosen?.idx?'focus':'',
+        'stroke-width':2*unit,'stroke-dasharray':c.polygon || c.quad ? 'none' : (5*unit)});
+      const left = Math.min(...points.map(p => p[0])), top = Math.min(...points.map(p => p[1]));
+      const label = state.track_key && c.quad ? (state.continuous_corners?'巡检组四角':'本地跟踪') : 'W'+c.idx;
+      shape('text',{x:left,y:Math.max(18*unit,top-4*unit),'font-size':17*unit,'stroke-width':4*unit},label);
+    }
+    const projected = state.geometry?.position?.projected_quad_px;
+    if (projected) shape('polygon',{points:projected.join(' '),stroke:'#37f3b1',fill:'none',
+      'stroke-width':2*unit,'stroke-dasharray':6*unit,'pointer-events':'none'});
+    if (marking()) {
+      shape(corners.length === 4?'polygon':'polyline',{points:corners.join(' '),fill:'none',stroke:'#ff8663','stroke-width':2*unit});
+      corners.forEach(([cx,cy]) => shape('circle',{cx,cy,r:3.5*unit,fill:'#ff8663',stroke:'white','stroke-width':unit}));
+      put('marked','沿实际边缘依次点选四角，已标 ' + corners.length + ' / 4。检测框只用于选窗。');
+      put('zoom',zoom ? '显示全图' : '放大目标');
+    }
+  }
+  function choose(c) {
+    if (!picture || !allowed('select') || busy) return;
+    chosen = c;
+    corners = [];
+    zoom = !!marking();
+    $('boundary').value = '';
+    put('message','');
+    for (const b of $('choices').children) b.setAttribute('aria-pressed', Number(b.dataset.idx) === c.idx);
+    put('hint','已选 W'+c.idx+(marking()?' · 仅有检测框，需手工标注。':' · 点击确认后开始同窗校验。'));
+    draw();
+    updateCommands();
+  }
+  scene.onclick = event => {
+    if (busy || !picture || !allowed('select')) return;
+    if (marking()) {
+      const p = scene.createSVGPoint();
+      p.x = event.clientX;
+      p.y = event.clientY;
+      const q = p.matrixTransform(scene.getScreenCTM().inverse());
+      if (corners.length < 4 && q.x >= 0 && q.x <= picture.naturalWidth-1 && q.y >= 0 && q.y <= picture.naturalHeight-1) {
+        corners.push([q.x,q.y]);
+        draw();
+        updateCommands();
+      }
+    } else {
+      const c = state.candidates.find(c => String(c.idx) === event.target.dataset.idx);
+      if (c) choose(c);
+    }
+  };
+  $('clear').onclick = () => { corners = []; draw(); updateCommands(); };
+  $('zoom').onclick = () => { zoom = !zoom; draw(); };
+  $('boundary').onchange = updateCommands;
+
+  function render(next, img) {
+    const changed = !state || JSON.stringify(identity(state)) !== JSON.stringify(identity(next))
+      || JSON.stringify(state.candidates) !== JSON.stringify(next.candidates) || img !== picture;
+    picture = img;
+    state = next;
+    if (changed) {
+      chosen = null;
+      corners = [];
+      $('choices').replaceChildren();
+      if (img && allowed('select')) for (const c of state.candidates) {
+        const b = document.createElement('button');
+        b.dataset.idx = c.idx;
+        b.setAttribute('aria-pressed','false');
+        const label = !c.polygon ? '检测框' : c.boundary === 'glass' ? '玻璃' : '窗框';
+        b.textContent = 'W'+c.idx+' · '+label+(Number.isFinite(c.score)?' '+Math.round(100*c.score)+'%':'');
+        b.onclick = () => choose(c);
+        $('choices').appendChild(b);
+      }
+      put('hint', img && allowed('select') ? '点击画面轮廓或编号选择一扇窗。' : '');
+      draw();
+    }
+    put('stage',state.continuous_corners && state.stage==='LOCAL' ? '连续四角复核' : stages[state.stage] || state.stage);
+    const reasons = {collecting:'等待同一窗格的连续观测', low_parallax:'视角变化不足，仅显示候选',
+      uncertain:'联合解不确定度偏高，仅显示候选',ready:'已记录固定窗心和法向，持续复核',
+      reconfirmed:'新观测与固定位置一致',below_position_min:'垂距低于定位下限，已撤销本轮',
+      no_pose:'缺少采集时刻的有效位姿', reprojection_conflict:'多帧重投影冲突，已撤销本轮',
+      anchor_changed:'与原定位冲突，已撤销本轮',disparity_conflict:'双目视差不一致',
+      handoff_too_close:'低于交接下限，已停止本轮观测',below_one_meter:'垂距不足 1 m，已停止观测',
+      corner_timeout:'本帧四角超时',corner_order:'请按左上、右上、右下、左下提供四角',
+      ambiguous_or_missing:'目标缺失或有邻窗歧义',identity_changed:'窗格编号或边界改变',few_matches:'有效双目匹配不足三个角'};
+    put('status',reasons[state.reason] || state.reason || '');
+    put('task',state.task_id);
+    put('attempt',state.attempt_id);
+    put('patrol',state.localize_only && state.patrol==='WAIT' ? '只观测，不移交' : patrol[state.patrol]);
+    put('track',state.track_key ? state.track_key.slice(0,8) : '—');
+    put('seq',(!img?'等待画面':state.patrol === 'STOP' || state.patrol === 'RESUME' ? '历史帧 '+state.seq : '帧 '+state.seq));
+    put('checkpoint',state.waypoint_id && state.waypoint_id !== '—' ? state.waypoint_id+' · 第 '+(state.sector_index+1)+' 朝向' : '—');
+    const g = state.geometry || {};
+    const fit = g.position;
+    $('positionInfo').hidden = !state.localize_only;
+    $('handoffInfo').hidden = !!state.localize_only;
+    put('anchorCenter',vec(fit?.anchor?.center_world_m));
+    put('anchorNormal',vec(fit?.anchor?.normal_world));
+    put('dimensions',fit ? fit.width_m.toFixed(2)+' × '+fit.height_m.toFixed(2) : null);
+    put('fitSpan',fit ? fit.frames+' 帧 / '+fit.span_s.toFixed(2)+' s' : null);
+    put('parallax',fit ? fit.parallax_deg.toFixed(2)+'°' : null);
+    put('residual',fit ? fit.reprojection_p95_px.toFixed(2)+' px' : null);
+    put('disparity',fit ? fit.disparity_p95_px.toFixed(2)+' px' : null);
+    put('fitSigma',fit ? (fit.center_sigma_m*100).toFixed(1)+' cm / '+fit.normal_sigma_deg.toFixed(2)+'°' : null);
+    const p = state.plan, h = state.handoff, d = state.dock || {};
+    put('handoffRange',p ? p.window_handoff+' · '+p.window_handoff_min+'–'+p.window_handoff_max+' m' : null);
+    put('handoffProgress',p && h ? h.hits+'/'+h.required_hits+' 帧 · '+h.stable_s.toFixed(2)+'/'+p.window_stable_s+' s' : null);
+    put('handoffActual',fmt(h?.plane_distance_m));
+    put('dockDistance',fmt(p?.dock_dist));
+    put('dockPoint',vec(d.point_world_m));
+    put('dockNormal',fmt(d.normal_error_m));
+    put('dockLateral',fmt(d.lateral_error_m));
+    put('dockStatus',d.arrived ? '连续达标' : d.hits == null ? null : '待达标 · '+d.hits+' 帧');
+    put('surface',boundaries[g.boundary]);
+    put('range',fmt(fit?.range_m ?? g.filtered_range_m ?? g.range_m));
+    put('plane',fmt(fit?.plane_distance_m ?? g.filtered_plane_distance_m ?? g.plane_distance_m));
+    put('rawPlane',fmt(g.plane_distance_m));
+    put('center',vec(fit?.center_world_m ?? g.filtered_center_world_m ?? g.center_world_m));
+    put('normal',vec(fit?.normal_world ?? g.filtered_normal_world ?? g.normal_world));
+    put('spread',fmt(g.center_spread_m));
+    put('angle',Number.isFinite(g.normal_spread_deg)?g.normal_spread_deg.toFixed(1)+'°':'—');
+    put('band',g.band_hits);
+    put('hits',g.hits); put('stable',g.consistent == null?'—':g.consistent?'通过':'待复核');
+    updateCommands();
+  }
+
+  async function request(url, options) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(),3000);
+    try {
+      const r = await fetch(url,{...options, cache:'no-store', signal:controller.signal});
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || '会话请求失败');
+      return data;
+    } finally { clearTimeout(timeout); }
+  }
+  async function poll() {
+    const token = ++generation;
+    try {
+      const next = await request('/api/state');
+      let img = picture;
+      if (!next.jpeg_b64) img = null;
+      else if (!img || next.jpeg_b64 !== state?.jpeg_b64) {
+        img = new Image();
+        img.src = 'data:image/jpeg;base64,'+next.jpeg_b64;
+        await img.decode();
+      }
+      if (token !== generation) return;
+      render(next,img);
+    } catch (e) {
+      if (token !== generation) return;
+      render({stage:'等待重新连接',actions:[],candidates:[],reason:'本地会话或画面不可用',seq:'—'},null);
+    } finally {
+      if (token === generation) timer = setTimeout(poll,250);
+    }
+  }
+  for (const b of commands) b.onclick = async () => {
+    if (busy || b.disabled || b.hidden) return;
+    const action = b.dataset.action;
+    const payload = {...identity(state),action};
+    if (action === 'handoff') payload.ready_key = state.handoff.ready_key;
+    if (action === 'select') {
+      payload.idx = chosen.idx;
+      if (marking()) Object.assign(payload,{polygon:corners,boundary:$('boundary').value});
+    }
+    busy = true;
+    generation++;
+    clearTimeout(timer);
+    updateCommands();
+    put('message','');
+    try {
+      await request('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    } catch (e) { put('message',e.message); }
+    state = null;
+    await poll();
+    busy = false;
+    updateCommands();
+  };
+  poll();
+})();
+</script>
+</body>
+</html>

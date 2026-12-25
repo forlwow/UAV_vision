@@ -1,0 +1,8 @@
+{
+  "window_handoff": "手动",
+  "window_handoff_min": 4.5,
+  "window_handoff_max": 6.5,
+  "window_handoff_frames": 5,
+  "window_stable_s": 0.5,
+  "dock_dist": 4
+}
