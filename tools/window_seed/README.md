@@ -1,6 +1,6 @@
 # 巡检组四角与单窗定位联调包
 
-**本轮只验证垂距 3 m 及以外的一格窗。** 巡检组在校正左图上逐帧给四角，我们用同步右图和拍摄位姿估计世界系窗心、单位法向、四角和宽高。无需窗宽先验、模型权重或整栋楼平面。详见[计算方法和默认判据](APPROACH.md)。
+**本轮仅定位一格窗。默认观测下限 2 m，安全距离 3 m。** 巡检组在校正左图上逐帧给四角，我们用同步右图和拍摄位姿估计世界系窗心、单位法向、四角和宽高。无需窗宽先验、模型权重或整栋楼平面。详见[方案 C 开发计划](APPROACH.md#方案-c-开发计划)与[现行判据](APPROACH.md#默认判据)。
 
 在解压后的 `window_observation` 或仓库 `tools/window_seed` 目录运行。需要 Python 3.8+、NumPy、OpenCV，本次在 Python 3.11 和 OpenCV 4.12 下验证。无需 ROS 或飞机。观察台仅监听本机 127.0.0.1。
 
@@ -8,18 +8,28 @@
 
 ```bash
 python run_session.py --dry-run --localize-only --auto-demo
-python run_session.py --dry-run --localize-only --results positions.jsonl
+python run_session.py --dry-run --localize-only --window-params window_params.json --results positions.jsonl
 python run_session.py --dry-run --localize-only --manifest clip.json --window-stage inspection.py --results replay.jsonl
 ```
 
 第一条命令在内置 4.5 m 合成场景中自动选右窗，成功后打印联合结果并退出。第二条命令会打印观察台地址，打开后选一格窗并确认，按 Ctrl+C 退出。黄线是输入四角，绿线是联合解投回当前左图的结果。第三条命令使用下文的真实录像清单和可信插件。结果文件可省略，指定时只创建新文件。会话不发送飞行命令。
+
+可复制并编辑 [window_params.json](window_params.json)，用 `--window-params 文件路径` 指定。仅 `--localize-only` 接受这个选项。不传文件或省略字段时使用代码默认值。观察台和日志顶层 `limits` 显示生效门限。
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `position_min_m` | 2.0 m | 观测下限。低于它就撤销定位。必须为正且不高于安全距离 |
+| `safety_min_m` | 3.0 m | 安全距离。低于它时显示警告，继续复核有效窗位 |
+| `min_parallax_deg` | 0.75° | 首次定窗所需的多帧视线夹角。固定后可在原地复核 |
+
+`geometry.position.min_distance_m` 取单帧、滤波、联合拟合及已有固定窗位对当前光心的最小垂距。小于安全距离时 `below_safety_min=true`。无有效测量时安全状态未知。它们不代表机体净空，`approach_allowed` 始终为假。
 
 - `--localize-only` 自动开启逐帧四角。选窗后先进入 `LOCATING`，首次满足多视角、连续性和误差判据后进入 `POSITIONED`。两阶段均为 `patrol=WAIT`。不使用交接计划，不产生停靠点，不能同时传 `--window-plan`。
 - 每次输入可保存一行完整状态。用 `task_id, attempt_id, track_key, capture_seq, t_cap` 关联任务、目标和采集帧。`seq` 是画面编号，选窗冻结期间可与采集帧不同。`geometry.position` 为当前联合解，`reason` 说明状态。只在 `stage=POSITIONED` 且 `position.ready=true` 时读取 `position.anchor`。单帧有解或 `geometry.consistent` 均不代表已定窗。
 - `position.anchor` 含首次固定的 `center_world_m, normal_world, corners_world_m, width_m, height_m, t_cap`。同名实时值在 `position` 下。`plane_distance_m` 是当前左目光心到窗面的垂距，`range_m` 是到窗心的直线距离。`parallax_deg` 衡量光心移动带来的视角变化，`reprojection_p95_px` 和 `disparity_p95_px` 说明像素拟合质量。
 - 当前四角来自同帧检测。优先使用本帧三条以上可靠直边。直边不足且满足帧间双向光流和外观检查时，`candidates[0].temporal=true`，同时给出 `flow_max_fb_px, flow_max_offset_px, flow_min_ncc`。否则仅细化当帧直边。两种路径都重新做左右目匹配。提供稳定编号时，关联会考虑这段时间内相机的实际移动。
 - 固定后，观察台显示角点来源、固定四角投回左图的误差和最大视差残差。日志顶层 `anchor_check` 的 `corner_errors_px` 顺序与输入一致，`max_disp_error_px` 只统计有效视差。`shift_m, angle_deg` 比较当前联合解和固定值。若本次固定值检查失败，`failed` 区分位置或朝向、距离、左图投影、双目视差四种原因。未执行到该项时没有对应误差。
-- 没有足够光心位移时只给候选。首次固定后即使相机静止，也持续用新图复核。遇到缺角、错窗、复核冲突或低于 3 m，当前定位撤销。查看 `reason` 并重新选窗。没有新图时宿主仍须调用 `session.tick()`。不要缓存上次成功值冒充当前观测。
+- 没有足够光心位移时只给候选。首次固定后即使相机静止，也持续用新图复核。遇到缺角、错窗、复核冲突或低于观测下限，当前定位撤销。进入 `HOLD` 后需查看 `reason`、重试并重新选窗，重新满足首次定窗条件。没有新图时宿主仍须调用 `session.tick()`。不要缓存上次成功值冒充当前观测。
 
 ## 可选的历史交接对照
 
