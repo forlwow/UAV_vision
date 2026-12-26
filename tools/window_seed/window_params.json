@@ -1,5 +1,18 @@
 {
   "position_min_m": 2.0,
   "safety_min_m": 3.0,
-  "min_parallax_deg": 0.75
+  "min_parallax_deg": 0.75,
+  "unverified_frames": 2,
+  "unverified_s": 0.30,
+  "reacquire_s": 3.0,
+  "reacquire_min_ncc": 0.70,
+  "max_lever_arm_m": 1.0,
+  "max_sync_s": 0.010,
+  "max_pose_gap_s": 0.060,
+  "max_pose_speed_mps": 5.0,
+  "max_pose_rate_dps": 180.0,
+  "max_odom_delta_m": 0.10,
+  "preview_limit_m": 0.05,
+  "preview_rate_mps": 0.05,
+  "preview_max_age_s": 0.20
 }

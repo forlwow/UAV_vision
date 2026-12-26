@@ -196,6 +196,66 @@ class WindowPosition:
             self.anchor = {k: deepcopy(fit[k]) for k in keys}
             self.anchor["t_cap"] = stamp
         ready = reason in ("ready", "reconfirmed")
-        return dict(fit, ready=ready, reason=reason, t_cap=stamp,
+        relative = _relative(self.anchor, rotation, origin, single) if ready else None
+        # 右图的完整留白只在四角都有实测视差时报告。
+        def margin(q):
+            return float(np.minimum(q, np.asarray(camera[:2]) - 1. - q).min())
+        right = uv.copy()
+        right[:, 0] -= disp
+        return dict(fit, ready=ready, reason=reason, t_cap=stamp, relative=relative,
+                    left_margin_px=margin(uv),
+                    right_margin_px=margin(right) if np.isfinite(disp).all() else None,
                     min_distance_m=nearest, below_safety_min=nearest < cfg.safety_min_m - 1e-9,
                     anchor=deepcopy(self.anchor) if ready else None)
+
+
+def _relative(anchor, rotation, origin, single):
+    """固定参考在本次曝光的预测与本帧独立双目比较。坐标转换只应用一次 R1。"""
+    center = np.asarray(anchor["center_world_m"])
+    normal = np.asarray(anchor["normal_world"])
+    predicted = (center - origin) @ rotation
+    n = normal @ rotation
+    delta = np.asarray(single["center_rect_m"]) - predicted
+    tangent = delta - (delta @ n) * n
+    return dict(predicted_center_rect_m=predicted.tolist(), predicted_normal_rect=n.tolist(),
+                center_delta_world_m=(rotation @ delta).tolist(),
+                tangent_m=float(np.linalg.norm(tangent)),
+                plane_delta_m=float(single["plane_distance_m"] + predicted @ n),
+                normal_delta_deg=float(np.degrees(np.arccos(np.clip(single["normal_rect"] @ n, -1., 1.)))))
+
+
+class RelativePreview:
+    """只记录修正候选，不写入固定窗位、跟踪器或飞行目标。"""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.reset()
+
+    def reset(self):
+        self.corrections = deque(maxlen=self.cfg.min_hits)
+        self.previous = np.zeros(3)
+        self.last_t = self.anchor_t = None
+
+    def update(self, position, diagnostics):
+        age = diagnostics.get("result_age_ms")
+        if (not position or not position["ready"] or position["below_safety_min"]
+                or diagnostics.get("height_valid") is not True or diagnostics.get("odom_delta_m") is None
+                or age is None or not 0 <= age <= self.cfg.preview_max_age_s * 1000):
+            self.reset()
+            return None
+        t, fixed = position["t_cap"], position["anchor"]["t_cap"]
+        if (fixed != self.anchor_t or self.last_t is None
+                or not 0 < t-self.last_t <= self.cfg.lost_timeout):
+            self.reset()
+        self.corrections.append(position["relative"]["center_delta_world_m"])
+        last = self.last_t
+        self.last_t, self.anchor_t = t, fixed
+        if len(self.corrections) < self.cfg.min_hits:
+            return None
+        # 用世界轴作差分，机身旋转不会把上一帧的修正方向一同旋转。
+        offset = np.median(self.corrections, axis=0)
+        offset *= min(1., self.cfg.preview_limit_m / max(np.linalg.norm(offset), 1e-12))
+        step = offset - self.previous
+        step *= min(1., self.cfg.preview_rate_mps * (t-last) / max(np.linalg.norm(step), 1e-12))
+        self.previous += step
+        return self.previous.tolist()

@@ -118,9 +118,12 @@ def _serve(pipe, spec, context):
             if request is None:
                 break
             meta, left = request
+            started = monotonic()
             items = observe(left, deepcopy(meta)) if callable(observe) else segment(left)
+            inference_ms = (monotonic() - started) * 1000.
             error = "invalid_reply"
             reply = make_stage_reply(meta, items)
+            reply["inference_ms"] = inference_ms
             error = "provider_error"
             pipe.send(("ok", reply))
     except Exception as exc:
@@ -175,6 +178,7 @@ class StageWorker:
             raise ValueError("超时须为有限正数")
         self.spec, self.timeout_s, self.startup_s = str(spec), timeout_s, startup_s
         self.ready, self._proc, self._pending = False, None, None
+        self.inference_ms = None
         self._used = set()
         self._retiring = []
 
@@ -225,6 +229,7 @@ class StageWorker:
         if (not isinstance(left_bgr, np.ndarray) or left_bgr.dtype != np.uint8
                 or left_bgr.shape != (h, w, 3)):
             raise ValueError("须为与 meta.size 对应的 BGR uint8 单张校正左图")
+        self.inference_ms = None
         self._pending = self._last = deepcopy(meta)
         self._submitted = monotonic()
         self._requests.put_nowait((self._pending, left_bgr.copy()))
@@ -257,6 +262,7 @@ class StageWorker:
                 if data.get("meta") != self._pending:
                     return self._fail("invalid_reply", "帧信息不匹配")
                 self._pending = None
+                self.inference_ms = data.pop("inference_ms")
                 return data
             else:
                 return self._fail(status, data)

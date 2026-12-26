@@ -32,7 +32,24 @@ class WindowConfig:
     max_anchor_angle_deg: float = 3.
     safety_min_m: float = 3.  # 只报告越界，不据此撤销窗位或授权移动。
 
+    # 仅纯定位。重建期限也包括重新积累独立观测所用的时间。
+    unverified_frames: int = 2
+    unverified_s: float = .30
+    reacquire_s: float = 3.
+    reacquire_min_ncc: float = .70
+    max_lever_arm_m: float = 1.
+    max_sync_s: float = .010
+    max_pose_gap_s: float = .060
+    max_pose_speed_mps: float = 5.
+    max_pose_rate_dps: float = 180.
+    max_odom_delta_m: float = .10
+    preview_limit_m: float = .05
+    preview_rate_mps: float = .05
+    preview_max_age_s: float = .20
+
     def __post_init__(self):
+        if type(self.unverified_frames) is not int or self.unverified_frames < 1:
+            raise ValueError("unverified_frames 必须为正整数")
         if type(self.min_hits) is not int or self.min_hits < 2:
             raise ValueError("min_hits 至少为 2")
         if type(self.fit_frames) is not int or not 2 <= self.fit_frames <= 64:
@@ -40,6 +57,8 @@ class WindowConfig:
         for name, value in vars(self).items():
             if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
                 raise ValueError("%s 必须为有限正数" % name)
+        if self.reacquire_min_ncc > 1.:
+            raise ValueError("reacquire_min_ncc 不得超过 1")
         if self.position_min_m > self.safety_min_m:
             raise ValueError("观测下限 position_min_m 不能高于安全距离 safety_min_m")
 

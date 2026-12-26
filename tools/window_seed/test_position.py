@@ -311,6 +311,11 @@ class PositionTest(unittest.TestCase):
             self.assertEqual([r["capture_seq"] for r in rows], list(range(1, len(rows) + 1)))
             self.assertEqual(rows[-1]["stage"], "POSITIONED")
             pos = rows[-1]["geometry"]["position"]
+            timing = rows[-1]["timing"]
+            self.assertGreaterEqual(timing["inference_ms"], 0.)
+            self.assertGreaterEqual(timing["process_ms"], timing["inference_ms"])
+            self.assertIsNone(timing["result_age_ms"])
+            self.assertNotIn("preview_offset_world_m", pos)
             self.assertTrue(pos["below_safety_min"])
             self.assertEqual(rows[-1]["limits"], dict(position_min_m=2.2, safety_min_m=5., min_parallax_deg=.75))
             self.assertEqual(json.loads(result.stdout.splitlines()[-1]), pos)

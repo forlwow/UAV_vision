@@ -5,6 +5,7 @@ import math
 import numpy as np
 
 from .multiview import WindowPosition
+from .pose import checked_pose
 
 REFINE_MIN_M = 3.0
 REFINE_MAX_M = 5.0
@@ -73,7 +74,11 @@ class WindowLocator:
         if localize_only and cfg.min_hits > cfg.fit_frames:
             raise ValueError("定位缓存帧数须覆盖最少观测帧数")
         self.position = WindowPosition(cfg) if localize_only else None
-        self.cfg, self.f, self.R1 = cfg, f, np.asarray(R1, float)
+        self.cfg, self.f, self.R1 = cfg, f, np.array(R1, float, copy=True)
+        if (self.R1.shape != (3, 3) or not np.allclose(self.R1.T @ self.R1, np.eye(3), atol=1e-5, rtol=0)
+                or np.linalg.det(self.R1) < 0):
+            raise ValueError("bad_rotation")
+        self.R1.setflags(write=False)
         self.last_t = None
         self.hits = 0
         self.reference = None
@@ -109,13 +114,7 @@ class WindowLocator:
             state.update(estimate(c, fr.camera, self.cfg))
             if self.position is not None and state["plane_distance_m"] < self.cfg.position_min_m - 1e-9:
                 raise ValueError("below_position_min")
-            try:
-                T_WC = np.asarray(T_WC, dtype=float)
-            except (ValueError, TypeError):
-                raise ValueError("no_pose") from None
-            if (T_WC.shape != (4, 4) or not np.isfinite(T_WC).all()
-                    or not np.allclose(T_WC[3], [0., 0., 0., 1.])):
-                raise ValueError("no_pose")
+            T_WC = checked_pose(T_WC)
             # T_WC 使用原始左目坐标。法向只旋转，中心还要加相机平移。
             rotation = T_WC[:3, :3] @ self.R1.T
             if (not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-5)

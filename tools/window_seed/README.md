@@ -1,6 +1,6 @@
 # 巡检组四角与单窗定位联调包
 
-**本轮仅定位一格窗。默认观测下限 2 m，安全距离 3 m。** 巡检组在校正左图上逐帧给四角，我们用同步右图和拍摄位姿估计世界系窗心、单位法向、四角和宽高。无需窗宽先验、模型权重或整栋楼平面。详见[方案 C 开发计划](APPROACH.md#方案-c-开发计划)与[现行判据](APPROACH.md#默认判据)。
+**本轮仅定位一格窗。默认观测下限 2 m，安全距离 3 m。** 巡检组在校正左图上逐帧给四角，我们用同步右图和拍摄位姿估计世界系窗心、单位法向、四角和宽高。几何模块无需窗宽先验、模型权重或整栋楼平面。真实四角插件的依赖和权重由巡检组另行提供。详见[方案 C 开发计划](APPROACH.md#方案-c-开发计划)与[现行判据](APPROACH.md#默认判据)。
 
 在解压后的 `window_observation` 或仓库 `tools/window_seed` 目录运行。需要 Python 3.8+、NumPy、OpenCV，本次在 Python 3.11 和 OpenCV 4.12 下验证。无需 ROS 或飞机。观察台仅监听本机 127.0.0.1。
 
@@ -27,9 +27,26 @@ python run_session.py --dry-run --localize-only --manifest clip.json --window-st
 - `--localize-only` 自动开启逐帧四角。选窗后先进入 `LOCATING`，首次满足多视角、连续性和误差判据后进入 `POSITIONED`。两阶段均为 `patrol=WAIT`。不使用交接计划，不产生停靠点，不能同时传 `--window-plan`。
 - 每次输入可保存一行完整状态。用 `task_id, attempt_id, track_key, capture_seq, t_cap` 关联任务、目标和采集帧。`seq` 是画面编号，选窗冻结期间可与采集帧不同。`geometry.position` 为当前联合解，`reason` 说明状态。只在 `stage=POSITIONED` 且 `position.ready=true` 时读取 `position.anchor`。单帧有解或 `geometry.consistent` 均不代表已定窗。
 - `position.anchor` 含首次固定的 `center_world_m, normal_world, corners_world_m, width_m, height_m, t_cap`。同名实时值在 `position` 下。`plane_distance_m` 是当前左目光心到窗面的垂距，`range_m` 是到窗心的直线距离。`parallax_deg` 衡量光心移动带来的视角变化，`reprojection_p95_px` 和 `disparity_p95_px` 说明像素拟合质量。
-- 当前四角来自同帧检测。优先使用本帧三条以上可靠直边。直边不足且满足帧间双向光流和外观检查时，`candidates[0].temporal=true`，同时给出 `flow_max_fb_px, flow_max_offset_px, flow_min_ncc`。否则仅细化当帧直边。两种路径都重新做左右目匹配。提供稳定编号时，关联会考虑这段时间内相机的实际移动。
+- `candidates[0].polygon` 保留插件原始四角，`quad` 是实际送入几何模块的当帧四角。稳定编号的 `frame_outer` 如需复测，`corner_source=flow_edges` 表示双向光流引导，`feature_edges` 表示邻域角点引导。两者都要求当前图像独立测得四条边，记录最大修正 `corner_max_correction_px`。`temporal=true` 表示使用了帧间信息，另报 `flow_max_fb_px, flow_max_offset_px, flow_min_ncc`。其中光流引导的 offset 相对搜索初值，不能当成对原始检测的修正量。
 - 固定后，观察台显示角点来源、固定四角投回左图的误差和最大视差残差。日志顶层 `anchor_check` 的 `corner_errors_px` 顺序与输入一致，`max_disp_error_px` 只统计有效视差。`shift_m, angle_deg` 比较当前联合解和固定值。若本次固定值检查失败，`failed` 区分位置或朝向、距离、左图投影、双目视差四种原因。未执行到该项时没有对应误差。
-- 没有足够光心位移时只给候选。首次固定后即使相机静止，也持续用新图复核。遇到缺角、错窗、复核冲突或低于观测下限，当前定位撤销。进入 `HOLD` 后需查看 `reason`、重试并重新选窗，重新满足首次定窗条件。没有新图时宿主仍须调用 `session.tick()`。不要缓存上次成功值冒充当前观测。
+- `position.relative` 对照当帧独立双目与固定窗位在曝光时的预测。`predicted_center_rect_m, predicted_normal_rect` 属于校正左目系，`center_delta_world_m` 是实测减预测的世界系窗心差。`tangent_m` 为面内差的模，`plane_delta_m` 为实测垂距减预测垂距，`normal_delta_deg` 为两法向夹角。`left_margin_px, right_margin_px` 取各自四角到最近画边的最小留白。缺一角视差时右图留白未知。
+- `preview_offset_world_m` 是限幅限速后的相对修正试算。只记录到日志和观察台，始终不改写 `anchor` 或任何目标。需要连续通过复核、定高正常、两路里程计可比较、结果年龄合格且未低于安全距离。条件不满足时清空试算历史。
+
+### 丢窗、重建与撤销
+
+没有足够的光心位移时只给候选。已定窗后可在静止时复核。没有新图时宿主仍须调用 `session.tick()`，不能把上次成功值当成当前观测。
+
+| 纯定位状态 | 宿主处理 |
+| --- | --- |
+| `VERIFY` | 等待本帧角点。即使桌面还显示上一张图，也不得按新时间使用上一帧的坐标。 |
+| `UNVERIFIED` | 已定窗，左目外观和位姿仍可核验，右目有效角不足。内部最多保留 2 帧且距上次通过不超过 0.30 秒，不输出位置。新帧须重新复核。 |
+| `REACQUIRING` | 目标缺失、出画、角点对比度不足或超过暂存限制。清空联合求解，原图与固定窗位仅供拒绝错窗。只有稳定的同一编号、边界、外观、投影及视差均通过才重新积累。 |
+| `LOCATING` | 积累新观测。重建时 `recovery.rebuilding=true`，仍须重新满足首次定窗的帧数、时间、视差角及误差要求。 |
+| `POSITIONED` | `recovery.anchor_id` 是会话内的定位编号。短缺后原位置复核通过记为 `event=reconfirmed`，独立重建成功记为 `rebuilt` 且更换编号。`elapsed_s` 从最后一次有效复核计时。 |
+| `HOLD` | 邻窗歧义、检测编号或边界改变、几何或外观冲突、找回超时、低于观测下限等均需人工重新选窗。无稳定编号时不能自动重建。 |
+| `FAULT` | 机体位姿流重置、标定改变、时间不同步等错误终止会话。修复输入后从新会话开始。 |
+
+`unverified_frames, unverified_s, reacquire_s, reacquire_min_ncc` 默认分别为 2、0.30 秒、3 秒、0.70。找回期限含暂存和重新积累时间，后续缺测不会续期。`UNVERIFIED` 和 `REACQUIRING` 都返回 `patrol=STOP`，当前几何为空。重建期间的新候选只供诊断。`approach_allowed` 始终为假。
 
 ## 可选的历史交接对照
 
@@ -38,7 +55,7 @@ python run_session.py --dry-run --localize-only --manifest clip.json --window-st
 ```bash
 python run_session.py --dry-run --window-corners --window-plan window_plan_near.json --auto-demo
 python run_session.py --dry-run --window-corners --window-plan window_plan.json --auto-demo
-python -m unittest test_handoff test_stage test_desk test_session test_position test_stereo test_temporal
+python -m unittest discover -s . -p 'test_*.py'
 ```
 
 可直接编辑计划 JSON 并在启动时传 `--window-plan 文件路径`，每次启动读取一次。
@@ -70,7 +87,7 @@ def observe(left_bgr, meta):
 ```
 
 - **必填 `polygon` 和 `boundary`**。按左上、右上、右下、左下给出同一格、同一圈实体框角。用校正左图原尺寸像素，可保留小数，以左上为原点，向右、向下为正。优先约定外框 `frame_outer`，若用单格玻璃边缘则全程用 `glass`。外框与玻璃可能有进深差。
-- **可靠性约定**。分开返回相邻窗格，斜视保留真实透视。遮挡、出画或角点不确定就略过该格，不用水平框顶点、邻窗或上一帧坐标补齐。编号可选，提供后当前任务内须稳定且每帧唯一。选定目标缺失、歧义或改变边界时本轮停止，重新选窗后才可继续。
+- **可靠性约定**。分开返回相邻窗格，斜视保留真实透视。遮挡、出画或角点不确定就略过该格，不用水平框顶点、邻窗或上一帧坐标补齐。编号可选，提供后当前任务内须稳定且每帧唯一。纯定位的短时缺测按上表处理。邻窗歧义或边界改变时必须重选。历史交接模式仍在缺测时停止。
 - 连续四角模式会传入 `meta["four_corners"]=True`。如果已选窗有编号，还会传入 `meta["selected_track_id"]`。选窗后每次处理一对同步双目，视觉线程等待这张左图的答复，实时输入默认最长 1 s，离线录像等待子进程默认最长 2 s。插件需核实内部检测服务返回的帧对应本次请求。不要在飞控线程执行推理。
 - 可选的 `start(context)` 在每次尝试开始时调用一次。context 含 `v=1, task_id, attempt_id`。在此初始化模型或复用常驻服务。可选的 `cancel()` 用于释放连接。卡死时进程会被终止，清理回调不保证执行。
 - 输入是本次的**校正左图**，H×W×3、uint8、BGR，无叠字。meta 包含上述任务标识、`seq, t_cap, view=left_rect, size=[W,H], calib_id, waypoint_id, sector_index`。采集时间用秒，朝向序号从 0 开始。模型缩放、裁剪和补边后请映射回输入像素。
@@ -125,6 +142,33 @@ python run_session.py --dry-run --localize-only --manifest clip.json --window-st
 `T_WC` 是采集时刻从原始左相机到同一局部世界系的刚体变换，须含相机外参。可在 camera 内给出从原始左目旋转到校正左目的 3×3 矩阵 `R1`。若位姿已是校正左目位姿，则省略 R1。示例单位矩阵只用于说明格式。请勿用单位阵填补失效位姿。导航重置或标定变化后须分成新任务。
 
 回放等待选窗和本帧推理完成再读下一帧，按采集时间计时，人工查看时暂停录像时钟。因此回放不验证实时延迟。末帧只供复盘。
+
+### 可选的机体位姿录制格式
+
+`--localize-only` 支持第二种清单。提供机体轨迹 `pose_samples` 后，删除所有帧内的 `T_WC`，在 `camera` 中给出原始左目到机体的实测刚体变换 `T_BC`，每帧提供右目曝光 `t_right`。以下仅演示一对图，矩阵、时间和位移为示例。
+
+```json
+{
+  "camera":{"size":[960,540],"fx":800,"fy":800,"cx":480,"cy":270,"baseline":0.06,
+    "T_BC":[[1,0,0,0.1],[0,1,0,0],[0,0,1,0],[0,0,0,1]]},
+  "pose_samples":[
+    {"t":1.00,"valid":true,"world_id":"vio-A","reset_id":0,"height_valid":true,
+     "T_WB":[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]],
+     "px4_m":[2,0,0],"px4_valid":true,"px4_reset_id":0},
+    {"t":1.02,"valid":true,"world_id":"vio-A","reset_id":0,"height_valid":true,
+     "T_WB":[[1,0,0,0.01],[0,1,0,0],[0,0,1,0],[0,0,0,1]],
+     "px4_m":[2.01,0,0],"px4_valid":true,"px4_reset_id":0}
+  ],
+  "frames":[{"seq":1,"t_cap":1.01,"t_right":1.011,"t_process":1.025,
+             "left":"L/0001.png","right":"R/0001.png"}]
+}
+```
+
+- 所有时间用同一时钟的秒，提供严格递增的 `t` 和 `t_cap, t_right`。`T_WB` 把机体变到连续的局部世界系。用左目曝光时刻插值平移和旋转，计算 `T_WC = T_WB @ T_BC`，后续仅应用一次 `R1`。两次曝光都须被轨迹覆盖，不外推。通过矩阵检查仍需人工核对标定方向、轴序和米制单位。
+- 默认左右曝光差及左目到最近位姿样本的间隔各 ≤10 ms，位姿采样间隔 ≤60 ms，机体速度 ≤5 m/s，角速度 ≤180°/s，外参平移 ≤1 m。每个样本都检查 `valid, world_id, reset_id`，包括曝光之间的重置。文件仅放本轮同一坐标系的数据。
+- 可选 `px4_m, px4_valid, px4_reset_id` 须成组且整段提供。先在录制端把 PX4 局部位置变换到与 `T_WB` 同轴、同采样时刻的机体原点。允许初始位置不同，累计位移差超过 0.10 m 撤销。两路共漂无法由此发现。`height_valid` 可省略。未提供定高状态或第二路里程计时仍可评估图像，修正试算停用。
+- 可选 `t_process` 为收齐配对样本后、本帧进入处理前的同钟时间。`timing` 给出 `stereo_skew_ms, nearest_pose_ms, bracket_ms, queue_ms, inference_ms, process_ms, result_age_ms`。选窗后的复核帧分别统计排队、插件计算、宿主总处理和估算年龄。总处理已含插件等待，年龄为排队加处理，回放不计人为暂停。只给 `T_WC` 或省略 `t_process` 时年龄未知，不能用推理时间代替。异步搜索帧的 `process_ms` 只计提交阶段。
+- 宿主可构造 `ExposurePoses(samples, T_BC, cfg)`，以 `poses=...` 传给 `WindowSession`，再通过 `push(..., exposure={"t_right": t_right, "t_process": t_process})` 提交。可选 `calib_id` 必须与 `session.calib_id` 一致。这条接口读取已录制的序列，不订阅飞控。实时宿主仍须在失去定位、发生重置或更换标定时主动终止会话。
 
 ## 直接集成到已有的桌面程序
 

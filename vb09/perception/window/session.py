@@ -14,8 +14,11 @@ import numpy as np
 from .contract import make_reply
 from .temporal import CornerHistory, predicted_box_source
 from .locate import REFINE_MIN_M, REFINE_MAX_M, WindowLocator
+from .multiview import RelativePreview
 from .plan import WindowPlan
 from .plugin import _match, _quad
+from .pose import checked_pose
+from .recovery import WindowRecovery
 from .tracker import LocalWindowTracker, _check_quad
 from .wire import WindowFrame
 
@@ -33,10 +36,13 @@ def _iou(a, b):
     return overlap / (np.prod(a[2:] - a[:2]) + np.prod(b[2:] - b[:2]) - overlap)
 
 
-def _reidentify(chosen, candidates):
+def _reidentify(chosen, candidates, *, allow_missing=False):
     """同一观察点，用新推理排除同帧重排和邻窗竞争。不能仅依赖跟踪器编号。"""
     overlaps = [(_iou(_box(chosen), _box(c)), c) for c in candidates]
     nearby = [(v, c) for v, c in overlaps if v >= .25]
+    if (allow_missing and not nearby
+            and not any(c.get("track_id") == chosen["track_id"] for c in candidates)):
+        return None  # 原窗缺测。相同编号出现在远处仍视为冲突。
     if len(nearby) != 1 or nearby[0][0] < .5:
         raise ValueError("ambiguous_or_missing")
     c = nearby[0][1]
@@ -96,16 +102,25 @@ class WindowSession:
 
     def __init__(self, rig, cfg, worker, *, bridge=False, recording=False,
                  clock=time.monotonic, review_s=30., plan=None, continuous_corners=False,
-                 localize_only=False):
+                 localize_only=False, poses=None):
         if localize_only and (bridge or plan is not None):
             raise ValueError("纯定位模式要求同机采集位姿，不接受远端回包或交接计划")
+        if poses is not None and (not localize_only or poses.cfg != cfg):
+            raise ValueError("机体位姿时间序列须在纯定位中使用同一参数")
+        self.poses = poses
+        self.timing = {}
+        self.inference_ms = self.result_wall = None
+        self.preview = RelativePreview(cfg) if localize_only else None
         self.localize_only = localize_only
         if bridge and recording:
             raise ValueError("图传不能暂停采集时钟")
         self.recording = recording
         self.camera = [*rig.size, float(rig.f), float(rig.cx), float(rig.cy), float(rig.B)]
         self.locator = WindowLocator(cfg, rig.f, rig.R1, localize_only=localize_only)
-        calibration = json.dumps([self.camera, self.locator.R1.tolist()], allow_nan=False)
+        setup = [self.camera, self.locator.R1.tolist()]
+        if poses is not None:
+            setup.append(poses.T_BC.tolist())
+        calibration = json.dumps(setup, allow_nan=False)
         self.calib_id = hashlib.sha256(calibration.encode()).hexdigest()[:16]
         self.worker, self.cfg, self.bridge = worker, cfg, bridge
         self.continuous_corners = localize_only or continuous_corners
@@ -114,8 +129,10 @@ class WindowSession:
         self.clock, self.review_s = clock, review_s
         self.tracker = LocalWindowTracker(cfg)
         self.history = CornerHistory(cfg) if localize_only else None
+        self.recovery = WindowRecovery(cfg) if localize_only else None
+        self.corner_ms = None
         self.anchor_check = None
-        self.lock = threading.Condition()
+        self.lock = threading.RLock()
         self.task_id = uuid.uuid4().hex
         self.attempt_id = 0
         self.checkpoint = None
@@ -125,6 +142,7 @@ class WindowSession:
         self.stage, self.reason = "PATROL", ""
         self.committed = self.skipped = False
         self.pending = self.selection = self.frozen = None
+        self.stable_id = None
         self.key, self.candidates, self.geometry = "", [], {}
         self.sent = deque(maxlen=128)
         self.sent_count = 0
@@ -138,15 +156,31 @@ class WindowSession:
         self.handoff_hits, self.stable_s = 0, 0.
         self.dock = {}
 
+    def _reset_estimate(self):
+        """废弃全部几何与帧间跟踪。找回时只有 recovery 持有旧窗关联证据。"""
+        self.history.reset()
+        self.preview.reset()
+        loc = self.locator
+        loc.position.reset()
+        loc.hits = loc.band_hits = 0
+        loc.last_t = loc.reference = None
+        loc.recent.clear()
+        self.sent.clear()
+        self.sent_count = 0
+        self.last_feedback = self.anchor_check = None
+        self.geometry = {}
+
     def _clear(self):
         self.worker.cancel()
         self.search_seq = None
         self.tracker.reset()
         self.anchor_check = None
+        self.corner_ms = None
         if self.localize_only:
-            self.history.reset()
-            self.locator.position.reset()
+            self._reset_estimate()
+            self.recovery.reset()
         self.pending = self.selection = self.frozen = None
+        self.stable_id = None
         self.key, self.candidates, self.geometry = "", [], {}
         self.sent.clear()
         self.sent_count = 0
@@ -182,10 +216,8 @@ class WindowSession:
                 self.sent.clear()
                 self._reset_progress()
                 if self.localize_only:
-                    self.locator.position.reset()
-                    self.history.reset()
-                    self.anchor_check = None
-                    self.geometry = {}
+                    self._reset_estimate()
+                    self.recovery.reset()
                 self.stage, self.reason = "DONE", "回放结束，末帧仅供复盘"
 
     def interrupt(self, reason):
@@ -230,6 +262,18 @@ class WindowSession:
                                       confirmed=self.confirm_after is not None),
                          sim=True, approach_allowed=False, track_key=self.key)
             if self.localize_only:
+                state["recovery"] = self.recovery.snapshot(self.stage == "POSITIONED")
+                if self.stage == "VERIFY" and self.track_start is not None and self.seq != self.last_seq:
+                    # 当前采集帧尚未核验。上次画面仍可查看，但关联用的旧结果只在内部保留。
+                    state.update(geometry={}, candidates=[], anchor_check=None)
+                    state["recovery"].update(event=None, min_ncc=None)
+                state["corner_ms"] = self.corner_ms
+                state["timing"] = deepcopy(self.timing)
+                age = self._age_ms()
+                if age is not None:
+                    state["timing"]["result_age_ms"] = age
+                    if age > 1000 * self.cfg.preview_max_age_s:
+                        state["geometry"].get("position", {}).pop("preview_offset_world_m", None)
                 state["limits"] = dict(position_min_m=self.cfg.position_min_m,
                                        safety_min_m=self.cfg.safety_min_m,
                                        min_parallax_deg=self.cfg.min_parallax_deg)
@@ -282,6 +326,7 @@ class WindowSession:
             self.tracker.seed(self.frozen, dict(quad=q, boundary=points["boundary"]))
         self.boundary = points["boundary"]
         self.selection = chosen
+        self.stable_id = chosen.get("track_id")
         self.key = uuid.uuid4().hex
         self.stage, self.reason = "VERIFY", "等待新帧复核同窗身份"
 
@@ -317,6 +362,12 @@ class WindowSession:
                 self._stop("已结束观测", "DONE")
             return self.snapshot()
 
+    def _age_ms(self):
+        age = self.timing.get("result_age_ms")
+        if not self.recording and age is not None and self.result_wall is not None:
+            age += max(0., self.clock() - self.result_wall) * 1000
+        return age
+
     def tick(self):
         """用宿主单调时钟看守断流，不与飞机的 t_cap 直接相减。"""
         with self.lock:
@@ -325,8 +376,21 @@ class WindowSession:
                 return
             if not 0 <= now - self.received <= self.cfg.lost_timeout:
                 self._stop("frame_timeout")
+            elif (self.localize_only and self.geometry and not self.recording
+                  and (self._age_ms() or 0.) > self.cfg.lost_timeout * 1000):
+                self._stop("expired_result", "FAULT")
             elif self.stage == "SELECT" and now - self.prompted >= self.review_s:
                 self._patrol(self.checkpoint, True, "选窗超时，等待下一观察档")
+            elif self.localize_only and not self.recording and self.recovery.misses:
+                # 实时断流不能让内部暂存无限延长。录像按采集时间处理，可暂停播放。
+                age = now - self.recovery.verified_wall
+                if age > self.cfg.reacquire_s + 1e-9:
+                    self._stop("reacquire_timeout")
+                elif not self.recovery.rebuilding and age > self.cfg.unverified_s + 1e-9:
+                    if self.stable_id is None:
+                        self._stop("reacquire_needs_id")
+                    else:
+                        self._begin_rebuild("unverified_timeout")
 
     def _receive(self, t):
         reply = self.worker.poll()
@@ -386,40 +450,100 @@ class WindowSession:
                 raise ValueError("worker_not_accepting")
             self.pending = (meta, left.copy())
 
+    def _begin_rebuild(self, reason):
+        if self.stable_id is None:
+            raise ValueError("reacquire_needs_id")
+        self.recovery.rebuilding = True
+        self._reset_estimate()
+        self.stage, self.reason = "REACQUIRING", reason
+
+    def _miss(self, left, seq, t, reason):
+        """仅来自本帧的图像缺测可以暂存。插件、身份、位姿或几何错误仍由外层撤销。"""
+        rec = self.recovery
+        if rec is None or rec.anchor is None:
+            raise ValueError(reason)
+        rec.miss(t)
+        if (reason == "few_matches" and self.stage in ("POSITIONED", "UNVERIFIED")
+                and rec.misses <= self.cfg.unverified_frames and rec.elapsed <= self.cfg.unverified_s + 1e-9):
+            self.history.previous, self.history.stamp = rec.image, rec.verified_t
+            self.stage, self.reason = "UNVERIFIED", reason
+            self.geometry, self.anchor_check = {}, None
+        else:
+            self._begin_rebuild(reason)
+        self._show(seq, left, [])
+
     def _current_corners(self, left, right, seq, t, T_WC):
         """在视觉线程等本对图的四角。等待中允许桌面取消，绝不把迟到的角点套到下一帧。"""
         meta, key = self._request_meta(seq, t), self.key
         # 录像采集时钟暂停，进程执行受独立的墙钟超时约束。实时输入仍按采集超时。
         budget = getattr(self.worker, "timeout_s", self.cfg.lost_timeout) if self.recording else self.cfg.lost_timeout
         deadline = time.monotonic() + budget
+        started = time.perf_counter()
         if not self.worker.submit(meta, left):
             raise ValueError("worker_not_accepting")
-        while self.key == key and self.last_seq == seq:
+        previous = self.stage
+        while self.key == key and self.last_seq == seq and self.stage not in ("DONE", "FAULT"):
             reply = self.worker.poll()
             if time.monotonic() >= deadline:
                 raise ValueError("corner_timeout")
             if reply is None:
-                self.lock.wait(.003)
+                # 等待期间桌面仍可取快照、暂停或取消。不以新时间戳发布上次窗位。
+                if self.localize_only and self.stage in ("POSITIONED", "LOCATING", "VERIFY"):
+                    self.stage, self.reason = "VERIFY", "awaiting_corners"
+                # 部分 Linux Python 的 Condition 定时等待依赖系统日期，校时回拨会卡住。
+                # 这里只需短暂让出锁，按相对时间休眠，下一次 poll 仍检查原单调时钟期限。
+                self.lock.release()
+                try:
+                    time.sleep(.003)
+                finally:
+                    self.lock.acquire()
                 continue
             if reply.get("error"):
                 raise ValueError(reply["error"])
             if reply.get("meta") != meta:
                 raise ValueError("wrong_request")
+            # 等待期间即使没有桌面轮询，仍须按同一墙钟裁决暂存和重建期限。
+            if self.localize_only and not self.recording:
+                self.tick()
+                if self.key != key or self.last_seq != seq:
+                    return None
+            if self.localize_only and self.stage == "VERIFY":
+                self.stage = previous  # 未被取消或超时，仍按等待前的轨迹状态处理此帧。
+            self.corner_ms = (time.perf_counter() - started) * 1000.
+            self.inference_ms = getattr(self.worker, "inference_ms", None)
             source = self.selection
+            rec = self.recovery
             if self.localize_only:
-                source = predicted_box_source(source, self.geometry.get("position"), self.camera,
+                source = predicted_box_source(source, rec.anchor or self.geometry.get("position"), self.camera,
                                               self.locator.R1, T_WC)
-            item = _reidentify(source, reply["candidates"])
-            original = _provided_corners(item, left.shape[:2], self.cfg)
+            can_find = rec is not None and rec.anchor is not None and self.stable_id is not None
+            item = _reidentify(source, reply["candidates"], allow_missing=can_find)
+            if item is None:
+                return self._miss(left, seq, t, "missing")
+            try:
+                original = _provided_corners(item, left.shape[:2], self.cfg)
+                if self.localize_only:
+                    q, details = self.history.measure(
+                        left, original, t, locked=self.locator.position.anchor is not None,
+                        identified=self.stable_id is not None and self.boundary == "frame_outer")
+            except ValueError as exc:
+                if can_find and str(exc) == "clipped":
+                    return self._miss(left, seq, t, "clipped")
+                raise
             if self.localize_only:
                 from .stereo import match_window
-                q, details = self.history.measure(left, original, t, locked=self.locator.position.anchor is not None)
                 disparities = match_window(left, right, q, self.cfg, self.camera)
             else:
                 q, details = original, dict(refined_edges=0)
                 disparities = _match(left, right, q, self.cfg)
-            if sum(d is not None for d in disparities) < 3:
-                raise ValueError("few_matches")
+            few = sum(d is not None for d in disparities) < 3
+            if rec is not None and rec.anchor is not None and (few or rec.misses):
+                rec.check_measurement(self.camera, self.locator.R1, T_WC, q, disparities)
+                # 漏检时插件可能仍沿用原框。暂存和重新积累都须有可验证的当帧外观。
+                if not rec.check_appearance(self.history.previous):
+                    return self._miss(left, seq, t, "weak_corner")
+            if few:
+                return self._miss(left, seq, t, "few_matches")
             self.selection = item
             return dict(idx=0, boundary=self.boundary, score=item.get("score"),
                         polygon=original.tolist(), quad=q.tolist(), disp=disparities, **details)
@@ -503,6 +627,7 @@ class WindowSession:
         if self.localize_only:
             # 纯定位已由定位器逐项检查 position_min_m，不套用交接演练的 1 m 门限。
             position = self.geometry["position"]
+            self.recovery.record(position, self.history.previous, self.received)
             self.stage = "POSITIONED" if position["ready"] else "LOCATING"
             self.reason = position["reason"]
             return
@@ -524,25 +649,45 @@ class WindowSession:
             self.reason = ("已接管，巡检组继续提供四角" if self.continuous_corners
                            else "已接管，巡检组检测已退出")
 
-    def push(self, left, right, seq, t_cap, *, checkpoint=("台架", 0), T_WC=None, status=None):
+    def push(self, left, right, seq, t_cap, *, checkpoint=("台架", 0), T_WC=None, status=None,
+             exposure=None):
         """输入同一标定的校正双目。离线给采集时刻 T_WC，图传给机载 status。"""
         with self.lock:
             started = time.perf_counter()
-            fr = WindowFrame(t=t_cap, camera=self.camera)
             self.tick()
+            self.corner_ms = self.inference_ms = None
+            self.timing = {}
+            fr = WindowFrame(t=t_cap, camera=self.camera)
             try:
                 if self.stage not in ("FAULT", "DONE"):
-                    self._frame(fr, left, right, seq, t_cap, checkpoint, T_WC, status)
+                    self._frame(fr, left, right, seq, t_cap, checkpoint, T_WC, status, exposure)
             except (ValueError, TypeError, KeyError, RuntimeError, OSError, OverflowError) as exc:
                 self._stop(str(exc)[:160])
                 # 仅保留本次复核的误差用于诊断，不保留失效坐标。
                 self.anchor_check = fr.dbg.get("window", {}).get("anchor_check")
+                if self.localize_only and "window" in fr.dbg:
+                    fr.dbg["window"] = dict(stage=self.reason, approach_allowed=False,
+                                            anchor_check=self.anchor_check)
                 fr.cands, fr.track_key = [], ""
             fr.stage = self.stage.lower()
             fr.t_ms["total"] = (time.perf_counter() - started) * 1000
-            return fr
+            if self.localize_only and self.last_seq == seq and self.stage not in ("DONE", "PAUSED"):
+                queue = self.timing.get("queue_ms")
+                age = None if queue is None else queue + fr.t_ms["total"]
+                self.result_wall = self.clock()
+                self.timing.update(process_ms=fr.t_ms["total"], inference_ms=self.inference_ms,
+                                   result_age_ms=age)
+                if age is not None and age > 1000 * self.cfg.lost_timeout and self.geometry:
+                    self._stop("expired_result", "FAULT")
+                    fr.stage, fr.cands, fr.track_key, fr.dbg = "fault", [], "", {}
+                position = self.geometry.get("position")
+                offset = self.preview.update(position, self.timing)
+                if position and offset is not None:
+                    position["preview_offset_world_m"] = offset
+            # 纯定位的调用方可以自由整理诊断，不得通过返回对象修改标定或下一帧历史。
+            return deepcopy(fr) if self.localize_only else fr
 
-    def _frame(self, fr, left, right, seq, t, checkpoint, T_WC, status):
+    def _frame(self, fr, left, right, seq, t, checkpoint, T_WC, status, exposure):
         if (type(seq) is not int or seq < 0 or type(t) not in (int, float) or not math.isfinite(t)
                 or t < 0 or (self.last_seq is not None and (seq <= self.last_seq or t <= self.last_t))):
             self._stop("non_monotonic_capture", "FAULT")
@@ -554,6 +699,18 @@ class WindowSession:
             return
         old = self.last_t
         self.last_seq, self.last_t, self.received = seq, t, self.clock()
+        if self.poses is not None or exposure is not None:
+            try:
+                if (self.poses is None or T_WC is not None or not isinstance(exposure, dict)
+                        or "t_right" not in exposure):
+                    raise ValueError("missing_or_mixed_exposure")
+                if exposure.get("calib_id", self.calib_id) != self.calib_id:
+                    raise ValueError("calibration_changed")
+                T_WC, self.timing = self.poses.at(t, t_right=exposure["t_right"],
+                                                  t_process=exposure.get("t_process"))
+            except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                self._stop(str(exc)[:160], "FAULT")
+                return
         if not self.committed and checkpoint != self.checkpoint:
             if self.stage != "PATROL":
                 self._stop("checkpoint_changed", "FAULT")
@@ -584,6 +741,16 @@ class WindowSession:
             if t - last > self.cfg.lost_timeout:
                 raise ValueError("geometry_timeout")
         if self.continuous_corners:
+            if self.localize_only:
+                T_WC = checked_pose(T_WC)
+                rec = self.recovery
+                rec.check_time(t)
+                if rec.misses and not rec.rebuilding and rec.elapsed > self.cfg.unverified_s + 1e-9:
+                    self._begin_rebuild("unverified_timeout")
+                if rec.anchor is not None:
+                    delta = T_WC[:3, 3] - rec.anchor["center_world_m"]
+                    if delta @ rec.anchor["normal_world"] < self.cfg.position_min_m - 1e-9:
+                        raise ValueError("below_position_min")
             candidate = self._current_corners(left, right, seq, t, T_WC)
             if candidate is None:
                 return

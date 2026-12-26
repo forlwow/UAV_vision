@@ -13,12 +13,14 @@ def main():
              "vb09/perception/ring/__init__.py", "vb09/perception/ring/frame.py"]
     files.extend("vb09/perception/window/%s.py" % module
                  for module in ("__init__", "config", "contract", "edges", "multiview", "locate", "plugin", "wire",
-                                "session", "tracker", "plan", "temporal", "stereo"))
+                                "session", "tracker", "plan", "temporal", "stereo", "pose", "recovery"))
     with ZipFile(out, "w", ZIP_DEFLATED) as z:
         for name in ("check.py", "pair.py", "provider.py", "handoff.py", "test_handoff.py",
                      "stage.py", "example_stage.py", "test_stage.py", "desk.py", "desk.html",
                      "test_desk.py", "run_session.py", "test_session.py", "test_position.py", "test_temporal.py",
-                     "test_stereo.py", "window_plan.json", "window_params.json",
+                     "test_stereo.py", "test_supplement.py", "test_reacquire.py", "test_pose.py",
+                     "test_plugin_corners.py",
+                     "window_plan.json", "window_params.json",
                      "window_plan_near.json", "APPROACH.md", "README.md"):
             z.write(HERE / name, "window_observation/" + name)
         for name in files:

@@ -31,6 +31,19 @@ def _peak(src, dst, x, y, rx, ry, limit, reverse=False):
     return i + .5 * (nxt - prev) / max(2 * peak - prev - nxt, 1e-9)
 
 
+def _patch_disparity(a, b, x, y, rx, ry, limit, cfg, *, lk=None):
+    """同行双向唯一峰。直接补角时还要求独立二维光流指向同一处。"""
+    d = _peak(a, b, x, y, rx, ry, limit)
+    if d is None or d < cfg.min_disp_px:
+        return None
+    if lk is not None and abs(d - lk) > min(cfg.disparity_sigma_px, cfg.max_disp_residual_px):
+        return None
+    back = _peak(b, a, x - round(d), y, rx, ry, limit, reverse=True)
+    if back is None or abs(d - back) > min(.35, cfg.max_fb_px):
+        return None
+    return .5 * (d + back)
+
+
 def _edge_disparity(a, b, start, end, ratio, rx, ry, limit, cfg):
     """只从此角附近同一侧框条取证。平面逆深度沿像素直线线性变化。"""
     votes, seen = [], set()
@@ -39,14 +52,11 @@ def _edge_disparity(a, b, start, end, ratio, rx, ry, limit, cfg):
         if (x, y) in seen:
             continue
         seen.add((x, y))
-        d = _peak(a, b, x, y, rx, ry, limit)
-        if d is None or d < cfg.min_disp_px:
-            continue
-        back = _peak(b, a, x - round(d), y, rx, ry, limit, reverse=True)
-        if back is None or abs(d - back) > min(.35, cfg.max_fb_px):
+        d = _patch_disparity(a, b, x, y, rx, ry, limit, cfg)
+        if d is None:
             continue
         # ratio 为该竖边另一端与起点的逆深度之比。尺度完全来自本地左右图实测。
-        votes.append(.5 * (d + back) / (1. + t * (ratio - 1.)))
+        votes.append(d / (1. + t * (ratio - 1.)))
     if len(votes) < 3:
         return None
     d = float(np.median(votes))
@@ -83,10 +93,12 @@ def match_window(left, right, quad, cfg, camera):
     a, b = (cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) for img in (left, right))
     rx = min(15, max(3, int(min(sizes[::2]) / 4)))
     ry = min(8, max(2, int(min(sizes[1::2]) / 24)))
-    out, agreed = [], 0
+    out, agreed, missing = [], 0, []
     for i, j in enumerate((3, 2, 1, 0)):
         d = _edge_disparity(a, b, q[i], q[j], z[i] / z[j], rx, ry, limit, cfg)
-        if d is not None and lk[i] is not None:
+        if d is None and lk[i] is not None:
+            missing.append(i)
+        elif d is not None and lk[i] is not None:
             gap = abs(d - lk[i])
             if gap <= cfg.disparity_sigma_px:
                 # 一致时以角点实测为主，减轻沿边取样对远处细框的偏差。
@@ -96,4 +108,14 @@ def match_window(left, right, quad, cfg, camera):
             elif gap > 1.5 * cfg.max_disp_residual_px:
                 d = None
         out.append(d)
-    return out if agreed >= 2 else [None] * 4
+    if agreed < 2:
+        return [None] * 4
+    # 仅在两角通过互检、仍凑不齐三个角时检查交点。已有或相互冲突的测量均不覆盖。
+    radius = min(12, int(min(sizes) // 4))
+    if sum(d is not None for d in out) < 3 and radius >= 5:
+        for i in missing:
+            x, y = np.rint(q[i]).astype(int)
+            d = _patch_disparity(a, b, x, y, radius, radius, limit, cfg, lk=lk[i])
+            if d is not None and cfg.min_disp_px <= d <= q[i, 0]:
+                out[i] = .5 * (lk[i] + d)
+    return out

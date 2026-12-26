@@ -20,6 +20,7 @@ else:
     from stage import StageWorker
 from vb09.perception.window.config import WindowConfig
 from vb09.perception.window.plan import WindowPlan
+from vb09.perception.window.pose import ExposurePoses
 from vb09.perception.window.session import WindowSession
 
 
@@ -45,7 +46,7 @@ def example_pair(z, *, camera_x=0., half=.6, offset=.9):
     return images[0], images[1], pose
 
 
-def _manifest(path):
+def _manifest(path, cfg=None):
     with path.open(encoding="utf-8") as f:
         data = json.load(f)
     c, frames = data["camera"], data["frames"]
@@ -58,6 +59,14 @@ def _manifest(path):
             or R.shape != (3, 3) or not np.allclose(R.T @ R, np.eye(3)) or np.linalg.det(R) < 0):
         raise ValueError("需要水平校正双目、相同主点、fx=fy、米制基线和有效 R1")
     rig = SimpleNamespace(size=(w, h), f=f, cx=cx, cy=cy, B=B, R1=R)
+    if "pose_samples" in data:
+        if cfg is None:
+            raise ValueError("机体位姿时间序列只用于 --localize-only")
+        if any("T_WC" in row for row in frames):
+            raise ValueError("请只提供 pose_samples 或逐帧 T_WC 中的一种")
+        rig.poses = ExposurePoses(data["pose_samples"], c.get("T_BC"), cfg)
+    elif any(set(row).intersection(("t_right", "t_process", "calib_id")) for row in frames):
+        raise ValueError("逐帧曝光诊断须提供 pose_samples 和 T_BC")
     return rig, frames
 
 
@@ -76,7 +85,9 @@ def _replay(session, manifest, frames, clock):
             raise ValueError("无法读取第 %d 对图" % (i + 1))
         pose = np.asarray(row["T_WC"], float) if row.get("T_WC") is not None else None
         point = (row.get("waypoint_id", "回放"), row.get("sector_index", 0))
-        session.push(left, right, row.get("seq", i), row["t_cap"], checkpoint=point, T_WC=pose)
+        exposure = {key: row[key] for key in ("t_right", "t_process", "calib_id") if key in row}
+        session.push(left, right, row.get("seq", i), row["t_cap"], checkpoint=point, T_WC=pose,
+                     exposure=exposure or None)
         while session.poll_recording():
             time.sleep(.01)
         yield session.snapshot()
@@ -154,12 +165,16 @@ def main():
            f" · 首次视差角 ≥{cfg.min_parallax_deg:g}° · 不交接、不控制飞机")
           if args.localize_only else plan.summary(), flush=True)
     print("四角来源", "巡检组逐帧提供" if args.window_corners else "选窗后本地光流跟踪", flush=True)
-    rig, frames = _manifest(args.manifest) if args.manifest else (example_rig(), None)
+    try:
+        rig, frames = (_manifest(args.manifest, cfg if args.localize_only else None)
+                       if args.manifest else (example_rig(), None))
+    except (ValueError, TypeError, KeyError, OSError) as exc:
+        parser.error("回放清单无效，%s" % exc)
     worker = StageWorker(args.window_stage or HERE / "example_stage.py", timeout_s=5. if args.auto_demo else 2.)
     replay_clock = [0.]
     recording = bool(args.manifest or args.auto_demo)
     session = WindowSession(rig, cfg, worker, recording=recording, plan=None if args.localize_only else plan,
-                            localize_only=args.localize_only,
+                            localize_only=args.localize_only, poses=getattr(rig, "poses", None),
                             continuous_corners=args.window_corners,
                             clock=(lambda: replay_clock[0]) if recording else time.monotonic)
     try:
@@ -187,6 +202,8 @@ def main():
                 last = stage
             if stage == "DONE":
                 return 0
+            if stage == "FAULT":
+                return 1
             if args.auto_demo:
                 if stage == "SELECT" or "handoff" in state["actions"]:
                     token = {k: state[k] for k in ("task_id", "attempt_id", "seq", "stage")}
@@ -195,7 +212,7 @@ def main():
                     else:
                         print("合成演练模拟人工确认，等待新帧", flush=True)
                         session.action(dict(token, action="handoff", ready_key=state["handoff"]["ready_key"]))
-                if stage in ("HOLD", "FAULT") or time.monotonic() > end:
+                if stage == "HOLD" or time.monotonic() > end:
                     return 1
                 if args.localize_only and stage == "POSITIONED":
                     print(json.dumps(state["geometry"]["position"], allow_nan=False), flush=True)

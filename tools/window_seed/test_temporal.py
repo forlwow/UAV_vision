@@ -96,7 +96,17 @@ class TemporalTest(unittest.TestCase):
                     return items
                 session.worker.post = alter
                 stamp = {"stale": 10.9, "gap": 12.}.get(fault)
-                self.assert_revoked(session, self.feed(session, 10, fault=fault, stamp=stamp))
+                state = self.feed(session, 10, fault=fault, stamp=stamp)
+                self.assertFalse(state["geometry"] or state["candidates"])
+                if fault in ("missing", "no_left"):
+                    self.assertEqual(state["stage"], "REACQUIRING")
+                    self.assertIsNone(session.locator.position.anchor)
+                    self.assertFalse(session.locator.position.views)
+                elif fault == "no_right":
+                    self.assertEqual(state["stage"], "UNVERIFIED")
+                    self.assertIsNotNone(session.locator.position.anchor)
+                else:
+                    self.assert_revoked(session, state)
 
     def test_camera_motion_requires_matching_id_to_predict_region(self):
         for ids in (True, False):

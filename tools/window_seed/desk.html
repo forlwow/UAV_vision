@@ -92,6 +92,8 @@ dd {text-align:right;margin:0;overflow-wrap:anywhere}
         <dt>观测下限 / 安全距离</dt><dd id="limits">—</dd>
         <dt>最小垂距</dt><dd id="nearest">—</dd>
         <dt>安全距离检查</dt><dd id="safety">—</dd>
+        <dt>定位编号 / 恢复</dt><dd id="anchorSerial">—</dd>
+        <dt>缺测帧 / 间隔</dt><dd id="missed">—</dd>
         <dt>固定窗心 (m)</dt><dd id="anchorCenter">—</dd>
         <dt>固定单位法向</dt><dd id="anchorNormal">—</dd>
         <dt>宽 × 高 (m)</dt><dd id="dimensions">—</dd>
@@ -104,6 +106,18 @@ dd {text-align:right;margin:0;overflow-wrap:anywhere}
         <dt>固定框四角误差 (px)</dt><dd id="anchorCorners">—</dd>
         <dt>固定框视差最大误差</dt><dd id="anchorDisp">—</dd>
       </dl>
+      <h2>当帧实测与固定窗位的差值</h2>
+      <dl>
+        <dt>面内 / 垂距差</dt><dd id="relative">—</dd>
+        <dt>法向夹角</dt><dd id="normalDelta">—</dd>
+        <dt>左 / 右留白 (px)</dt><dd id="margins">—</dd>
+        <dt>左右时差 / 位姿配对 (ms)</dt><dd id="sync">—</dd>
+        <dt>排队 / 推理 / 总处理 (ms)</dt><dd id="latency">—</dd>
+        <dt>结果年龄 (ms)</dt><dd id="age">—</dd>
+        <dt>定高 / 里程计位移差</dt><dd id="health">—</dd>
+        <dt>修正试算 (cm)</dt><dd id="preview">—</dd>
+      </dl>
+      <p class="muted">试算不改变固定窗位，也不下发控制。缺少同步数据时显示「—」。</p>
       <p class="muted">绿色虚线为拟合窗框在当前左目的投影。σ 只计图像误差，未计定位和标定偏差。</p>
       </div>
       <div id="handoffInfo">
@@ -147,6 +161,7 @@ dd {text-align:right;margin:0;overflow-wrap:anywhere}
   const scene = $('scene');
   const commands = Array.from(document.querySelectorAll('[data-action]'));
   const stages = {PATROL:'巡逻搜索', SELECT:'巡检组选窗', VERIFY:'同窗接管校验', LOCAL:'本地跟踪',
+    UNVERIFIED:'等待新双目复核 · 无有效窗位', REACQUIRING:'正在找回原窗 · 无有效窗位',
     LOCATING:'多帧定位中', POSITIONED:'已定窗 · 持续复核', REFINE:'3–5 m 连续精估', OBSERVE:'持续观测', HOLD:'等待复核', PAUSED:'已暂停', DONE:'已结束', FAULT:'任务中断'};
   const patrol = {SCAN:'搜索中',WAIT:'等待交接',HANDOFF:'已移交',RESUME:'等待下一观察档',STOP:'已停止'};
   const boundaries = {glass:'玻璃可见区域',frame_outer:'窗框外沿'};
@@ -264,6 +279,14 @@ dd {text-align:right;margin:0;overflow-wrap:anywhere}
     }
     put('stage',state.continuous_corners && state.stage==='LOCAL' ? '连续四角复核' : stages[state.stage] || state.stage);
     const reasons = {collecting:'等待同一窗格的连续观测', low_parallax:'视角变化不足，仅显示候选',
+      awaiting_corners:'等待本帧四角',missing:'未检测到所选窗格',clipped:'所选窗格接近画面边界',
+      unverified_timeout:'暂存已超时，重新积累观测',reacquire_timeout:'找回超时，请重新选择',
+      reacquire_needs_id:'缺少稳定编号，请重新选择',appearance_changed:'外观与原窗冲突',
+      weak_corner:'角点纹理不足',anchor_projection_changed:'角点偏离固定窗框',anchor_disparity_changed:'视差与固定窗框冲突',
+      pose_reset:'位姿已重置',pose_invalid:'位姿无效',world_changed:'坐标系已改变',calibration_changed:'相机标定已改变',
+      pose_jump:'运动量突变',px4_invalid:'PX4 局部定位无效',odometry_disagreement:'两路里程计位移不一致',
+      pose_gap:'位姿采集断流',pose_unsynced:'曝光与位姿未对齐',stereo_unsynced:'双目曝光时差过大',
+      pose_unbracketed:'位姿未覆盖曝光时刻',clock_mismatch:'处理时钟异常',expired_result:'当前结果已过期',
       uncertain:'联合解不确定度偏高，仅显示候选',ready:'已记录固定窗心和法向，持续复核',
       reconfirmed:'新观测与固定位置一致',below_position_min:'垂距低于定位下限，已撤销本轮',
       no_pose:'缺少采集时刻的有效位姿', reprojection_conflict:'多帧重投影冲突，已撤销本轮',
@@ -283,10 +306,27 @@ dd {text-align:right;margin:0;overflow-wrap:anywhere}
     $('positionInfo').hidden = !state.localize_only;
     $('handoffInfo').hidden = !!state.localize_only;
     const observation = state.candidates?.[0], check = state.anchor_check;
-    put('cornerSource', !observation?.quad ? null : observation.temporal ? '本帧检测 + 帧间光流' :
+    const method = {flow_edges:'光流引导 · 重测四边',feature_edges:'角点引导 · 重测四边'}[observation?.corner_source];
+    put('cornerSource', !observation?.quad ? null : method ? method+' ('+observation.corner_max_correction_px.toFixed(1)+' px)' :
+      observation.temporal ? '本帧检测 + 帧间光流' :
       observation.refined_edges ? '本帧直边细化' : '本帧检测');
     put('anchorCorners',check?.corner_errors_px?.map(n => n.toFixed(2)).join(' / '));
     put('anchorDisp',check?.max_disp_error_px == null ? null : check.max_disp_error_px.toFixed(2)+' px');
+    const rec = state.recovery, time = state.timing, rel = fit?.relative;
+    const number = n => Number.isFinite(n) ? n.toFixed(1) : '—';
+    const event = {rebuilt:'重新定窗',reconfirmed:'已复核原窗位'}[rec?.event];
+    put('anchorSerial',rec?.anchor_id != null ? '#'+rec.anchor_id+(event ? ' · '+event : '') :
+      rec?.rebuilding ? '重新积累观测' : null);
+    put('missed',rec ? rec.missed_frames+' 帧 / '+rec.elapsed_s.toFixed(2)+' s' : null);
+    put('relative',rel ? fmt(rel.tangent_m)+' / '+fmt(rel.plane_delta_m) : null);
+    put('normalDelta',rel ? rel.normal_delta_deg.toFixed(2)+'°' : null);
+    put('margins',[fit?.left_margin_px,fit?.right_margin_px].map(number).join(' / '));
+    put('sync',[time?.stereo_skew_ms,time?.nearest_pose_ms].map(number).join(' / '));
+    put('latency',[time?.queue_ms,time?.inference_ms,time?.process_ms].map(number).join(' / '));
+    put('age',number(time?.result_age_ms));
+    const height = time?.height_valid == null ? '—' : time.height_valid ? '正常' : '失效';
+    put('health',height+' / '+fmt(time?.odom_delta_m));
+    put('preview',vec(fit?.preview_offset_world_m?.map(x => x*100)));
     put('anchorCenter',vec(fit?.anchor?.center_world_m));
     put('anchorNormal',vec(fit?.anchor?.normal_world));
     put('dimensions',fit ? fit.width_m.toFixed(2)+' × '+fit.height_m.toFixed(2) : null);
