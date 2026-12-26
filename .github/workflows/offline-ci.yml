@@ -90,6 +90,14 @@ jobs:
           python tools/reddot_track_sim.py
           python tools/reddot_normal_sim.py
 
+      - name: Single-window observation and recovery
+        if: matrix.suite == 'fast'
+        run: |
+          python -m unittest discover -s tools/window_seed -p 'test_*.py'
+          python tools/window_tracker_test.py
+          python tools/window_seed/check.py --dry-run
+          python tools/window_seed/pack.py
+
       - name: Red dot missions with ROS stubs
         if: matrix.suite == 'simulation'
         run: python -u tools/reddot_mission_test.py --strict
