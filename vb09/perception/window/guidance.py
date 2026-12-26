@@ -10,6 +10,9 @@ from math import atan2, cos, degrees, radians, sin, sqrt
 import numpy as np
 
 
+_LOCK_MAX_AGE_S = 2.
+
+
 def _number(x, default=None):
     if isinstance(x, (float, int, np.floating, np.integer)) and not isinstance(x, bool):
         if np.isfinite(x):
@@ -50,7 +53,8 @@ def _limit(v, bound):
 class WindowGuidance:
     """粗方向只用于取景，精定位后才消除到目标垂距的最后一段误差。"""
 
-    def __init__(self, target_m=4., safety_m=3., brake_mps2=1.45, *, geometry=None, arrival_tol_m=.05):
+    def __init__(self, target_m=4., safety_m=3., brake_mps2=1.45, *, geometry=None, arrival_tol_m=.05,
+                 hover=None):
         from .config import WindowConfig
         self.cfg = geometry or WindowConfig()
         if not (0. < safety_m < target_m < 100.) or not 0. < brake_mps2 <= 2.5:
@@ -70,13 +74,21 @@ class WindowGuidance:
         self.probe = None
         self.settled = 0
         self.docked = False
+        self.hover = hover
+
+    def _reset_views(self, keep_lock=False):
+        self.settled = 0
+        self.headings.clear()
+        self.ranges.clear()
+        self.probe = None
+        if not keep_lock:
+            self.lock = None
 
     def _stop(self, reason, reset=False):
-        self.settled = 0
         if reset:
-            self.headings.clear()
-            self.ranges.clear()
-            self.lock = self.probe = None
+            self._reset_views()
+        else:
+            self.settled = 0
         return dict(stage="hold", reason=reason, v=[0., 0., 0.], yaw_rate=0., arrived=False)
 
     def _direction(self, t, bearing, angle):
@@ -113,12 +125,12 @@ class WindowGuidance:
         new = valid and obs.get("precise") and parallax >= self.cfg.min_parallax_deg
         if self.lock is not None:
             stamp, c, n = self.lock
-            if (t - stamp <= 2. + 1.e-9 and valid and np.linalg.norm(c - center) <= .15
+            if (t - stamp <= _LOCK_MAX_AGE_S + 1.e-9 and valid and np.linalg.norm(c - center) <= .15
                     and n @ normal >= cos(radians(3.))):
                 center = c * .6 + center * .4
                 normal = _vec(n * .6 + normal * .4, True)
                 new = True
-            elif t - stamp > 2. + 1.e-9:
+            elif t - stamp > _LOCK_MAX_AGE_S + 1.e-9:
                 self.lock = None
             elif valid:
                 # 新拟合即使单独合格，也不能在已有锁定冲突时换窗。
@@ -150,10 +162,12 @@ class WindowGuidance:
         ray = _vec(obs.get("ray"), True)
         if self.start is None:
             self.start = p.copy()
-        if not obs.get("seen") or ray is None or abs(ray[1]) > .7:
-            return self._stop("missing_target", self.last_seen is None or t - self.last_seen > .65)
         if self.last_seen is not None and t - self.last_seen > .65:
-            self._stop("reacquire", True)
+            # 只保留尚未过期的同窗参照。恢复后仍须用新图验证，不能据旧锁运动。
+            self._reset_views(keep_lock=self.docked and self.hover is not None
+                              and self.lock is not None and t - self.lock[0] <= _LOCK_MAX_AGE_S + 1.e-9)
+        if not obs.get("seen") or ray is None or abs(ray[1]) > .7:
+            return self._stop("missing_target")
         self.last_seen = t
         bearing = _yaw(ray)
         look, across = _axes(bearing)
@@ -202,7 +216,7 @@ class WindowGuidance:
         maintain = False
         if not fine and self.lock is not None:
             stamp, c, n = self.lock
-            if t - stamp > 2. + 1.e-9:
+            if t - stamp > _LOCK_MAX_AGE_S + 1.e-9:
                 self.lock = None
             elif self.docked or abs(-(c - p) @ n - self.target) <= .65:
                 if z is None or not 0. < z < 30.:
@@ -252,6 +266,8 @@ class WindowGuidance:
         reserve = lower - self.safety - closing*dt - closing**2 / (2.*self.brake)
         if reserve <= .05:
             return self._stop("braking_margin")
+        if self.docked and self.hover is not None and (not fine or z is None):
+            return self._stop("await_verification")
 
         lateral = float(delta @ right)
         up = float(ray[1] * distance)
@@ -298,6 +314,9 @@ class WindowGuidance:
         # 新速度本身也必须留出一个周期和刹停的余量。
         worst = max(0., float(-desired @ normal)) + np.linalg.norm(desired) * sin(alpha)
         max_close = self.brake * (sqrt(dt*dt + 2.*(lower - self.safety - .05)/self.brake) - dt)
+        if self.docked and self.hover is not None:
+            return self.hover.step(t, (err, lateral, up, turn), forward, right,
+                                   max_close / (1. + sin(alpha)), self.settled >= 3)
         if worst > max_close:
             desired *= max_close / worst
         velocity = _limit(v + _limit(desired - v, 2.5 * dt), 1.3)

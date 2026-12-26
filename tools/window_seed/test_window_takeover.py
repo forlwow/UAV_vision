@@ -391,6 +391,182 @@ class TakeoverTest(unittest.TestCase):
         self.stopped(state)
         self.assertFalse(state["command"]["arrived"])
 
+    def test_rejected_observation_breaks_arrival_streak(self):
+        for bad, reason in ((dict(z=31.), "invalid_depth"),
+                            (dict(box_ray=[0., 0., 0.]), "invalid_exposure")):
+            with self.subTest(reason=reason):
+                self.new_trial()
+                self.start()
+                self.pos_z = 4.
+                for _ in range(2):
+                    self.assertEqual(self.step()["stage"], "APPROACH")
+                self.overrides = bad
+                rejected = self.step()
+                self.stopped(rejected)
+                self.assertEqual(rejected["reason"], reason)
+                self.overrides = {}
+                for _ in range(2):
+                    self.assertEqual(self.step()["stage"], "APPROACH")
+                self.assertEqual(self.step()["stage"], "DOCKED")
+
+    def dock(self):
+        self.start()
+        self.pos_z = 4.
+        for _ in range(4):
+            state = self.step()
+        self.assertEqual(state["stage"], "DOCKED")
+        self.stopped(state)
+
+    def test_hover_deadband_start_stop_and_sign_change(self):
+        self.dock()
+        for offset in (.038, -.03, .039, .07, .01):
+            self.pos_z = 4. - offset
+            self.stopped(self.step())
+        self.pos_z = 3.91
+        self.stopped(self.step())
+        for _ in range(3):
+            state = self.step()
+        self.assertEqual(state["stage"], "DOCKED")
+        self.assertEqual(state["reason"], "hover_correct")
+        self.assertFalse(state["command"]["arrived"])
+        self.assertGreater(state["command"]["v"][2], 0.)
+        self.pos_z = 3.97
+        self.assertGreater(self.step()["command"]["v"][2], 0.)
+        self.pos_z = 3.985
+        self.stopped(self.step())
+        self.pos_z = 4.12
+        for _ in range(5):
+            state = self.step()
+        self.assertLess(state["command"]["v"][2], 0.)
+        self.pos_z = 3.9
+        self.stopped(self.step())
+
+    def test_hover_corrects_axes_independently_and_respects_global_limits(self):
+        self.new_trial(max_speed_mps=.05, max_yaw_dps=1.)
+        self.dock()
+        for _ in range(6):
+            state = self.step(p=[-.09, .08, 4.], yaw=3.)
+        cmd = state["command"]
+        self.assertEqual(cmd["hover_axes"], [False, True, True, True])
+        self.assertGreater(cmd["v"][0], 0.)
+        self.assertLess(cmd["v"][1], 0.)
+        self.assertEqual(cmd["v"][2], 0.)
+        self.assertAlmostEqual(np.linalg.norm(cmd["v"]), .05)
+        self.assertEqual(cmd["yaw_rate"], -1.)
+        self.stopped(self.step())
+
+    def test_hover_drops_stale_frames_and_honours_takeover(self):
+        self.dock()
+        self.overrides = dict(precise=False, parallax=.1)
+        self.pos_z = 3.89
+        for _ in range(4):
+            state = self.step()
+        self.assertEqual(state["reason"], "hover_correct")
+        self.assertAlmostEqual(np.linalg.norm(state["command"]["v"]), .10)
+        for _ in range(3):
+            state = self.step(delay=.8)
+            self.stopped(state)
+            self.assertFalse(state["command"]["arrived"])
+        self.stopped(self.step())
+        for _ in range(3):
+            state = self.step()
+        self.assertEqual(state["reason"], "hover_correct")
+        self.stopped(self.step("M"))
+        for _ in range(4):
+            state = self.step("K")
+            self.assertEqual(state["stage"], "MANUAL")
+            self.stopped(state)
+
+    def test_hover_cannot_renew_expired_lock_on_low_parallax(self):
+        self.dock()
+        self.pos_z = 3.9
+        self.overrides = dict(center=None, normal=None, precise=False)
+        for _ in range(11):
+            self.stopped(self.step())
+        self.overrides = dict(precise=False, parallax=.1)
+        for _ in range(3):
+            self.stopped(self.step())
+        self.assertIsNone(self.trial.mission.control.control.lock)
+        self.overrides.clear()
+        self.stopped(self.step())
+        self.assertEqual(self.step()["reason"], "hover_correct")
+
+    def test_hover_checks_braking_margin_before_waiting_for_fit(self):
+        self.dock()
+        self.pos_z = 4.45
+        self.overrides = dict(center=None, normal=None, precise=False)
+        state = self.step(v=[0., 0., .8])
+        self.assertEqual(state["reason"], "braking_margin")
+        self.assertEqual(state["stage"], "HOLD")
+        self.stopped(state)
+        self.overrides.clear()
+        for _ in range(3):
+            self.stopped(self.step())
+
+    def test_hover_cannot_fly_on_old_lock_or_coarse_ray(self):
+        self.dock()
+        self.pos_z = 3.905
+        for _ in range(3):
+            state = self.step()
+        self.assertEqual(state["reason"], "hover_correct")
+        for data in (dict(z=None), dict(center=None, normal=None, precise=False),
+                     dict(box_ray=[.35, 0., 1.])):
+            self.overrides = data
+            state = self.step()
+            self.stopped(state)
+            self.assertFalse(state["command"]["arrived"])
+        state = self.step(reset=True)
+        self.assertEqual(state["stage"], "HOLD")
+        self.stopped(state)
+        self.stopped(self.step())
+
+    def test_hover_safety_fault_latches(self):
+        self.dock()
+        self.pos_z = 3.9
+        for _ in range(4):
+            state = self.step()
+        self.assertEqual(state["reason"], "hover_correct")
+        self.overrides = dict(z=2.9)
+        state = self.step()
+        self.assertEqual(state["reason"], "short_range")
+        self.assertEqual(state["stage"], "HOLD")
+        self.stopped(state)
+        self.overrides.clear()
+        self.stopped(self.step())
+
+    def test_one_minute_feedback_with_drift_and_delayed_observations(self):
+        # 小型确定性闭环。模拟观测与位姿，同一漂移同时改变机位和当帧窗位。
+        self.dock()
+        offset = np.zeros(4)
+        servo = np.zeros(4)
+        wind = np.array([.004, -.003, -.003, .045])
+        corrected = np.zeros(4, dtype=bool)
+        for i in range(300):
+            t = .2 * i
+            drift = t * np.array([-.002, .004, .001])
+            pose = offset[:3] + [0., 0., 4.] + drift
+            center = np.array([0., 0., 8.]) + drift
+            c, s = np.cos(np.radians(offset[3])), np.sin(np.radians(offset[3]))
+            rot = np.array([[c, 0., s], [0., -1., 0.], [-s, 0., c]])
+            ray = center - pose
+            self.overrides = dict(center=center.tolist(), z=float(ray @ rot[:, 2]),
+                                  box_ray=ray.tolist(), ray=ray.tolist(), optical=rot[:, 2].tolist(),
+                                  precise=False, parallax=.1)
+            lag = ([.2, .4, .2, .2, .4] * 3 + [.2, .4, .2, .2, .8])[i % 20]
+            state = self.step(delay=lag, p=pose.tolist(), v=servo[:3].tolist(),
+                              yaw=float(offset[3]), R=rot.tolist())
+            self.assertEqual(state["stage"], "DOCKED")
+            cmd = state["command"]
+            if state["source_seq"] is None:
+                self.stopped(state)
+            corrected |= np.abs([*cmd["v"], cmd["yaw_rate"]]) > 1.e-6
+            servo += .55 * (np.array([*cmd["v"], cmd["yaw_rate"]]) - servo)
+            offset += .2 * (wind + servo)
+            self.assertLess(np.max(np.abs(offset[:3])), .10)
+            self.assertLess(abs(offset[3]), 1.5)
+        self.assertTrue(corrected.all())
+        self.assertTrue(np.all(abs(60. * wind) > [.10, .10, .10, 1.5]))
+
 
 if __name__ == "__main__":
     unittest.main()

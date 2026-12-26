@@ -81,7 +81,7 @@ class GuidanceTest(unittest.TestCase):
                 self.assertFalse(g.step(fitted(i, **change))["arrived"], change)
 
     def test_geometry_margin_for_frame_depth(self):
-        # 估计侧保留 5 cm 余量，外部玻璃真值验收仍是每轴 10 cm。
+        # 基础引导估计侧保留 5 cm 余量，FPV 首次停车和外部真值评分另行检查。
         for d, expected in [(3.949, False), (3.951, True), (4.049, True), (4.051, False)]:
             g = WindowGuidance()
             for i in range(3):

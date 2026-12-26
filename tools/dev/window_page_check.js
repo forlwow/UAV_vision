@@ -49,13 +49,26 @@ async function check() {
       S.gate = {kind:"reddot"};
       await dotPost({mode:"none"});
     });
-    assert.equal(await $("#win-form label").count(), 30);
+    assert.equal(await $("#win-form label").count(), 35);
     assert.equal(await $("#win-form label:visible").count(), 6);
-    assert.equal(await $("#win-form details").count(), 5);
+    assert.equal(await $("#win-form details").count(), 6);
     assert.equal(await $("#win-form details[open]").count(), 0);
-    assert.equal(await $("#win-form label small:not(:empty)").count(), 30);
+    assert.equal(await $("#win-form label small:not(:empty)").count(), 35);
+    assert.equal(await $("#win-max_speed_mps").inputValue(), "0.8");
+    await $("#win-max_speed_mps").fill("1.2");
+    await $("#win-status.bad").waitFor();
+    assert.equal(await $("#win-save").isDisabled(), true);
+    await $("#win-max_speed_mps").fill("0.8");
+    await valid();
     assert.equal(await $("#win-settings #sv-go").count(), 0);
     await page.screenshot({path:path.join(out, "window-settings.png")});
+    const hover = $("#win-form summary").filter({hasText:"到位悬停"});
+    await hover.click();
+    await $("#win-hover_yaw_dps").scrollIntoViewIfNeeded();
+    await page.screenshot({path:path.join(out, "window-hover.png")});
+    await $("#win-hover_speed_mps").fill("0.07");
+    await valid();
+    await hover.click();
     await $("#win-target_m").fill("3.9");
     await $("#win-status.bad").waitFor();
     assert.equal(await $("#win-save").isDisabled(), true);
@@ -87,7 +100,8 @@ async function check() {
     assert.equal(data.target_m, 4.5);
     assert.equal(data.fit_frames, 16);
     assert.equal(data.mode, "visual");
-    assert.equal(Object.keys(data).length, 30);
+    assert.equal(Object.keys(data).length, 35);
+    assert.equal(data.hover_speed_mps, .07);
     assert.equal(data.arrival_tol_m, .02);
     execFileSync("python3", ["-B", "-c", "import sys; from vb09.perception.window.settings import WindowSettings; assert WindowSettings.load(sys.argv[1]).fit_frames == 16", filename], {cwd});
     assert.deepEqual(fs.readFileSync(await download("#win-log")), fs.readFileSync(log));
@@ -100,6 +114,7 @@ async function check() {
     await $("#win-file").setInputFiles(filename);
     await valid();
     assert.equal(await $("#win-fit_frames").inputValue(), "16");
+    assert.equal(await $("#win-hover_speed_mps").inputValue(), "0.07");
     await $("#win-file").setInputFiles({name:"bad.json",mimeType:"application/json",
       buffer: Buffer.from('{"target_m":1, "mode":"blind"}')});
     await $("#win-message").filter({hasText:"载入失败"}).waitFor();

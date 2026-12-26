@@ -7,6 +7,7 @@ import numpy as np
 from .guidance import _limit, _number, _vec
 from .guidance_boxes import _iou
 from .guidance_link import Approach, _stop
+from .hover import WindowHover
 
 
 def plane_distance(obs):
@@ -180,18 +181,23 @@ class WindowMission:
                 return _stop(self.reason)
             self.control = Approach(dry_run=True, switch_m=cfg.target_m, safety_m=cfg.safety_min_m,
                                     max_age_s=cfg.max_age_s, geometry=cfg.geometry(),
-                                    brake_mps2=cfg.brake_mps2, arrival_tol_m=cfg.arrival_tol_m)
+                                    brake_mps2=cfg.brake_mps2, arrival_tol_m=cfg.arrival_tol_m,
+                                    hover=WindowHover(cfg))
             self.stage = "APPROACH"
         delivered = [(frame["seq"], obs)] if measured else []
         cmd, _, _ = self.control.step(pose, delivered)
         self.reason = cmd["reason"]
         if self.control.invalid or self.reason in ("lock_conflict", "safety_distance", "short_range", "braking_margin"):
             return self.hold(self.reason)
-        if cmd["arrived"] or self.stage == "DOCKED":
+        if self.stage == "DOCKED":
+            # 到位后只允许新精解触发低速修正。缺帧、重新取景等分支不得驱动飞机。
+            if "hover_axes" in cmd:
+                return cmd
+            self.reason = "await_verification"
+            return _stop(self.reason)
+        if cmd["arrived"]:
             self.stage = "DOCKED"
-            if not cmd["arrived"]:
-                self.reason = "await_verification"
-            return dict(_stop(self.reason), stage="maintain", arrived=cmd["arrived"])
+            return dict(_stop(self.reason), stage="maintain", arrived=True)
         cmd["v"] = _limit(np.asarray(cmd["v"]), cfg.max_speed_mps).tolist()
         cmd["yaw_rate"] = float(np.clip(cmd["yaw_rate"], -cfg.max_yaw_dps, cfg.max_yaw_dps))
         return cmd

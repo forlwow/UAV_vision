@@ -18,7 +18,7 @@ class WindowSettings:
     target_m: float = _param(4., "常用", "停靠垂距", "从左目光心到窗面的垂直距离，到位后保持。", "m", 4., 29.)
     handoff_min_m: float = _param(7., "常用", "交接下限", "比此距离更近时禁止开始抵近。", "m", 4., 29.)
     handoff_max_m: float = _param(10., "常用", "交接上限", "比此距离更远时继续观测，等待进入交接区。", "m", 4., 29.)
-    max_speed_mps: float = _param(1.2, "常用", "速度上限", "限制抵近时的合速度，接近目标时仍会主动减速。", "m/s", .05, 1.3)
+    max_speed_mps: float = _param(.8, "常用", "速度上限", "限制抵近及悬停修正的合速度指令。越低，接管时需要的刹停距离通常越短。", "m/s", .05, .8)
     conf: float = _param(.01, "常用", "检测置信度", "过滤低分 YOLO 框。调高可减少误报，也可能漏掉远窗。", "", 0., 1.)
 
     weight: str = _param("", "巡检组插件", "模型权重", "填写地面电脑上的权重路径。留空沿用 GLASS_WEIGHT 或插件默认值。")
@@ -37,6 +37,12 @@ class WindowSettings:
     safety_min_m: float = _param(WindowConfig.safety_min_m, "引导与保护", "视觉保护距离", "在此距离之外预留制动余量。必须小于停靠垂距。", "m", 3., 29.)
     position_min_m: float = _param(WindowConfig.position_min_m, "引导与保护", "观测下限", "低于此垂距不再拟合窗面。下调此值不改变保护距离。", "m", .01, 29.)
     lost_timeout: float = _param(WindowConfig.lost_timeout, "引导与保护", "丢失时限", "同窗有效观测中断超过该时长就停止引导，须重选并重新确认。", "s", .01, 30.)
+
+    hover_depth_m: float = _param(.04, "到位悬停", "垂距死区", "估计垂距持续偏离停靠点超过此值才前后修正。减到一半时停止，不改变首次到位门限。", "m", .01, .10)
+    hover_offset_m: float = _param(.04, "到位悬停", "左右和高度死区", "横向和高度分别判断，超出才修正，回到一半时停止。调小更容易跟随噪声。", "m", .01, .10)
+    hover_yaw_deg: float = _param(.65, "到位悬停", "偏航死区", "相对窗面法向的偏航误差持续超出此角度才转向，回到一半时停止。", "°", .2, 1.5)
+    hover_speed_mps: float = _param(.10, "到位悬停", "悬停修正限速", "只限制到位后的合速度指令，同时受常用速度上限约束。缺少新观测时停止修正。", "m/s", .01, .20)
+    hover_yaw_dps: float = _param(2., "到位悬停", "悬停转速上限", "只限制到位后的偏航修正，同时受转向速度上限约束。", "°/s", .1, 5.)
 
     min_hits: int = _param(WindowConfig.min_hits, "多帧定窗", "最少视图数", "联合拟合所需的有效视图数，和巡逻命中数独立。", "帧", 2, 64)
     fit_frames: int = _param(WindowConfig.fit_frames, "多帧定窗", "拟合缓存", "最多保留的有效视图数。增大可在慢速横移时积累更多视差。", "帧", 2, 64)
