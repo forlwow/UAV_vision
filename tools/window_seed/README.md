@@ -4,6 +4,35 @@
 
 在解压后的 `window_observation` 或仓库 `tools/window_seed` 目录运行。需要 Python 3.8+、NumPy、OpenCV，本次在 Python 3.11 和 OpenCV 4.12 下验证。无需 ROS 或飞机。观察台仅监听本机 127.0.0.1。
 
+## 选窗后引导回放
+
+```bash
+python guidance_replay.py --dry-run --manifest selected.json --target-m 4 --safety-m 3
+```
+
+与下方纯定位入口分开。回放清单从操作者确认目标开始，调用方按曝光时间配准位姿并关联同一格窗。每帧输出一行 JSON，含 `observation`、`diagnostics` 和 `guidance`。后者给出局部速度 `v`（m/s）、向右为正的 `yaw_rate`（°/s）、`stage`、`reason` 和当帧 `arrived`。只做离线计算，始终 `published=false`。默认目标垂距 4 m，安全距离 3 m。两项通过此命令的参数配置，不读取纯定位的 `window_params.json`。适用边界见[方案](APPROACH.md#选窗后的离线引导实验)。
+
+若上游只给多个框，可单独调用 `vb09.perception.window.guidance_boxes.select_box(boxes, scores, aim_px=...)` 生成首帧准星附近的候选序号，供操作者确认。该试验用 960×540 竖窗，其他视场需重新验证。后续只传 `projected_box=...`（由已确认窗和曝光位姿预测的当前左框），按预测宽高、重叠和置信度筛选。无解或歧义返回 `None`，不得自动重新按准星选窗。已经提供可靠同窗编号和四角时可直接组装清单。回放程序不替调用方建立目标身份。
+
+下例只展示一帧的数据形状，路径和数值需换成实录。缺四角时省略 `quad`，同窗丢失时同时省略 `box`，保留时间、位姿与图像。不得用上一帧补观测。
+
+```json
+{
+  "camera": {"size":[960,540],"fx":839,"fy":839,"cx":450,"cy":259,"baseline":0.061,"doffs":0},
+  "period_s":0.2,
+  "frames":[
+    {"left":"left/000000.png","right":"right/000000.png","t_cap":0.0,
+     "pose":{"p":[0,0,0],"v":[0,0,0],"yaw":0,"pose_ok":true,
+             "R":[[1,0,0],[0,-1,0],[0,0,1]]},
+     "box":[382,154,518,364],"quad":[[382,154],[518,154],[518,364],[382,364]]}
+  ]
+}
+```
+
+- 图像路径相对清单目录。要求同步、等焦距、左右主点一致的校正双目，基线单位 m。`box` 是左图像素 xyxy，`quad` 是同一外框的左上、右上、右下、左下，来自巡检组同一目标。
+- 局部原点与初始水平朝向固定，轴为右、上、前。`p` 是左目光心位置（m），`v` 为局部平移速度（m/s），`yaw` 单位度、向右为正。`R` 将校正相机的右、下、前向量变到局部右、上、前，包含翻轴，行列式为 −1。机体位姿要先应用相机外参。
+- `t_cap` 单位秒，严格递增，首帧间隔用 `period_s`，间隔上限 0.5 s。位姿失效或 `reset=true` 时终止。重置、换窗或换标定须另起清单。
+
 ## 先跑纯定位
 
 ```bash

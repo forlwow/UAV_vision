@@ -1,0 +1,307 @@
+"""单窗交接后的离线引导。只计算仿真期望速度，不连接设备或下发飞行指令。
+
+每条已选、已关联的轨迹独占一个 WindowGuidance。坐标固定在局部世界，
+X 右、Y 上、Z 初始水平前方，距离为米，时间为秒，偏航向右为正（度）。
+仅用于空旷场地与竖直立面，不负责检查沿途净空或处理其他目标。
+"""
+from collections import deque
+from math import atan2, cos, degrees, radians, sin, sqrt
+
+import numpy as np
+
+
+def _number(x, default=None):
+    if isinstance(x, (float, int, np.floating, np.integer)) and not isinstance(x, bool):
+        if np.isfinite(x):
+            return float(x)
+    return default
+
+
+def _vec(x, unit=False):
+    try:
+        a = np.asarray(x, dtype=float)
+    except (ValueError, TypeError):
+        return None
+    if a.shape != (3,) or not np.isfinite(a).all() or np.max(np.abs(a)) > 1.e5:
+        return None
+    if unit:
+        length = np.linalg.norm(a)
+        return a / length if length > 1.e-6 else None
+    return a
+
+
+def _wrap(a):
+    return (a + 180.) % 360. - 180.
+
+
+def _yaw(v):
+    return degrees(atan2(v[0], v[2]))
+
+
+def _axes(angle):
+    a = radians(angle)
+    return np.array([sin(a), 0., cos(a)]), np.array([cos(a), 0., -sin(a)])
+
+
+def _limit(v, bound):
+    return v * min(1., bound / max(1.e-9, np.linalg.norm(v)))
+
+
+class WindowGuidance:
+    """粗方向只用于取景，精定位后才消除到目标垂距的最后一段误差。"""
+
+    def __init__(self, target_m=4., safety_m=3., brake_mps2=1.45):
+        if not (0. < safety_m < target_m < 100.) or not 0. < brake_mps2 <= 2.5:
+            raise ValueError("invalid_standoff")
+        self.target = target_m
+        self.safety = safety_m
+        self.brake = brake_mps2
+        self.last_t = None
+        self.last_seen = None
+        self.start = None
+        self.headings = deque(maxlen=5)
+        self.ranges = deque(maxlen=3)
+        self.lock = None
+        self.probe = None
+        self.settled = 0
+        self.docked = False
+
+    def _stop(self, reason, reset=False):
+        self.settled = 0
+        if reset:
+            self.headings.clear()
+            self.ranges.clear()
+            self.lock = self.probe = None
+        return dict(stage="hold", reason=reason, v=[0., 0., 0.], yaw_rate=0., arrived=False)
+
+    def _direction(self, t, bearing, angle):
+        # 在固定世界系滤波，避免相机转动使旧视角和新视角相抵。
+        if angle is not None and abs(angle) < 70.:
+            self.headings.append((t, bearing + angle))
+        vals = [_wrap(h - bearing) for stamp, h in self.headings if t - stamp <= .85]
+        if len(vals) < 2 or t - self.headings[-1][0] > .45:
+            return None
+        med = float(np.median(vals))
+        if (np.median(np.abs(np.subtract(vals, med))) > 6.
+                or abs(vals[-1] - med) > 10.):
+            return None
+        return med
+
+    def _check_fit(self, obs, t, p, measured_ray, optical, z):
+        """视差只用于首次锁定。悬停时允许同窗小视差的新拟合继续复核。"""
+        center, normal = _vec(obs.get("center")), _vec(obs.get("normal"), True)
+        if center is None or normal is None:
+            return None
+        delta = center - p
+        # 独立检测框和光轴深度核对拟合，不用拟合中心复核自己。
+        if (abs(normal[1]) > .35 or delta @ measured_ray < .995 * np.linalg.norm(delta)
+                or normal @ measured_ray > -.35 or delta @ optical <= 0.):
+            raise ValueError("fit_direction_conflict")
+        if z is not None and abs(delta @ optical - z) > max(.30, .10 * z):
+            raise ValueError("fit_depth_conflict")
+        sd = _number(obs.get("sigma_d"), np.inf)
+        sa = _number(obs.get("sigma_a"), np.inf)
+        hits = _number(obs.get("hits"), 0)
+        parallax = _number(obs.get("parallax"), 0.)
+        valid = hits >= 5 and 0. <= sd <= .08 and 0. <= sa <= 1.5
+        new = valid and obs.get("precise") and parallax >= .75
+        if self.lock is not None:
+            stamp, c, n = self.lock
+            if (t - stamp <= 2. + 1.e-9 and valid and np.linalg.norm(c - center) <= .15
+                    and n @ normal >= cos(radians(3.))):
+                center = c * .6 + center * .4
+                normal = _vec(n * .6 + normal * .4, True)
+                new = True
+            elif t - stamp > 2. + 1.e-9:
+                self.lock = None
+            elif valid:
+                # 新拟合即使单独合格，也不能在已有锁定冲突时换窗。
+                raise ValueError("lock_conflict")
+        if new:
+            self.lock = (t, center, normal)
+            self.probe = None
+        return center - p, normal, sd, sa, bool(new)
+
+    def step(self, obs):
+        """消费一个曝光时刻的观测。目标切换或里程计重置后须另建实例。
+
+        t, dt, p, yaw, v, pose_ok 来自位姿估计。seen、ray 是同窗关联和
+        去姿态后的中心射线。angle 为机位在窗右侧时为正的水平斜视角，
+        z 为粗光轴深度。center、朝外 normal、sigma_d、sigma_a、hits、
+        parallax、precise 来自当前联合拟合，缺测时不得重复旧帧凑帧数。
+        """
+        if not isinstance(obs, dict):
+            return self._stop("invalid_observation", True)
+        t, dt = _number(obs.get("t")), _number(obs.get("dt"))
+        p, v = _vec(obs.get("p")), _vec(obs.get("v"))
+        yaw = _number(obs.get("yaw"))
+        if (t is None or dt is None or not 0. < dt <= .5
+                or (self.last_t is not None and t <= self.last_t)):
+            return self._stop("invalid_time", True)
+        self.last_t = t
+        if not obs.get("pose_ok") or p is None or v is None or yaw is None:
+            return self._stop("invalid_pose", True)
+        ray = _vec(obs.get("ray"), True)
+        if self.start is None:
+            self.start = p.copy()
+        if not obs.get("seen") or ray is None or abs(ray[1]) > .7:
+            return self._stop("missing_target", self.last_seen is None or t - self.last_seen > .65)
+        if self.last_seen is not None and t - self.last_seen > .65:
+            self._stop("reacquire", True)
+        self.last_seen = t
+        bearing = _yaw(ray)
+        look, across = _axes(bearing)
+        yaw_error = _wrap(bearing - yaw)
+        if abs(yaw_error) > 50.:
+            return self._stop("outside_view", True)
+        measured_ray = _vec(obs.get("box_ray", ray), True)
+        optical = _vec(obs.get("optical", look), True)
+        if measured_ray is None or optical is None or measured_ray @ optical < .50:
+            return self._stop("invalid_ray")
+        z = _number(obs.get("z"))
+        if z is not None and not self.safety < z < 30.:
+            return self._stop("short_range" if z <= self.safety else "invalid_range")
+        try:
+            fit = self._check_fit(obs, t, p, measured_ray, optical, z)
+        except ValueError as exc:
+            return self._stop(str(exc))
+        side = self._direction(t, bearing, _number(obs.get("angle")))
+        if z is not None:
+            # 校正相机俯仰和离轴视角，先转成局部世界点，降低滤波延迟。
+            current = measured_ray * (z / (measured_ray @ optical))
+            self.ranges.append((t, p + current))
+        depths = [(q - p) @ ray for stamp, q in self.ranges if t - stamp <= .45]
+        distance = float(np.median(depths)) if depths else None
+        fine = False
+        if fit is not None:
+            delta, normal, sd, sa, fine = fit
+            if -(delta @ normal) <= self.safety:
+                return self._stop("safety_distance")
+            distance_to_plane = -delta @ normal
+            # 粗定位由远及近收紧。远处只借大侧角决定方向，微调需更准。
+            if distance_to_plane >= 7.:
+                depth_limit, angle_limit = .5, 10.
+            elif distance_to_plane >= 5.:
+                depth_limit, angle_limit = .25, 5.
+            else:
+                depth_limit, angle_limit = .15, 3.
+            if fine or (0. <= sd <= depth_limit and 0. <= sa <= angle_limit):
+                heading = _yaw(-normal)
+                side = _wrap(heading - bearing)
+                distance = float(delta @ ray)
+            else:
+                fit = None
+        # 已接近停靠点时，短暂缺拟合不能触发新探测。只用当帧测距和
+        # 视线复核旧窗位以作低速修正，不刷新锁定时间，也不算到点证据。
+        maintain = False
+        if not fine and self.lock is not None:
+            stamp, c, n = self.lock
+            if t - stamp > 2. + 1.e-9:
+                self.lock = None
+            elif self.docked or abs(-(c - p) @ n - self.target) <= .65:
+                if z is None or not 0. < z < 30.:
+                    return self._stop("recheck_fit")
+                old = c - p
+                if np.linalg.norm(current - old) > .25:
+                    return self._stop("recheck_fit")
+                delta, normal = .8 * old + .2 * current, n
+                heading = _yaw(-normal)
+                sd, sa = .15, 3.
+                distance = float(delta @ ray)
+                maintain = True
+        if not fine and not maintain and self.docked:
+            return self._stop("await_verification")
+        if fit is None and not maintain:
+            if side is None and len(depths) < 2:
+                return self._stop("estimate_heading")
+            heading = bearing + (side or 0.)
+            # 完全缺少法向时按交接视角范围再留 10° 余量，不能把斜距当垂距。
+            sd, sa = .5, (50. if side is None else 10. if abs(side) > 25. else 5.)
+            if distance is None:
+                # 只在约定的空旷 7–10 m 交接区补取景。限制离初始点的位移，
+                # 沿视线横轴移向正面，不沿视线推进，不把先验当测距。
+                room = 1. - np.linalg.norm(p - self.start)
+                if (side is None or abs(side) <= 12. or room < .08
+                        or self.lock is not None or self.probe is not None):
+                    return self._stop("missing_range")
+                want = -np.sign(side) * min(.85, 1.5 * room) * across
+                if v @ look > .10:
+                    return self._stop("missing_range")
+                velocity = _limit(v + _limit(want - v, 2.5 * dt), 1.3)
+                rate = 2.6 * yaw_error - degrees(float(velocity @ across) / 8.)
+                self.settled = 0
+                return dict(stage="align", reason="view_only", v=velocity.tolist(),
+                            yaw_rate=float(np.clip(rate, -20., 20.)), arrived=False)
+            delta = ray * distance
+            normal = -_axes(heading)[0]
+
+        forward, right = _axes(heading)
+        d = float(-delta @ normal)
+        # 估计误差带是仿真策略的余量，不是实飞保证。按实际侧距计入角误差。
+        alpha = radians(sa)
+        tangent = sqrt(max(0., float(delta @ delta) - d*d))
+        lower = d*cos(alpha) - tangent*sin(alpha) - sd
+        closing = max(0., float(-v @ normal)) + np.linalg.norm(v) * sin(alpha)
+        # 速度目标的变化率上限 2.5，制动能力按较慢的模拟执行器单独计算。
+        reserve = lower - self.safety - closing*dt - closing**2 / (2.*self.brake)
+        if reserve <= .05:
+            return self._stop("braking_margin")
+
+        lateral = float(delta @ right)
+        up = float(ray[1] * distance)
+        err = d - self.target
+        turn = _wrap(heading - yaw)
+        if fine or maintain:
+            stage, reason = "refine", "current_fit"
+            if maintain:
+                stage, reason = "maintain", "recent_fit"
+                up = float(delta[1])
+            along = float(np.clip(err * 1.5, -.45, 1.3))
+            cross = float(np.clip(lateral * 1.5, -1.3, 1.3))
+            if abs(lateral) < .18 and abs(err) < .35:
+                yaw_error = turn
+            # 外框深度与玻璃可能有台阶差，留出部分验收余量，不写入场景偏置。
+            within = (fine and abs(err) <= .05 and abs(lateral) <= .10 and abs(up) <= .10
+                      and abs(turn) <= 1. and np.linalg.norm(v) <= .14)
+            self.settled = self.settled + 1 if within else 0
+        else:
+            self.settled = 0
+            stage, reason = "approach", "coarse_range"
+            # 大角度时优先去掉横向偏差。角度误差跨过零时不反复换向。
+            cross = 0.
+            if side is not None and abs(side) > sa + 2.:
+                stage, reason = "align", "signed_side"
+                cross = float(np.clip(lateral, -1.25, 1.25))
+            # 方向未知时只能用保守下界靠近粗观察线。已知方向的侧移
+            # 不依赖正视，越接近目标垂距越需要精定位来接管。
+            gap = (lower if side is None else d) - self.target
+            along = min(1.3, 1.3 * max(0., gap - .45))
+            if side is not None and abs(side) > 25.:
+                along = min(along, .48)
+            if gap < .85 and cross == 0.:
+                stage, reason = "probe", "collect_views"
+                if self.probe is None:
+                    stroke, rate = (.08, .08) if abs(err) <= .30 else (.24, .20)
+                    self.probe = (p.copy(), right.copy(), stroke, rate)
+                origin, axis, stroke, rate = self.probe
+                # 贴近停靠点时只补够 0.75° 的短基线，不在缺测时无限走动。
+                cross = float(np.clip((stroke - (p - origin) @ axis) * 1.5, 0., rate))
+        desired = along * forward + cross * right
+        desired[1] = np.clip(1.5 * up, -.6, .6)
+        desired = _limit(desired, .20 if maintain else 1.3)
+        # 新速度本身也必须留出一个周期和刹停的余量。
+        worst = max(0., float(-desired @ normal)) + np.linalg.norm(desired) * sin(alpha)
+        max_close = self.brake * (sqrt(dt*dt + 2.*(lower - self.safety - .05)/self.brake) - dt)
+        if worst > max_close:
+            desired *= max_close / worst
+        velocity = _limit(v + _limit(desired - v, 2.5 * dt), 1.3)
+        # 预补偿侧移造成的视线转动，机头先跟随目标，末段对齐窗面。
+        feed = -degrees(float(velocity @ across) / max(1., distance))
+        if (fine or maintain) and abs(lateral) < .18 and abs(err) < .35:
+            feed = 0.
+        rate = float(np.clip(2.6 * yaw_error + feed, -20., 20.))
+        if self.settled >= 3:
+            self.docked = True
+            stage, reason = "arrived", "verified"
+        return dict(stage=stage, reason=reason, v=velocity.tolist(), yaw_rate=rate,
+                    arrived=self.settled >= 3)
