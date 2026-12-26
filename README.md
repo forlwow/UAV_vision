@@ -10,6 +10,16 @@ OWL2 / VB09 自主视觉识别与飞行控制代码（PX4 v1.12.3 + ROS Noetic +
 
 ---
 
+## 单窗定位（独立离线观测）
+
+从同一格窗的左目四角、同步右图和采集位姿，估计窗心、法向和宽高。默认观测下限 2 m、安全距离 3 m、首次定窗视差角 0.75°。可用 `--window-params tools/window_seed/window_params.json` 载入[自定义参数](tools/window_seed/window_params.json)。以下命令运行 4.5 m 合成演示，不连接飞机。去掉 `--auto-demo` 可在本机观察台选窗。
+
+```bash
+python tools/window_seed/run_session.py --dry-run --localize-only --auto-demo
+```
+
+[方案 C 开发计划与验收](tools/window_seed/APPROACH.md#方案-c-开发计划) · [巡检组插件和录像格式](tools/window_seed/README.md) · [室外回放结果和限制](docs/validation/2026-12-25-window-recheck.md)
+
 ## TFmini Plus 下视测距台架测试（Windows）
 
 使用 USB 转 TTL 串口适配器。断电时按适配器型号、引脚标识或说明书确认接线，转接线颜色以实物定义为准。TFmini Plus 需要 **5 V 供电**（峰值 140 mA），UART 信号为 **3.3 V LVTTL**。[北醒 TFmini Plus 用户手册](https://www.benewake.com/uploadfiles/2024/04/20240426101221381.pdf)

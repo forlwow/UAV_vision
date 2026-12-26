@@ -406,3 +406,45 @@ kbd{font-family:var(--mono);font-size:12px;padding:1px 6px;border:1px solid var(
 #dot-box .dot-tbl{width:100%;border-collapse:collapse;margin-top:4px;font-family:var(--mono)}
 #dot-box .dot-tbl th,#dot-box .dot-tbl td{padding:2px 6px;text-align:right;border-bottom:1px solid var(--line)}
 #dot-box .dot-tbl tr.on td{color:#7ee787}
+
+/* 窗户实验档案。独立于起飞档案，关闭后保留原页草稿。 */
+#win-settings{padding:0;color:var(--text);background:var(--panel);border:1px solid var(--line2);border-radius:12px;
+  width:min(1080px,96vw);max-width:96vw;max-height:94vh;overflow:auto}
+#win-settings::backdrop{background:rgba(3,8,14,.72)}
+.window-head{position:sticky;top:0;z-index:1;background:var(--panel);border-bottom:1px solid var(--line);padding:12px 20px}
+.window-head h2,#win-settings h3{margin:0;font-size:17px}
+.window-head .pill{background:var(--info-bg);border:0;color:var(--info)}
+#win-close{margin-left:auto}
+.window-layout{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(310px,1fr)}
+.window-fields,.window-layout aside{min-width:0;padding:18px 20px}
+.window-layout aside{background:var(--bg);border-left:1px solid var(--line)}
+#win-settings h3{font-size:14px;margin-bottom:12px}
+#win-settings aside h3:not(:first-child){margin-top:20px;padding-top:16px;border-top:1px solid var(--line)}
+.window-grid{display:grid;gap:14px 22px;grid-template-columns:repeat(2,minmax(0,1fr));margin:10px 0 18px}
+.window-item{display:flex;flex-direction:column;gap:5px;min-width:0}
+.window-item span{font-size:13px}
+.window-item em,.window-item small{color:var(--muted);font-size:12px;font-style:normal}
+.window-item .window-range{float:right;font-variant-numeric:tabular-nums}
+.window-item input,.window-item select{font-variant-numeric:tabular-nums;min-height:34px}
+.window-item.changed input,.window-item.changed select{border-color:var(--warn)}
+.window-item input:invalid,.window-item [aria-invalid]{border-color:var(--bad)}
+#win-form details:has([aria-invalid]) summary{color:var(--bad)}
+#win-form details{border-top:1px solid var(--line)}
+#win-form summary{padding:12px 0;color:var(--text);margin:0;font-size:13px}
+#win-form summary span{float:right;color:var(--muted);font-size:12px}
+.window-actions{margin:14px 0 8px;gap:6px}
+#win-changes div,#win-message{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--warn)}
+#win-command{display:block;white-space:normal;overflow-wrap:anywhere;margin-top:10px;padding:10px;
+  border:1px solid var(--line);background:var(--panel2);font:12px/1.6 var(--mono);border-radius:6px;user-select:all}
+@media(min-width:801px){
+  .window-fields,.window-layout aside{max-height:calc(94vh - 55px);overflow:auto}
+}
+@media(max-width:800px){
+  .window-layout{display:block}
+  .window-layout aside{border-left:0;border-top:1px solid var(--line)}
+  .window-head .muted{display:none}
+  .window-head,.window-fields,.window-layout aside{padding:12px}
+}
+@media(max-width:490px){
+  .window-grid{grid-template-columns:1fr}
+}

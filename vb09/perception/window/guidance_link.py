@@ -1,0 +1,164 @@
+"""单窗仿真交接。曝光和控制共用一个单调时钟及局部坐标系，不发送指令。"""
+import numpy as np
+
+from .guidance import WindowGuidance, _number, _vec, _wrap, _yaw
+
+
+def _stop(reason):
+    return dict(stage="hold", reason=reason, v=[0., 0., 0.], yaw_rate=0., arrived=False)
+
+
+def _optical(pose):
+    r = np.asarray(pose["R"], dtype=float)
+    if (r.shape != (3, 3) or not np.isfinite(r).all()
+            or not np.allclose(r.T @ r, np.eye(3), atol=1.e-5)
+            or np.linalg.det(r) > 0.):
+        raise ValueError("invalid_rotation")
+    return r[:, 2]
+
+
+def compensate(exposure, pose):
+    """只把历史观测投到现在。实测框与拟合的中心射线保持独立。"""
+    data = dict(exposure)
+    for key in ("t", "dt", "p", "yaw", "v", "pose_ok", "R", "pose_t", "quality",
+                "visual", "baro", "world_id", "reset_id"):
+        data.pop(key, None)
+        if key in pose:
+            data[key] = pose[key]
+    data["capture_t"] = exposure["t"]
+    if not data.get("seen"):
+        return data
+    src = _vec(exposure.get("p"))
+    dst = _vec(pose.get("p"))
+    raw = _vec(exposure.get("box_ray", exposure.get("ray")), True)
+    optical = _vec(exposure.get("optical"), True)
+    if src is None or dst is None or raw is None or optical is None or raw @ optical < .50:
+        raise ValueError("invalid_exposure")
+    now = _optical(pose)
+    z = _number(exposure.get("z"))
+    if z is None and exposure.get("z") is not None:
+        raise ValueError("invalid_depth")
+    if z is not None:
+        if not 0. < z < 30.:
+            raise ValueError("invalid_depth")
+        measured = src - dst + raw * (z / (raw @ optical))
+        ray = _vec(measured, True)
+        z = float(measured @ now)
+    else:
+        # 无独立深度时不能借拟合结果伪造粗距，平移过大也不能沿用旧射线。
+        if np.linalg.norm(dst - src) > .12:
+            raise ValueError("uncompensated_motion")
+        ray = raw
+    if ray is None or ray @ now < .50:
+        raise ValueError("outside_view")
+    angle = _number(exposure.get("angle"))
+    if angle is not None:
+        angle = _wrap(angle + _yaw(raw) - _yaw(ray))
+    center = _vec(exposure.get("center"))
+    fitted = ray if center is None else _vec(center - dst, True)
+    if fitted is None:
+        raise ValueError("invalid_center")
+    data.update(box_ray=ray.tolist(), optical=now.tolist(), z=z, angle=angle, ray=fitted.tolist())
+    return data
+
+
+class Approach:
+    """每个任务从一次人工确认开始。只消费本周期实际送达的估计及当前本地位姿。
+
+    视觉段运行独立 4 m 模拟引导。只有显式给出 blind_target_m 才允许冻结。
+    一旦进入盲段，永远不再消费图像或换窗。里程计变更必须另开任务。
+    """
+
+    def __init__(self, *, dry_run, blind_target_m=None, switch_m=4., safety_m=3., max_age_s=.45,
+                 brake_mps2=1.45, geometry=None, arrival_tol_m=.05, hover=None):
+        if dry_run is not True or not 0. < max_age_s <= .5:
+            raise ValueError("offline_only_or_bad_age")
+        self.control = WindowGuidance(switch_m, safety_m, brake_mps2, geometry=geometry,
+                                      arrival_tol_m=arrival_tol_m, hover=hover)
+        self.terminal = None
+        if blind_target_m is not None:
+            from .guidance_blind import BlindTerminal
+            self.terminal = BlindTerminal(target_m=blind_target_m, switch_m=switch_m, dry_run=True)
+        self.max_age = max_age_s
+        self.last_time = self.last_capture = None
+        self.origin = None
+        self.invalid = False
+        self.turning = False
+
+    @property
+    def blind(self):
+        return self.terminal is not None and self.terminal.active
+
+    def _reject(self, reason, seq=None):
+        # 被拒的帧不能把前后两段有效观测拼成连续到位证据。
+        self.control.settled = 0
+        return _stop(reason), seq, False
+
+    def step(self, pose, delivered=()):
+        """返回本周期模拟命令、采用的帧号和冻结事件，帧号只用于回放追溯。"""
+        if self.blind:
+            return self.terminal.step(pose), None, False
+        if not isinstance(pose, dict):
+            self.invalid = True
+            return self._reject("restart_after_pose_loss")
+        t = _number(pose.get("t"))
+        stamp = _number(pose.get("pose_t", t))
+        quality = _number(pose.get("quality", 1.))
+        dt = _number(pose.get("dt"))
+        ids = pose.get("world_id"), pose.get("reset_id")
+        if self.origin is None:
+            self.origin = ids
+        if (self.invalid or ids != self.origin or pose.get("pose_ok") is not True or t is None
+                or stamp is None or not -1.e-6 <= t - stamp <= .12
+                or quality is None or not .65 <= quality <= 1.
+                or dt is None or not 0. < dt <= .5 or pose.get("reset")
+                or (self.last_time is not None and not 0. < t - self.last_time <= .5)
+                or _vec(pose.get("p")) is None or _vec(pose.get("v")) is None
+                or _number(pose.get("yaw")) is None):
+            self.invalid = True
+            return self._reject("restart_after_pose_loss")
+        self.last_time = t
+        valid = []
+        for seq, obs in delivered:
+            if not isinstance(obs, dict):
+                continue
+            stamp = _number(obs.get("t"))
+            if (stamp is not None and 0. <= t - stamp <= self.max_age + 1.e-9
+                    and (self.last_capture is None or stamp > self.last_capture)
+                    and (obs.get("world_id"), obs.get("reset_id")) == ids
+                    and obs.get("pose_ok") is True and not obs.get("reset")):
+                valid.append((stamp, seq, obs))
+        if not valid:
+            # 乱序、断包和未抵达都不能重复上一条速度或凑够交接证据。
+            return self._reject("await_fresh_frame")
+        self.last_capture, seq, obs = max(valid, key=lambda v: v[0])
+        try:
+            current = compensate(obs, pose)
+        except (TypeError, KeyError, ValueError) as exc:
+            return self._reject(str(exc), seq)
+        if current.get("seen"):
+            # 偏轴取景也受保护。历史深度已经按相对位姿补偿至本控制周期。
+            if current.get("z") is not None and current["z"] <= self.control.safety:
+                return self._reject("short_range", seq)
+            center, normal = _vec(current.get("center")), _vec(current.get("normal"), True)
+            if (center is not None and normal is not None
+                    and (np.asarray(pose["p"]) - center) @ normal <= self.control.safety):
+                return self._reject("safety_distance", seq)
+            turn = _wrap(_yaw(current["box_ray"]) - pose["yaw"])
+            if abs(turn) > 50.:
+                return self._reject("outside_view", seq)
+            self.turning = abs(turn) > (4. if self.turning else 10.)
+            if self.turning:
+                self.control.settled = 0
+                return dict(_stop("center_selected_window"), stage="center",
+                            yaw_rate=float(np.clip(2.6 * turn, -20., 20.))), seq, False
+        cmd = self.control.step(current)
+        if self.terminal is None:
+            return cmd, seq, False
+        frozen = self.terminal.observe(current, cmd)
+        if frozen:
+            cmd = dict(_stop("anchor_frozen"), stage="freeze")
+        else:
+            # 观察点到位并非已到近点。
+            cmd = dict(cmd, arrived=False)
+        return cmd, seq, bool(frozen)

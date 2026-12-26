@@ -83,9 +83,13 @@ import argparse
 import errno
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import time
+import zipfile
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -110,7 +114,28 @@ _JS = "application/javascript; charset=utf-8"
 WEB_FILES = {"monitor.css": "text/css; charset=utf-8", "core.js": _JS, "kinds/ring.js": _JS, "live.js": _JS,
              "views/monitor.js": _JS, "views/detail.js": _JS, "views/checks.js": _JS, "views/config.js": _JS,
              "views/help.js": _JS, "views/cam.js": _JS, "views/replay.js": _JS, "main.js": _JS,
-             "kinds/reddot.js": _JS, "views/patrol.js": _JS}
+             "kinds/reddot.js": _JS, "views/patrol.js": _JS, "views/window.js": _JS}
+
+
+def _window_log(args):
+    """仅本机模拟监控可读启动时指定的 ZIP。客户端不能传文件名。"""
+    path = getattr(args, "window_log", None)
+    if not (path and args.fake and args.host in ("localhost", "127.0.0.1", "::1")
+            and path.lower().endswith(".zip") and not os.path.islink(path)):
+        return None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        stream = os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb")
+    except OSError:
+        return None
+    try:
+        if stat.S_ISREG(os.fstat(stream.fileno()).st_mode) and zipfile.is_zipfile(stream):
+            stream.seek(0)
+            return stream
+    except OSError:
+        pass
+    stream.close()
+    return None
 
 
 def _select_cmd(body):
@@ -185,6 +210,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"checks": run_checks(a), "t": time.time()})
             if u.path == "/api/paths":
                 return self._send(200, paths_info(a))
+            if u.path == "/api/window/schema":
+                from vb09.perception.window.settings import schema
+                archive = _window_log(a)
+                if archive:
+                    archive.close()
+                return self._send(200, {"fields": schema(), "log": archive is not None})
+            if u.path == "/api/window/log.zip":
+                archive = _window_log(a) if not u.query else None
+                if not archive:
+                    return self._send(404, {"error": "未提供可下载的窗户实验日志"})
+                with archive:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Disposition", 'attachment; filename="window-log.zip"')
+                    self.send_header("Content-Length", str(os.fstat(archive.fileno()).st_size))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    shutil.copyfileobj(archive, self.wfile)
+                return
             if u.path == "/api/stream":
                 try:
                     since = int((q.get("since") or ["0"])[0])
@@ -263,8 +307,17 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         a = self.args
         try:
+            if u.path == "/api/window/preview":
+                from vb09.perception.window.settings import WindowSettings
+                try:
+                    settings = WindowSettings.from_dict(self._body())
+                except (ValueError, TypeError) as exc:
+                    return self._send(200, {"ok": False, "error": str(exc)})
+                return self._send(200, {"ok": True, "settings": asdict(settings)})
             if u.path == "/api/select":                    # 网页选点 (2026-11-08, PLAN_dot_v2 §4)
                 status = STORE.snapshot()
+                if (status.get("gate") or {}).get("kind") == "window":
+                    return self._send(409, {"ok": False, "error": "请在地面检测窗口选窗"})
                 if status["script_alive"] and (status["telemetry"] or {}).get("patrol"):
                     return self._send(409, {"ok": False, "error": "当前巡逻会话不接受网页选点，请查看终端状态"})
                 return self._send(200, _select_cmd(self._body()))
@@ -367,11 +420,18 @@ def main():
                     help="启动脚本生成超过多少秒, 运行时要求输入 yes 确认 (默认 60)")
     ap.add_argument("--nice", type=int, default=10, help="降低进程优先级 (默认 10)")
     ap.add_argument("--fake", action="store_true", help="不连 ROS, 用模拟数据试页面")
+    ap.add_argument("--window-log", help="允许下载指定的窗户离线实验 ZIP，仅限 --fake 本机监听")
     ap.add_argument("--fake-task", choices=("gate",), default="gate",
                     help="--fake 时模拟哪种任务 (只剩 gate = 穿环, 带假识别画面)")
     ap.add_argument("--fake-kind", choices=("ring", "reddot"), default="ring",
                     help="--fake 时识别结果按哪种目标 (reddot = 加上红点的候选 / 选点 / 抵近字段, 看红点区和画面点选)")
     args = ap.parse_args()
+    if args.window_log:
+        if not args.fake or args.host not in ("localhost", "127.0.0.1", "::1"):
+            ap.error("--window-log 仅供 --fake 本机监控使用")
+        args.window_log = os.path.abspath(os.path.expanduser(args.window_log))
+        if not args.window_log.lower().endswith(".zip"):
+            ap.error("--window-log 应指定单个 ZIP 文件")
     # 记下每个路径是怎么来的 (「机况检查 → 文件与路径」里显示)
     # ★2026-10-19 飞行脚本按任务找 (见 discover_scripts)
     one = args.script or (os.path.join(HERE, "flight.py")
