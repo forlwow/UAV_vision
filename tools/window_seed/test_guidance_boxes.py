@@ -14,6 +14,20 @@ class BoxTest(unittest.TestCase):
         self.assertEqual(select_box(boxes, [.46, .025], aim_px=[449, 259]), 0)
         self.assertIsNone(select_box(boxes, [.46, .025], aim_px=[90, 75]))
 
+    def test_click_inside_low_score_single_pane_beats_merged_box(self):
+        boxes = [[108, 214, 254, 384], [23, 208, 185, 397],
+                 [115, 213, 185, 323], [110, 255, 182, 381]]
+        scores = [.170, .080, .061, .018]
+        self.assertEqual(select_box(boxes, scores, click_px=[150, 320]), 3)
+        self.assertEqual(select_box(boxes, scores, aim_px=[150, 320]), 0)
+        self.assertIsNone(select_box(boxes, scores, click_px=[260, 320]))
+
+    def test_click_ambiguity_and_explicit_mode(self):
+        pair = [[78, 100, 178, 300], [122, 100, 222, 300]]
+        self.assertIsNone(select_box(pair, [.5, .49], click_px=[150, 200]))
+        with self.assertRaisesRegex(ValueError, "invalid_selection"):
+            select_box(pair, [.5, .49], click_px=[150, 200], aim_px=[150, 200])
+
     def test_split_sash_must_not_shrink_target(self):
         ref = [350, 105, 550, 405]
         boxes = [[352, 115, 471, 418], [361, 107, 560, 413]]
