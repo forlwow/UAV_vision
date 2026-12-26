@@ -50,12 +50,17 @@ def _limit(v, bound):
 class WindowGuidance:
     """粗方向只用于取景，精定位后才消除到目标垂距的最后一段误差。"""
 
-    def __init__(self, target_m=4., safety_m=3., brake_mps2=1.45):
+    def __init__(self, target_m=4., safety_m=3., brake_mps2=1.45, *, geometry=None, arrival_tol_m=.05):
+        from .config import WindowConfig
+        self.cfg = geometry or WindowConfig()
         if not (0. < safety_m < target_m < 100.) or not 0. < brake_mps2 <= 2.5:
             raise ValueError("invalid_standoff")
         self.target = target_m
         self.safety = safety_m
         self.brake = brake_mps2
+        if not 0. < arrival_tol_m <= .05:
+            raise ValueError("invalid_arrival_tolerance")
+        self.arrival_tol = arrival_tol_m
         self.last_t = None
         self.last_seen = None
         self.start = None
@@ -103,8 +108,9 @@ class WindowGuidance:
         sa = _number(obs.get("sigma_a"), np.inf)
         hits = _number(obs.get("hits"), 0)
         parallax = _number(obs.get("parallax"), 0.)
-        valid = hits >= 5 and 0. <= sd <= .08 and 0. <= sa <= 1.5
-        new = valid and obs.get("precise") and parallax >= .75
+        valid = (hits >= self.cfg.min_hits and 0. <= sd <= self.cfg.max_center_sigma_m
+                 and 0. <= sa <= self.cfg.max_normal_sigma_deg)
+        new = valid and obs.get("precise") and parallax >= self.cfg.min_parallax_deg
         if self.lock is not None:
             stamp, c, n = self.lock
             if (t - stamp <= 2. + 1.e-9 and valid and np.linalg.norm(c - center) <= .15
@@ -300,8 +306,10 @@ class WindowGuidance:
         if (fine or maintain) and abs(lateral) < .18 and abs(err) < .35:
             feed = 0.
         rate = float(np.clip(2.6 * yaw_error + feed, -20., 20.))
-        if self.settled >= 3:
+        # 首次停车要收敛到更小的误差带。保持复核仍用三帧判据，避免边界反复切换。
+        arrived = self.settled >= 3 and (self.docked or abs(err) <= self.arrival_tol)
+        if arrived:
             self.docked = True
             stage, reason = "arrived", "verified"
         return dict(stage=stage, reason=reason, v=velocity.tolist(), yaw_rate=rate,
-                    arrived=self.settled >= 3)
+                    arrived=bool(arrived))

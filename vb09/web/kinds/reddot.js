@@ -16,6 +16,7 @@ const DOT_NST = {ok: "已定", frontal: "近正对 (按视线)", ambig: "两个�
 function dotActive() { return !!(S && S.gate && S.gate.kind === "reddot"); }
 
 async function dotPost(cmd) {
+  if (!dotActive() || $("#win-settings")?.open) return;
   try {
     const r = await getJSON("/api/select", {method: "POST", headers: {"Content-Type": "application/json"},
                                             body: JSON.stringify(cmd)});
@@ -30,7 +31,7 @@ async function dotPost(cmd) {
 function renderDot(t) {
   const box = $("#dot-box");
   if (!box) return;
-  if (!dotActive()) { box.hidden = true; DOT.html = ""; return; }
+  if (!dotActive()) { box.hidden = true; DOT.pick = false; DOT.html = ""; return; }
   box.hidden = false;
   const s = S.gate, tg = (t && t.gate) || {}, tk = tg.track || {};
   const observing = Boolean(t?.patrol);

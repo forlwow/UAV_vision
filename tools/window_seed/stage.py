@@ -100,14 +100,18 @@ def _load(spec):
     return module, getattr(module, "observe", None), getattr(module, "segment", None)
 
 
-def _serve(pipe, spec, context):
+def _serve(pipe, spec, context, adapter=None):
     module = None
     error = "provider_error"
     try:
         # 同一个 8098 服务只接受一个客户端。上个插件完全退出后才能加载新插件。
         if not pipe.recv():
             return
-        module, observe, segment = _load(spec)
+        if adapter is None:
+            module, observe, segment = _load(spec)
+        else:
+            module = adapter(spec)  # 只在子进程导入模型和设置它的环境
+            observe, segment = module.observe, None
         if not callable(observe) and not callable(segment):
             raise ValueError("需要 observe(left_bgr, meta) 或 segment(left_bgr)")
         if hasattr(module, "start"):
@@ -118,11 +122,18 @@ def _serve(pipe, spec, context):
             if request is None:
                 break
             meta, left = request
+            if adapter is not None and left is None:
+                # 新的巡检尝试可以复用已预热的模型，只重置插件跟踪状态。
+                module.start(deepcopy(meta))
+                pipe.send(("ok", dict(meta=meta, inference_ms=0.)))
+                continue
             started = monotonic()
             items = observe(left, deepcopy(meta)) if callable(observe) else segment(left)
             inference_ms = (monotonic() - started) * 1000.
             error = "invalid_reply"
             reply = make_stage_reply(meta, items)
+            if adapter is not None:
+                module.add_boxes(reply)
             reply["inference_ms"] = inference_ms
             error = "provider_error"
             pipe.send(("ok", reply))
@@ -173,10 +184,11 @@ def _retire(proc):
 class StageWorker:
     """Python 文件、模块或 模块:分割函数。启动和帧超时均按宿主单调时钟计算。"""
 
-    def __init__(self, spec, timeout_s=2.0, startup_s=15.0):
+    def __init__(self, spec, timeout_s=2.0, startup_s=15.0, *, adapter=None):
         if any(not math.isfinite(s) or s <= 0 for s in (timeout_s, startup_s)):
             raise ValueError("超时须为有限正数")
         self.spec, self.timeout_s, self.startup_s = str(spec), timeout_s, startup_s
+        self._adapter = adapter
         self.ready, self._proc, self._pending = False, None, None
         self.inference_ms = None
         self._used = set()
@@ -202,7 +214,7 @@ class StageWorker:
         self._stop = threading.Event()
         ctx = multiprocessing.get_context("spawn")
         parent, child = ctx.Pipe()
-        proc = ctx.Process(target=_serve, args=(child, self.spec, self._context), daemon=True)
+        proc = ctx.Process(target=_serve, args=(child, self.spec, self._context, self._adapter), daemon=True)
         self._started = monotonic()
         try:
             proc.start()
@@ -229,11 +241,15 @@ class StageWorker:
         if (not isinstance(left_bgr, np.ndarray) or left_bgr.dtype != np.uint8
                 or left_bgr.shape != (h, w, 3)):
             raise ValueError("须为与 meta.size 对应的 BGR uint8 单张校正左图")
-        self.inference_ms = None
-        self._pending = self._last = deepcopy(meta)
-        self._submitted = monotonic()
-        self._requests.put_nowait((self._pending, left_bgr.copy()))
+        self._last = deepcopy(meta)
+        self._enqueue(self._last, left_bgr.copy())
         return True
+
+    def _enqueue(self, meta, image):
+        self.inference_ms = None
+        self._pending = meta
+        self._submitted = monotonic()
+        self._requests.put_nowait((meta, image))
 
     def _fail(self, error, detail=""):
         meta = self._pending or self._context

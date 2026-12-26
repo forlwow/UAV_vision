@@ -1,0 +1,197 @@
+"""窗户离线任务状态机。只处理像素结果和位姿，不打开设备或接收网络指令。"""
+from collections import deque
+from math import cos, radians
+
+import numpy as np
+
+from .guidance import _limit, _number, _vec
+from .guidance_boxes import _iou
+from .guidance_link import Approach, _stop
+
+
+def plane_distance(obs):
+    """有多视图解时用窗面，否则只用实测粗深度、相机姿态和斜视角估算垂距。"""
+    if not obs or not obs.get("seen"):
+        return None
+    if obs.get("center") is not None and obs.get("normal") is not None:
+        return float((np.asarray(obs["p"]) - obs["center"]) @ obs["normal"])
+    z, angle = _number(obs.get("z")), _number(obs.get("angle"))
+    ray = _vec(obs.get("box_ray"), True)
+    axis = _vec(obs.get("optical"), True)
+    if (ray is None or axis is None or z is None or angle is None or abs(angle) >= 70.
+            or ray @ axis <= .5):
+        return None
+    return float(z * np.hypot(ray[0], ray[2]) * cos(radians(angle)) / (ray @ axis))
+
+
+class PatrolEvidence:
+    """每次只记一张新图。同一个候选必须在本帧出现，跳过的整批候选随视野移动。"""
+
+    def __init__(self, settings):
+        self.cfg = settings
+        self.history = deque(maxlen=settings.patrol_frames)
+        self.ignored = []
+
+    def skip(self, boxes):
+        self.ignored = [np.asarray(b) for b in boxes]
+        self.history.clear()
+
+    def update(self, stamp, boxes):
+        while self.history and stamp - self.history[0][0] > self.cfg.patrol_span_s:
+            self.history.popleft()
+        skipped, current = [], []
+        for b in boxes:
+            dest = skipped if any(_iou(np.asarray(b), q) >= .45 for q in self.ignored) else current
+            dest.append(np.asarray(b))
+        self.ignored = skipped
+        self.history.append((stamp, current))
+        return max((sum(any(_iou(b, q) >= .50 for q in previous)
+                        for _, previous in self.history) for b in current), default=0)
+
+
+class WindowMission:
+    """先选窗，再允许一次手动确认。失效、换窗、接管后旧图与授权一起作废。"""
+
+    def __init__(self, settings, *, dry_run):
+        if dry_run is not True:
+            raise ValueError("offline_only")
+        self.cfg = settings
+        self.patrol = PatrolEvidence(settings)
+        self.stage, self.reason = "PATROL", "search"
+        self.hits = 0
+        self.control = None
+        self.confirmed = self.last_seen = self.ready_at = None
+        self.ranges = deque(maxlen=3)
+        self.origin = None
+        self.attempt = 1
+
+    def hold(self, reason):
+        self.stage, self.reason = "HOLD", reason
+        self.control = None
+        self.confirmed = self.ready_at = None
+        return _stop(reason)
+
+    def select(self, stamp):
+        if self.stage != "SELECT":
+            raise ValueError("not_selecting")
+        self.stage, self.reason = "OBSERVE", "selected"
+        self.last_seen = stamp
+        self.ranges.clear()
+
+    def operator(self, keys, pose, boxes):
+        """按接管优先级处理同批按键。返回 True 时，宿主必须清空旧关联和在途包。"""
+        keys = keys.lower()
+        if set(keys).intersection("m wasdrfqejlx"):
+            self.hold("operator_takeover")
+            self.stage = "MANUAL"
+        elif ("n" in keys and self.stage in ("SELECT", "OBSERVE", "READY", "HOLD")
+              or "t" in keys and self.stage == "MANUAL"):
+            self.patrol.skip(boxes if "n" in keys else [])
+            self.stage, self.reason = "PATROL", "resume_patrol"
+        elif "c" in keys and self.stage in ("SELECT", "OBSERVE", "READY", "HOLD", "DOCKED"):
+            self.stage, self.reason = "BRAKE", "reselect"
+        else:
+            if ("k" in keys and self.stage == "READY" and self.cfg.mode == "visual"
+                    and pose["t"] - self.ready_at <= self.cfg.max_age_s + 1.e-8):
+                # 只有确认后新拍的图才有资格开始这一段。
+                self.stage, self.reason = "PENDING", "await_confirmation_frame"
+                self.confirmed = pose["t"]
+            return False
+        self.control = self.confirmed = self.ready_at = self.last_seen = None
+        self.ranges.clear()
+        self.attempt += 1
+        self.hits = 0
+        self.origin = None
+        return True
+
+    def valid_pose(self, pose):
+        t = _number(pose.get("t"))
+        stamp = _number(pose.get("pose_t", t))
+        quality = _number(pose.get("quality", 1.))
+        dt = _number(pose.get("dt"))
+        ids = pose.get("world_id"), pose.get("reset_id")
+        if self.origin is None:
+            self.origin = ids
+        try:
+            rot = np.asarray(pose.get("R"), dtype=float)
+        except (TypeError, ValueError):
+            return False
+        return (pose.get("pose_ok") is True and not pose.get("reset") and ids == self.origin
+                and t is not None and stamp is not None and -1.e-6 <= t - stamp <= .12
+                and quality is not None and quality >= .65 and dt is not None and 0. < dt <= .5
+                and _vec(pose.get("p")) is not None and _vec(pose.get("v")) is not None
+                and _number(pose.get("yaw")) is not None and rot.shape == (3, 3)
+                and np.allclose(rot.T @ rot, np.eye(3), atol=1.e-5) and np.linalg.det(rot) < 0)
+
+    def update(self, pose, frame):
+        """frame 为刚送达的新采集帧或 None。每个控制周期重新计算，缺测不可沿用速度。"""
+        t, cfg = pose["t"], self.cfg
+        if self.stage in ("MANUAL", "HOLD"):
+            return _stop(self.reason)
+        if self.stage in ("PATROL", "BRAKE", "SELECT"):
+            if self.stage == "PATROL" and frame:
+                self.hits = self.patrol.update(frame["t"], frame["boxes"])
+                if self.hits >= cfg.patrol_hits:
+                    self.stage, self.reason = "BRAKE", "stable_candidate"
+            elif self.stage == "BRAKE" and frame and np.linalg.norm(pose["v"]) <= .16:
+                self.stage, self.reason = "SELECT", "click_in_camera"
+            return _stop(self.reason)
+        obs = frame["obs"] if frame else None
+        if frame and frame["via"] == "ambiguous":
+            return self.hold("ambiguous_target")
+        measured = bool(obs and obs["seen"] and frame["via"] == "yolo")
+        if t - self.last_seen > cfg.lost_timeout + 1.e-8:
+            return self.hold("target_timeout")
+        if measured:
+            self.last_seen = t
+        if self.stage in ("OBSERVE", "READY", "PENDING"):
+            if self.confirmed is not None:
+                if t - self.confirmed > cfg.max_age_s + .5:
+                    return self.hold("confirmation_expired")
+                if not frame or frame["t"] <= self.confirmed:
+                    return _stop(self.reason)
+            d = plane_distance(obs) if measured else None
+            if d is not None:
+                self.ranges.append((frame["t"], d))
+            while self.ranges and t - self.ranges[0][0] > cfg.max_age_s + .65:
+                self.ranges.popleft()
+            reason = None
+            if cfg.mode != "visual":
+                reason = "observe_only"
+            elif d is None or len(self.ranges) < 2:
+                reason = "await_stereo_range"
+            else:
+                median = float(np.median([m for _, m in self.ranges]))
+                if not (cfg.handoff_min_m <= median <= cfg.handoff_max_m
+                        and cfg.handoff_min_m <= d <= cfg.handoff_max_m):
+                    reason = "outside_handoff"
+                elif abs(d - median) > max(.5, .10 * median):
+                    reason = "unstable_range"
+            if reason:
+                if self.confirmed is not None:
+                    if reason == "await_stereo_range":
+                        self.reason = reason
+                        return _stop(reason)
+                    return self.hold(reason)
+                self.stage, self.reason = "OBSERVE", reason
+                return _stop(reason)
+            if self.confirmed is None:
+                self.stage, self.reason, self.ready_at = "READY", "press_k_in_terminal", t
+                return _stop(self.reason)
+            self.control = Approach(dry_run=True, switch_m=cfg.target_m, safety_m=cfg.safety_min_m,
+                                    max_age_s=cfg.max_age_s, geometry=cfg.geometry(),
+                                    brake_mps2=cfg.brake_mps2, arrival_tol_m=cfg.arrival_tol_m)
+            self.stage = "APPROACH"
+        delivered = [(frame["seq"], obs)] if measured else []
+        cmd, _, _ = self.control.step(pose, delivered)
+        self.reason = cmd["reason"]
+        if self.control.invalid or self.reason in ("lock_conflict", "safety_distance", "short_range", "braking_margin"):
+            return self.hold(self.reason)
+        if cmd["arrived"] or self.stage == "DOCKED":
+            self.stage = "DOCKED"
+            if not cmd["arrived"]:
+                self.reason = "await_verification"
+            return dict(_stop(self.reason), stage="maintain", arrived=cmd["arrived"])
+        cmd["v"] = _limit(np.asarray(cmd["v"]), cfg.max_speed_mps).tolist()
+        cmd["yaw_rate"] = float(np.clip(cmd["yaw_rate"], -cfg.max_yaw_dps, cfg.max_yaw_dps))
+        return cmd

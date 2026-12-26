@@ -42,8 +42,10 @@ JUDGES = {
     "ring": "vb09.perception.ring.judge:RingJudge",
     "reddot": "vb09.perception.reddot.judge:RedDotJudge",
 }
+# 只在地面站离线入口列出，禁止被飞行任务、旧编解码器或实飞参数选中。
+OFFLINE_RUNNERS = {"window": "tools.window_seed.fpv_ui:run"}
 
-_TABLE_NAME = {id(CODECS): "CODECS", id(CONFIGS): "CONFIGS", id(DETECTORS): "DETECTORS",
+_TABLE_NAME = {id(OFFLINE_RUNNERS): "OFFLINE_RUNNERS", id(CODECS): "CODECS", id(CONFIGS): "CONFIGS", id(DETECTORS): "DETECTORS",
                id(LOCATORS): "LOCATORS", id(JUDGES): "JUDGES"}
 
 

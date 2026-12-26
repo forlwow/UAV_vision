@@ -34,7 +34,9 @@ def _slant(gray, box, f, cx):
         return None
     (_, vt, st), (_, vb, sb) = [max(group, key=lambda e: e[0]) for group in choices]
     slope = (sb - st) / (vb - vt)
-    normal = degrees(atan2(f * slope, 1. + (x - cx) * slope))
+    # 竖直窗框在像素列 u 上的投影高度 h(u) 与平面逆深度成正比。
+    # slope = h'(x)/h(x)，恢复光轴处的高度 h(cx) 时须减去偏心项。
+    normal = degrees(atan2(f * slope, 1. - (x - cx) * slope))
     return normal - degrees(atan2(x - cx, f))
 
 

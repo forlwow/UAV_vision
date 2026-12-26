@@ -581,6 +581,40 @@
 
 </main>
 
+<dialog id="win-settings" aria-labelledby="win-title">
+  <div class="window-head row">
+    <h2 id="win-title">窗户巡检</h2><span class="pill">离线联调</span>
+    <span class="muted small">在检测窗口点选窗户，终端确认阶段</span>
+    <button class="btn" id="win-close" autofocus>关闭</button>
+  </div>
+  <div class="window-layout">
+    <div class="window-fields">
+      <h3>常用参数</h3>
+      <div id="win-form"></div>
+    </div>
+    <aside>
+      <h3>档案预检</h3>
+      <div id="win-status" class="verdict busy" role="status">正在加载参数…</div>
+      <div class="muted small">这里只检查参数。插件、模型、标定和位姿由地面程序在运行时核验。保存不会改变起飞档案。</div>
+      <div class="row window-actions">
+        <button class="btn primary" id="win-save" disabled>导出 JSON</button>
+        <button class="btn" id="win-load" disabled>载入</button>
+        <input hidden type="file" id="win-file" accept=".json,application/json">
+        <button class="btn" id="win-reset" disabled>恢复默认</button>
+      </div>
+      <div id="win-message" class="small" role="status"></div>
+      <details id="win-changes" hidden><summary></summary><div class="small"></div></details>
+      <h3>地面端运行</h3>
+      <div class="muted small">把导出的档案放到项目目录，按实际位置替换插件和双目序列路径。每次使用新的输出目录。</div>
+      <code id="win-command">python gcs_gate.py --mode 1 --target window --dry-run --window-stage inspection.py --params window.json --manifest clip.json --output run-01</code>
+      <h3>实验日志</h3>
+      <p class="small muted">退出后，日志包与输出目录并列保存。示例命令生成 <code>run-01.zip</code>。</p>
+      <button class="btn" id="win-log" disabled>下载日志 ZIP</button>
+      <p id="win-log-hint" class="small muted">本机启动监控时加 <code>--fake --window-log run-01.zip</code> 可提供下载。</p>
+    </aside>
+  </div>
+</dialog>
+
 <!-- 2026-10-30: 脚本拆到 vb09/web/ (按这个顺序加载, 顺序不能乱: 后面的文件在顶层用到前面的名字) -->
 <script src="core.js"></script>
 <script src="kinds/ring.js"></script>
@@ -591,6 +625,7 @@
 <script src="views/checks.js"></script>
 <script src="views/patrol.js"></script>
 <script src="views/config.js"></script>
+<script src="views/window.js"></script>
 <script src="views/help.js"></script>
 <script src="views/cam.js"></script>
 <script src="views/replay.js"></script>

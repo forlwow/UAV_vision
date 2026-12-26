@@ -151,7 +151,9 @@ function renderPickers() {
   const shadowOld = /^\s*GATE_SHADOW\s*=\s*(True|true|1)\s*$/m.test($("#cfg-sets").value || "");
   const follow = mode === "dock" && document.querySelector('[data-k="dock_follow"]')?.value === "跟随红点";
   box.innerHTML = `
-    <div class="pick-row"><span class="pick-l">目标</span><div class="segs">${btns(elT, SCHEMA.targets || [], tgt, !elT.value)}</div></div>
+    <div class="pick-row"><span class="pick-l">目标</span><div class="segs">${btns(elT, SCHEMA.targets || [], tgt, !elT.value)}
+      <button type="button" class="seg" data-window-settings aria-haspopup="dialog" aria-controls="win-settings"
+        title="独立的窗户巡检档案，不改变当前起飞配置">窗户<em>离线</em></button></div></div>
     <div class="pick-row"><span class="pick-l">模式</span><div class="segs">${btns(elM, MS().modes, mode, !elM.value && !shadowOld)}</div></div>
     <div class="pick-desc">${follow ? "静止锁定 → 跟随移动红点 → 回手动段" : spec ? esc(spec.desc) : ""}
       ${spec ? `<span class="sw ${spec.drives ? "danger" : "okk"}">${spec.drives ? "这一趟会冲刺" : "不冲刺"}</span>` : ""}

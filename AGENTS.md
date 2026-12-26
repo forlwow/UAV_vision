@@ -7,7 +7,7 @@
 | 需要了解 | 阅读入口 |
 | --- | --- |
 | 比赛要求、设备现状、用户偏好、已知问题和下一步 | [项目记忆](docs/PROJECT_MEMORY.md) |
-| 窗户巡检（仅离线，纯观测下限 2 m，视觉安全距离 3 m） | [边缘选窗、延迟、近距跟踪与盲段验收](docs/validation/2026-12-26-window-near.md) · [近距回放参数](tools/window_seed/README.md#近距盲段回放) · [选窗后离线引导与验收](docs/validation/2026-12-26-window-guidance.md) · [开发 PR #47](https://github.com/forlwow/UAV_vision/pull/47) · [方案 C 恢复、曝光配对和复测](docs/validation/2026-12-26-window-stability.md) · [方案 C 和验收](tools/window_seed/APPROACH.md#方案-c-开发计划) · [运行和四角接口](tools/window_seed/README.md) · [连续复核与斜视匹配](docs/validation/2026-12-25-window-recheck.md) · [首版定位](docs/validation/2026-12-25-window-position.md) |
+| 窗户巡检（仅离线，纯观测下限 2 m，视觉安全距离 3 m） | [地面站 4 m 联调](tools/window_seed/README.md#第一人称选窗和-4-m-抵近) · [真实插件与 Unity 验收](docs/validation/2026-12-26-window-fpv.md) · [网页接入与插件边界](tools/window_seed/APPROACH.md#网页接入与插件边界) · [边缘选窗、延迟、近距跟踪与盲段验收](docs/validation/2026-12-26-window-near.md) · [近距回放参数](tools/window_seed/README.md#近距盲段回放) · [选窗后离线引导与验收](docs/validation/2026-12-26-window-guidance.md) · [开发 PR #47](https://github.com/forlwow/UAV_vision/pull/47) · [方案 C 恢复、曝光配对和复测](docs/validation/2026-12-26-window-stability.md) · [方案 C 和验收](tools/window_seed/APPROACH.md#方案-c-开发计划) · [运行和四角接口](tools/window_seed/README.md) · [连续复核与斜视匹配](docs/validation/2026-12-25-window-recheck.md) · [首版定位](docs/validation/2026-12-25-window-position.md) |
 | 双 PowerShell、SSH 操作提示和地面红点小屏显示 | [操作与验证](docs/validation/2026-12-16-console.md) · [终端测试](tools/terminal_output_check.py) · [图传显示测试](tools/detection_hud_test.py) |
 | 巡逻暂停续飞、V 重设 A 与移交后从头巡逻 | [操作与验证](docs/validation/2026-12-16-patrol-anchor.md) · [伪终端仿真](tools/patrol_reanchor_sim.py) |
 | 停靠后跟随移动红点、遮挡和三维位置误差 | [跟随设置与仿真](docs/validation/2026-12-16-dock-follow.md) |

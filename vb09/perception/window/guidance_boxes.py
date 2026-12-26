@@ -60,7 +60,11 @@ def select_box(boxes, scores, *, aim_px=None, click_px=None, projected_box=None)
             return None
         return min((cost, i) for cost, i in nearby if confidence[i] >= .5*peak)[1]
 
-    ref = _box(projected_box)
+    return projected_match(candidates, confidence, _box(projected_box))[0]
+
+
+def projected_match(candidates, confidence, ref):
+    """输入已经过校验的框。身份冲突必须与单纯漏检分开，不能由光流覆盖。"""
     extent = np.maximum(ref[2:] - ref[:2], 1.)
     matches = []
     for i, b in enumerate(candidates):
@@ -70,11 +74,11 @@ def select_box(boxes, scores, *, aim_px=None, click_px=None, projected_box=None)
         if overlap > .42 and ratio.min() > .67 and ratio.max() < 1.48 and confidence[i] > 0.:
             matches.append((overlap + .30*confidence[i], i))
     if not matches:
-        return None
+        return None, "lost"
     matches.sort(reverse=True)
     score, best = matches[0]
     if len(matches) > 1:
         other, second = matches[1]
         if score - other < .08 and _iou(candidates[best], candidates[second]) < .5:
-            return None
-    return best
+            return None, "ambiguous"
+    return best, "yolo"

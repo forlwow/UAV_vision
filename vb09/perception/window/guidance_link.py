@@ -69,10 +69,12 @@ class Approach:
     一旦进入盲段，永远不再消费图像或换窗。里程计变更必须另开任务。
     """
 
-    def __init__(self, *, dry_run, blind_target_m=None, switch_m=4., safety_m=3., max_age_s=.45):
+    def __init__(self, *, dry_run, blind_target_m=None, switch_m=4., safety_m=3., max_age_s=.45,
+                 brake_mps2=1.45, geometry=None, arrival_tol_m=.05):
         if dry_run is not True or not 0. < max_age_s <= .5:
             raise ValueError("offline_only_or_bad_age")
-        self.control = WindowGuidance(switch_m, safety_m)
+        self.control = WindowGuidance(switch_m, safety_m, brake_mps2, geometry=geometry,
+                                      arrival_tol_m=arrival_tol_m)
         self.terminal = None
         if blind_target_m is not None:
             from .guidance_blind import BlindTerminal
@@ -123,6 +125,7 @@ class Approach:
                 valid.append((stamp, seq, obs))
         if not valid:
             # 乱序、断包和未抵达都不能重复上一条速度或凑够交接证据。
+            self.control.settled = 0
             return _stop("await_fresh_frame"), None, False
         self.last_capture, seq, obs = max(valid, key=lambda v: v[0])
         try:
@@ -130,11 +133,19 @@ class Approach:
         except (TypeError, KeyError, ValueError) as exc:
             return _stop(str(exc)), seq, False
         if current.get("seen"):
+            # 偏轴取景也受保护。历史深度已经按相对位姿补偿至本控制周期。
+            if current.get("z") is not None and current["z"] <= self.control.safety:
+                return _stop("short_range"), seq, False
+            center, normal = _vec(current.get("center")), _vec(current.get("normal"), True)
+            if (center is not None and normal is not None
+                    and (np.asarray(pose["p"]) - center) @ normal <= self.control.safety):
+                return _stop("safety_distance"), seq, False
             turn = _wrap(_yaw(current["box_ray"]) - pose["yaw"])
             if abs(turn) > 50.:
                 return _stop("outside_view"), seq, False
             self.turning = abs(turn) > (4. if self.turning else 10.)
             if self.turning:
+                self.control.settled = 0
                 return dict(_stop("center_selected_window"), stage="center",
                             yaw_rate=float(np.clip(2.6 * turn, -20., 20.))), seq, False
         cmd = self.control.step(current)

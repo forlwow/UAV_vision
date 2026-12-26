@@ -1,0 +1,184 @@
+"""独立窗户目标的离线入口。Unity 台架与本地双目清单共用同一检测、点选和手动交接路径。"""
+from collections import deque
+import math
+from time import perf_counter
+from uuid import uuid4
+
+import numpy as np
+
+from vb09.perception.window.association import Association
+from vb09.perception.window.guidance_boxes import select_box
+from vb09.perception.window.guidance_image import GuidanceObserver
+from vb09.perception.window.mission import WindowMission, plane_distance
+from vb09.perception.window.settings import WindowSettings
+from .inspection_worker import InspectionWorker, OperatorInterrupt
+from .trial_log import TrialLog
+
+
+class WindowTrial:
+    """输入校正图和同一时钟的传感器采样。模拟命令只返回给调用方，不连接机载服务。"""
+
+    def __init__(self, camera, detector, settings, output, *, dry_run):
+        self.mission = WindowMission(settings, dry_run=dry_run)
+        self.camera, self.detector, self.settings = tuple(camera), detector, settings
+        w, h, f, cx, cy, baseline = self.camera
+        if (type(w) is not int or type(h) is not int or not np.isfinite(camera).all()
+                or f <= 0. or not 0. < baseline <= 1. or not (0 <= cx < w and 0 <= cy < h)):
+            raise ValueError("bad_camera")
+        self.task = uuid4().hex
+        self.seq = self.t = self.snapshot = None
+        self._boxes = []
+        self.pending = deque()
+        self._reset()
+        self.log = TrialLog(output, settings, camera, self.task, getattr(detector, "spec", None))
+        self.log.event(None, None, "start", stage="PATROL")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, exc, traceback):
+        try:
+            self.log.event(self.seq, self.t, "end", stage=self.mission.stage,
+                           reason=str(exc) if exc else self.mission.reason)
+        finally:
+            self.log.close()
+
+    def _reset(self):
+        self.pending.clear()
+        self.received = -1
+        self.track = self.chosen = self.association = self.observer = self.snapshot = None
+        if self.mission.stage != "MANUAL":
+            self.detector.reset(self.task, self.mission.attempt)
+
+    def click(self, x, y, seq):
+        """只允许从显示帧点选。选窗永远不会直接启动引导。"""
+        if (not self.snapshot or self.mission.stage != "SELECT" or seq != self.seq
+                or type(seq) is not int or not np.isfinite([x, y]).all()):
+            self.log.event(self.seq, self.t, "click_rejected", reason="stale_selection")
+            return False
+        boxes, scores, sensors = self.snapshot
+        hits = [i for i, (a, b, c, d) in enumerate(boxes) if a < x < c and b < y < d]
+        index = hits[0] if len(hits) == 1 else select_box(boxes, scores, click_px=(x, y))
+        if index is None:
+            self.log.event(seq, self.t, "click_rejected", reason="ambiguous_or_missing", xy=[x, y])
+            return False
+        self.association = Association(self.camera)
+        self.association.bind(boxes[index], sensors)
+        self.observer = GuidanceObserver(self.camera, self.settings.geometry())
+        self.mission.select(self.t)
+        self.pending.clear()
+        self.snapshot = None
+        self.chosen = index + 1
+        self.log.event(seq, self.t, "select", xy=[x, y], candidate=self.chosen,
+                       attempt=self.mission.attempt, box=boxes[index], stage="OBSERVE")
+        return True
+
+    def _detect(self, left, sensors, right):
+        meta = dict(v=1, task_id=self.task, attempt_id=self.mission.attempt,
+                    calib_id=self.log.calib, seq=self.seq, t_cap=self.t,
+                    size=list(self.camera[:2]), view="left_rect", four_corners=True,
+                    waypoint_id="offline", sector_index=0)
+        if self.track is not None:
+            meta["selected_track_id"] = self.track
+        result = self.detector.detect(left, meta)
+        pairs = [(b, s) for b, s in zip(result["boxes"], result["scores"])
+                 if min(b[2]-b[0], b[3]-b[1]) >= self.settings.min_box_px and s >= self.settings.conf]
+        frame = dict(seq=self.seq, t=self.t, boxes=[b for b, _ in pairs], scores=[s for _, s in pairs],
+                     via="search", box=None, raw_quad=None, track=None, obs=None, fit_reason="unselected")
+        if self.association is not None:
+            # 关联和点选使用同一批合格框。插件的未过滤结果单独写入检测日志。
+            eligible = dict(result, boxes=frame["boxes"], scores=frame["scores"])
+            item = self.association.match(left, eligible, sensors)
+            if item["track"] is not None:
+                self.track = item["track"]
+            guide = self.mission.control
+            locked = guide is not None and guide.control.lock is not None
+            obs, detail = self.observer.observe(left, right, sensors, item["box"], item["raw_quad"],
+                                                locked=locked)
+            for key in ("R", "quality", "world_id", "reset_id", "reset", "pose_t"):
+                if key in sensors:
+                    obs[key] = sensors[key]
+            self.association.depth(obs.get("z"))
+            frame.update(item, obs=obs, **detail)
+        return result, frame
+
+    def _deliver(self, frame, delay):
+        self.pending.append((self.t + delay, frame))
+        # 一个控制周期只消费最新鲜的已到达帧。超时包不占后续队列。
+        keep, incoming = deque(), []
+        dropped = 0
+        for due, packet in self.pending:
+            if packet["seq"] <= self.received or self.t - packet["t"] > self.settings.max_age_s + 1.e-9:
+                dropped += 1
+            elif due <= self.t + 1.e-9:
+                incoming.append(packet)
+            else:
+                keep.append((due, packet))
+        self.pending = keep
+        if not incoming:
+            return None, dropped
+        packet = incoming[-1]
+        self.received = packet["seq"]
+        return packet, dropped + len(incoming) - 1
+
+    def step(self, left, right, sensors, seq, delay_s=0., keys=""):
+        start = perf_counter()
+        t = sensors["t"]
+        if (type(seq) is not int or seq < 0 or not math.isfinite(t) or t < 0
+                or not math.isfinite(delay_s) or delay_s < 0
+                or self.seq is not None and (seq <= self.seq or t <= self.t)):
+            raise ValueError("bad_capture_order_or_delay")
+        self.seq, self.t = seq, t
+        mission = self.mission
+        before = mission.stage
+        if mission.operator(keys, sensors, self._boxes):
+            try:
+                self._reset()
+            except RuntimeError as exc:
+                self.log.event(seq, t, "error", detail=str(exc))
+                mission.hold("plugin_unavailable")
+        if keys:
+            self.log.event(seq, t, "keys", keys=keys, before=before, after=mission.stage,
+                           attempt=mission.attempt)
+        frame = dict(seq=seq, t=t, boxes=[], scores=[], via="off", box=None, raw_quad=None,
+                     track=None, obs=None, fit_reason="inactive")
+        detection = dict(boxes=[], scores=[], items=[])
+        packet, rejected = None, 0
+        self.snapshot = None
+        if mission.stage in ("MANUAL", "HOLD"):
+            cmd = mission.update(sensors, None)
+        elif not mission.valid_pose(sensors):
+            cmd = mission.hold("invalid_pose")
+        elif any(not isinstance(img, np.ndarray) or img.shape != (self.camera[1], self.camera[0], 3)
+                 or img.dtype != np.uint8 for img in (left, right)):
+            cmd = mission.hold("bad_stereo_size")
+        else:
+            try:
+                detection, frame = self._detect(left, sensors, right)
+                packet, rejected = self._deliver(frame, delay_s)
+                cmd = mission.update(sensors, packet)
+            except OperatorInterrupt:
+                mission.operator("m", sensors, self._boxes)
+                self._reset()
+                self.log.event(seq, t, "keys", keys="m", before=before, after=mission.stage,
+                               attempt=mission.attempt, during_inference=True)
+                cmd = mission.update(sensors, None)
+            except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+                self.log.event(seq, t, "error", detail=str(exc))
+                cmd = mission.hold("observation_error")
+        self._boxes = frame["boxes"]
+        if mission.stage == "SELECT" and np.linalg.norm(sensors["v"]) <= .16:
+            self.snapshot = (frame["boxes"], frame["scores"], sensors)
+        if mission.stage == "HOLD":
+            self.pending.clear()
+        if before != mission.stage:
+            self.log.event(seq, t, "stage", before=before, stage=mission.stage, reason=mission.reason)
+        state = dict(frame, attempt=mission.attempt, stage=mission.stage, reason=mission.reason,
+                     chosen=self.chosen, command=cmd, hits=mission.hits, target_m=self.settings.target_m,
+                     plane_m=plane_distance(frame["obs"]), rejected=rejected,
+                     source_seq=None if packet is None else packet["seq"],
+                     age_ms=None if packet is None else round(1000.*(t-packet["t"]), 3))
+        self.log.frame(state, sensors, detection, 1000.*(perf_counter()-start), delay_s)
+        state["outlines"] = [item["polygon"] for item in detection["items"]
+                             if item.get("boundary") == "frame_outer"]
+        return state

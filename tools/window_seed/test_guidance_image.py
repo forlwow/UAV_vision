@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -15,7 +16,7 @@ else:
 
 from vb09.perception.window.guidance import WindowGuidance
 from vb09.perception.window.guidance_fit import GuidanceFit
-from vb09.perception.window.guidance_image import GuidanceObserver
+from vb09.perception.window.guidance_image import GuidanceObserver, _slant
 
 
 CAMERA = (960, 540, 800., 480., 270., .06)
@@ -91,6 +92,23 @@ class FitTest(unittest.TestCase):
 
 
 class ImageLoopTest(unittest.TestCase):
+
+    def test_off_axis_slant_from_projected_window_edges(self):
+        # 直接投影三维上下边，隔离线段检测误差，覆盖两侧斜视与偏心目标。
+        image = np.zeros((540, 960), np.uint8)
+        for x, yaw in [(-3., -50.), (3., 50.), (2., -22.), (-2., 22.)]:
+            with self.subTest(offset=x, yaw=yaw), patch("cv2.createLineSegmentDetector") as lsd:
+                angle = np.radians(yaw)
+                along = .6 * np.array([np.cos(angle), 0., -np.sin(angle)])
+                ends = np.array([[-along, along], [-along, along]]) + [x, 0., 8.]
+                ends[:, :, 1] = np.array([[-.8], [.8]])
+                uv = ends[:, :, :2] / ends[:, :, 2:] * 800. + [480., 270.]
+                box = np.r_[uv.min((0, 1)), uv.max((0, 1))]
+                center = (box[:2] + box[2:]) / 2
+                roi = np.maximum(0, (center - [.7, .79] * (box[2:] - box[:2])).astype(int))
+                lsd.return_value.detect.return_value = ((uv - roi).reshape(2, 1, 4),)
+                expected = yaw - np.degrees(np.arctan2(center[0]-480., 800.))
+                self.assertAlmostEqual(_slant(image, box, 800., 480.), expected, places=6)
 
     def test_image_only_end_to_end(self):
         import cv2

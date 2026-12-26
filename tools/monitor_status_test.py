@@ -5,6 +5,7 @@ import sys
 import time
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,6 +15,48 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from vb09.monitor import launcher
+
+
+class WindowMonitorTests(unittest.TestCase):
+    def test_window_select_never_publishes_and_reddot_still_works(self):
+        import flight_monitor as monitor
+        handler = SimpleNamespace(path="/api/select", args=None, _send=lambda *args: args,
+                                  _body=lambda: {"mode": "track", "trk_id": 4})
+        state = {"script_alive": True, "telemetry": {}, "gate": {"kind": "window"}}
+        with patch.object(monitor.STORE, "snapshot", return_value=state), patch(
+                "vb09.monitor.ros.publish_select", return_value=(True, "ok")) as publish:
+            self.assertEqual(monitor.Handler.do_POST(handler)[0], 409)
+            state["gate"]["kind"] = "reddot"
+            state["telemetry"]["patrol"] = {"active": True}
+            self.assertEqual(monitor.Handler.do_POST(handler)[0], 409)
+            publish.assert_not_called()
+            state["telemetry"].clear()
+            self.assertEqual(monitor.Handler.do_POST(handler)[0], 200)
+            publish.assert_called_once_with({"mode": "track", "trk_id": 4})
+
+    def test_window_archive_is_opt_in_and_local(self):
+        import flight_monitor as monitor
+        args = SimpleNamespace(fake=True, host="127.0.0.1")
+        self.assertIsNone(monitor._window_log(args))
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "test.zip"
+            args.window_log = str(archive)
+            self.assertIsNone(monitor._window_log(args))
+            archive.write_bytes(b"partial")
+            self.assertIsNone(monitor._window_log(args))
+            with zipfile.ZipFile(archive, "w") as output:
+                output.writestr("events.jsonl", "[]")
+            with monitor._window_log(args) as stream:
+                self.assertEqual(stream.read(), archive.read_bytes())
+            args.fake = False
+            self.assertIsNone(monitor._window_log(args))
+            args.fake, args.host = True, "0.0.0.0"
+            self.assertIsNone(monitor._window_log(args))
+            if os.name != "nt":
+                link = Path(tmp) / "link.zip"
+                link.symlink_to(archive)
+                args.host, args.window_log = "127.0.0.1", str(link)
+                self.assertIsNone(monitor._window_log(args))
 
 
 class PreviewTest(unittest.TestCase):
