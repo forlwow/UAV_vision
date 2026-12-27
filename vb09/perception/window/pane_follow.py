@@ -89,7 +89,7 @@ def _track(old, q, gray, guess, cfg, allow_retry=False):
     return _corners(gray, retry) if retry is not None else None
 
 
-def follow_pane(previous, gray, left, right, projected, camera, cfg, allow_retry=False):
+def follow_pane(previous, gray, left, right, projected, camera, cfg, allow_retry=False, diagnostics=None):
     """需有上一帧实测角、当前四边、右目对应及一致性验证，不使用预测点充数。"""
     import cv2
     old, q = previous
@@ -103,6 +103,9 @@ def follow_pane(previous, gray, left, right, projected, camera, cfg, allow_retry
         d = np.asarray(_match(left, right, uv, cfg), float)
         if np.isfinite(d).sum() < 3:
             return None
+        # 已获得独立视差。若下游左右边线或几何不一致，调用方不能当作空拍。
+        if diagnostics is not None:
+            diagnostics["measured_stereo"] = True
         # 一处反光会骗过双向 LK。仅用三处以上一致视差初始化右目找边，
         # 仍须四根右目边全部实测，且实测视差与其余 LK 一致。
         median = np.nanmedian(d)

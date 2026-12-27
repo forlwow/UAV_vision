@@ -38,6 +38,7 @@ _REASONS = dict(target_timeout="目标超时", invalid_pose="位姿失效", ambi
                 observation_error="检测异常，详见日志", await_verification="等待再次复核",
                 await_relock="停住，等待原窗精定位", relock_timeout="原窗复核超时，需重选",
                 hover_correct="超出死区，低速修正",
+                landmark_hold="短时保持，仅修正左右和高度",
                 press_k_in_terminal="已满足交接条件", safety_distance="触及保护距离",
                 short_range="距离过近", braking_margin="制动余量不足", verified="到位已复核",
                 search="搜索稳定候选", stable_candidate="已发现稳定候选", click_in_camera="核对目标后点击单格窗户内部",

@@ -678,6 +678,85 @@ class TakeoverTest(unittest.TestCase):
         self.overrides.clear()
         self.stopped(self.step())
 
+    def test_unsafe_preview_vetoes_older_safe_handoff_packet(self):
+        self.ready()
+        self.assertEqual(self.step("K")["stage"], "PENDING")
+        self.assertEqual(self.step(delay=.2)["stage"], "PENDING")
+        self.overrides = dict(z=2.9)
+        state = self.step(delay=.8)
+        self.assertEqual(state["source_seq"], self.seq - 1)
+        self.assertEqual(state["stage"], "HOLD")
+        self.assertEqual(state["reason"], "short_range")
+        self.stopped(state)
+
+    def test_unsafe_preview_cannot_disappear_with_a_dropped_packet(self):
+        self.dock()
+        self.overrides = dict(z=2.9)
+        state = self.step(delay=.8)
+        self.assertIsNone(state["source_seq"])
+        self.assertEqual(state["stage"], "HOLD")
+        self.assertEqual(state["reason"], "short_range")
+        self.stopped(state)
+        self.overrides = {}
+        for _ in range(4):
+            self.stopped(self.step(delay=.8))
+        self.assertFalse(self.trial.mission.landmark.valid)
+
+    def test_range_preview_prevents_delayed_start(self):
+        self.ready()
+        self.stopped(self.step("K"))
+        self.stopped(self.step(delay=.2))
+        self.overrides = dict(z=9.5, center=None, normal=None)
+        state = self.step(delay=.8)
+        self.assertEqual((state["source_seq"], state["stage"]), (self.seq-1, "PENDING"))
+        self.stopped(state)
+
+    def test_current_contradiction_stops_earlier_motion_packets(self):
+        for docked in (False, True):
+            with self.subTest(docked=docked):
+                self.new_trial()
+                if docked:
+                    self.dock()
+                else:
+                    self.start()
+                p = [.08 if docked else 0., 0., self.pos_z]
+                for _ in range(6):
+                    previous = self.step(p=p)
+                self.assertGreater(np.linalg.norm(previous["command"]["v"]), 0.)
+                self.step(delay=.2, p=p)
+                self.overrides = dict(center=[.20, 0., 8.])
+                state = self.step(delay=.8, p=p)
+                self.assertEqual(state["source_seq"], self.seq-1)
+                self.stopped(state)
+
+    def test_conflict_at_arrival_vetoes_gap_until_newer_exposure(self):
+        for change in (dict(z=4.6, center=None, normal=None), dict(center=[.20, 0., 8.]),
+                       dict(normal=[.08716, 0., -.9962])):
+            with self.subTest(change=change):
+                self.new_trial()
+                self.start()
+                for j in range(1, 51):
+                    self.pos_z = .08*j
+                    self.step(v=[0., 0., .4])
+                # 留 1 cm 误差，让引导器到位前计算出非零速度。任务层仍须原子地
+                # 同步首停并归零，不能在旧包否决后残留内层 DOCKED、外层 APPROACH。
+                self.pos_z = 3.99
+                for _ in range(3):
+                    self.assertEqual(self.step(delay=.2)["stage"], "APPROACH")
+                self.overrides = change
+                state = self.step(delay=.8)
+                self.assertEqual((state["source_seq"], state["stage"]), (self.seq-1, "DOCKED"))
+                self.stopped(state)
+                self.assertTrue(self.trial.mission.control.control.docked)
+                self.assertTrue(self.trial.mission.landmark.trusted())
+                self.overrides = {}
+                gap = self.step(delay=.8, p=[.06, 0., 4.])
+                self.assertIsNone(gap["source_seq"])
+                self.stopped(gap)
+                for _ in range(3):
+                    self.step()
+                self.assertEqual(self.step(delay=.8, p=[.06, 0., 4.])["reason"], "landmark_hold")
+
     def test_one_minute_feedback_with_drift_and_delayed_observations(self):
         # 小型确定性闭环。模拟观测与位姿，同一漂移同时改变机位和当帧窗位。
         self.dock()

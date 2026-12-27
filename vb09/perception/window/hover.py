@@ -3,11 +3,45 @@ from math import exp
 
 import numpy as np
 
-from .guidance import _limit
+from .guidance import _axes, _limit, _same_plane, _wrap, _yaw
+
+
+def landmark_hold(landmark, pose, guidance):
+    """仅在到位、锁内、已通过本拍刹停检查时处理缺测。无投票或更新参照的副作用。"""
+    cfg = landmark.settings
+    if (not guidance.docked or not guidance.lock_valid(pose["t"]) or landmark.fixed is None
+            or not landmark.trusted(cfg.hover_prediction_s) or np.linalg.norm(pose["v"]) > .20):
+        return None
+    stamp, center, normal = landmark.reference
+    if (not _same_plane(center, normal, *guidance.lock[1:])
+            or not _same_plane(center, normal, *landmark.fixed[1:])
+            or not _same_plane(*guidance.lock[1:], *landmark.fixed[1:])
+            or abs(_wrap(_yaw(-normal) - pose["yaw"])) > 3.):
+        return None
+    delta = center - pose["p"]
+    if abs(float(-delta @ normal) - cfg.target_m) > .15:
+        return None
+    # 在最近实测窗面的切平面上重算，不能重复上一条指令或修正前后和偏航。
+    right = _axes(_yaw(-normal))[1]
+    axes = np.array([right, np.cross(right, normal)])
+    errors = axes @ delta
+    if np.max(abs(errors)) > .15 or np.max(abs(errors)) <= cfg.hover_offset_m:
+        return None
+    desired = np.where(abs(errors) > cfg.hover_offset_m, errors, 0.) @ axes
+    speed = min(cfg.hover_prediction_mps, cfg.hover_speed_mps, cfg.max_speed_mps)
+    velocity = _limit(desired, speed)
+    # 与更新过的运动锁有分歧时，不能沿它的法向接近；保留刹停余量。
+    _, c, n = guidance.lock
+    if (velocity @ n < -1.e-9 or guidance._clearance(c - pose["p"], n, velocity,
+                                                     pose["dt"], .15, 3.)[3] <= .05):
+        return None
+    return dict(stage="maintain", reason="landmark_hold", v=velocity.tolist(), yaw_rate=0.,
+                arrived=False, anchor_seq=landmark.source_seq, anchor_t=stamp,
+                anchor_age_s=landmark.age, anchor_normal=normal.tolist())
 
 
 class WindowHover:
-    """在窗面坐标系分别判断前后、左右、上下和偏航，缺图时宿主直接停车。"""
+    """仅处理新图的前后、左右、上下和偏航修正。短时保持不改动滤波器。"""
 
     def __init__(self, settings):
         self.band = np.array([settings.hover_depth_m, settings.hover_offset_m,

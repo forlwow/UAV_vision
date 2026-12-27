@@ -147,9 +147,10 @@ class WindowTrial:
             reacquire = not tracking and self.association.without_quad > 0
             docked_until = (self.mission.last_seen + self.settings.hover_recovery_s
                             if self.mission.stage == "DOCKED" else None)
+            support = self.mission.pane_support(sensors)
             item = self.association.match(left, eligible, sensors, local_pane=local_pane,
                                           right=None if reacquire else right, cfg=self.observer.fit.cfg,
-                                          allow_stereo_follow=guiding, docked_until=docked_until)
+                                          allow_stereo_follow=guiding, docked_until=docked_until, **support)
             guide = self.mission.control
             locked = guide is not None and guide.control.lock_valid(self.t)
             measured = item["via"] == "yolo" or (guiding and item["via"] == "stereo")
@@ -172,7 +173,7 @@ class WindowTrial:
                 if item["track"] is not None:
                     self.track = item["track"]
                 self.association.depth(obs.get("z"))
-                if not checking and "corners_world_m" in detail:
+                if not checking and not item.get("weak_ambiguity") and "corners_world_m" in detail:
                     detail["anchor_updated"] = self.association.anchor(detail["corners_world_m"], self.t)
             frame.update(item)
             frame.update(detail, obs=obs)
@@ -237,8 +238,21 @@ class WindowTrial:
                 conflict = frame["via"] == "ambiguous" or frame["fit_reason"] in _CONFLICTS
                 visible = (not conflict and frame["raw_quad"] is not None
                            and frame["fit_reason"] in _VALID_FIT)
-                cmd = mission.update(sensors, packet, visible_pane=visible,
-                                     visible_conflict=conflict, auxiliary=auxiliary, requests=requests)
+                # 当前画面只能否决，不能给控制器提前送达新证据。危险图即使随后
+                # 因网络延迟被丢弃，也不能在下一个空拍恢复旧窗位的运动。
+                unsafe = None
+                if (mission.stage in ("PENDING", "APPROACH", "DOCKED") and frame["via"] in ("yolo", "stereo")
+                        and frame["obs"] and frame["obs"].get("seen")):
+                    unsafe = mission.unsafe(frame["obs"])
+                if unsafe:
+                    cmd = mission.hold(unsafe)
+                else:
+                    mission.veto_prediction(frame)
+                    veto = bool(rejected) or conflict or not visible and frame["via"] != "lost"
+                    cmd = mission.update(sensors, packet, visible_pane=visible,
+                                         visible_conflict=conflict, auxiliary=auxiliary, requests=requests,
+                                         preview_ambiguous=frame["via"] == "ambiguous" and not rejected,
+                                         prediction_veto=veto)
             except OperatorInterrupt:
                 mission.operator("m", sensors, self._boxes)
                 self._reset()
@@ -260,6 +274,7 @@ class WindowTrial:
         control = mission.control.control if mission.control is not None else None
         tracking = mission.stage in ("APPROACH", "DOCKED")
         state = dict(frame, attempt=mission.attempt, stage=mission.stage, reason=mission.reason,
+                     landmark=mission.landmark.status(),
                      chosen=self.chosen, command=cmd, hits=mission.hits, target_m=self.settings.target_m,
                      lock_valid=bool(tracking and control and control.lock_valid(t)),
                      lock_age_s=t - control.lock[0] if tracking and control and control.lock is not None else None,

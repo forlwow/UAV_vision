@@ -2,6 +2,7 @@
 import numpy as np
 
 from .guidance_boxes import _box, _contains, _iou, _pane_quad, pane_candidates, projected_match, spans_row
+from .pane_competition import projected_row, supported_divider, weak_fragments, weak_row
 
 
 def _flow(previous, gray, box):
@@ -342,6 +343,9 @@ class Association:
             boxes = np.asarray(detections["boxes"], dtype=float)
             if projected_match(boxes, detections["scores"], predicted)[1] == "ambiguous":
                 return "ambiguous", None, None
+            row_index = projected_row(detections, predicted)
+            if row_index is not None and supported_divider(detections, self.size, row_index):
+                return "ambiguous", None, None
             # 已被判为冲突的同窗内实测轮廓，即使显著窄于原框也不能用光流覆盖。
             for item in pane_candidates(detections):
                 box = np.asarray(item["box"])
@@ -427,8 +431,102 @@ class Association:
         match["index"] = max(support)[1]
         return self._verify_pane(b, match, p, rot)
 
+    def _review_fragments(self, left, right, gray, detections, predicted, p, rot, t, cfg,
+                          trusted_corners, row_index=None):
+        """精锁后独立复测低分残框。返回 None 时继续沿用原有强冲突处理。"""
+        from .pane_follow import follow_pane
+        boxes = np.asarray(detections["boxes"], float)
+        if (self.outline_image is None or self.quad is None or self.stamp is None
+                or self._last_supported is None or not 0. < t-self.stamp <= .60 + 1.e-9
+                or not 0. < t-self._last_supported <= min(1., cfg.lost_timeout) + 1.e-9):
+            return None
+        if row_index is None:
+            if (projected_match(boxes, detections["scores"], predicted)[1] != "ambiguous"
+                    or not weak_fragments(detections, predicted, self.size)):
+                return None
+        elif trusted_corners is None or not weak_row(detections, predicted, self.size, row_index):
+            return None
+        # 近期锚点优先。曝光位姿下的长期精解、近期锚点和上一拍实测应指向同一格。
+        # 任何一个来源矛盾都不能择优跳过，且不能仅凭逐帧跟踪解除冲突。
+        recent = (self.world_quad is not None and 0. < t - self.world_stamp <= .60 + 1.e-9)
+        reference = self._project_points(self.quad, p, rot)
+        if reference is None:
+            return None
+        tolerance = min(12., .08 * np.min(predicted[2:] - predicted[:2]))
+        guesses = []
+        for world in (self.world_quad if recent else None, trusted_corners):
+            if world is None:
+                continue
+            world = np.asarray(world, float)
+            if world.shape != (4, 3) or not np.isfinite(world).all():
+                return None
+            guess = self._world_pixels(world, p, rot)
+            if guess is None or np.linalg.norm(guess-reference, axis=1).max() > tolerance:
+                return None
+            guesses.append((guess, (world-p) @ rot[:, 2]))
+        if not guesses or not self._trusted(predicted, predicted, p, rot):
+            return None
+        # 投影只给搜索起点；四条边及右目对应都重新测量。没有实测时不外推。
+        diagnostics = {}
+        if row_index is None:
+            match = follow_pane((self.outline_image, np.float32(self.quad)), gray, left, right,
+                                guesses[0][0], self.camera, cfg, True, diagnostics)
+        else:
+            # 到位前不能以缺测消歧。只允许用原精锁关键帧独立复测，首个得到的
+            # 结果必须服从全部核对；不能用另一关键帧覆盖相矛盾的测量。
+            for stamp, world, image, pixels in self._keyframes:
+                if not 0. < t - stamp <= min(1., cfg.lost_timeout) + 1.e-9:
+                    continue
+                guess = self._world_pixels(world, p, rot)
+                if guess is None or np.linalg.norm(guess-reference, axis=1).max() > tolerance:
+                    return None
+                match = follow_pane((image, pixels), gray, left, right, guess, self.camera, cfg, True, diagnostics)
+                if match is not None:
+                    guesses.append((guess, (world-p) @ rot[:, 2]))
+                    match["keyframe_age_s"] = t - stamp
+                    break
+                if diagnostics.get("measured_stereo"):
+                    return None
+            else:
+                return None
+        min_iou = max(.45, detections.get("box_iou", .30))
+        if match is None:
+            if diagnostics.get("measured_stereo"):
+                return None
+            # 没有实测框可核对时，至少应符合操作者设定的投影重合度。两个
+            # 不同深度的平面可能投影重合，另将上次测距变换至当前曝光作否决。
+            ray = np.r_[(self.quad.mean(0) - self.pp) / self.f, 1.]
+            expected = (self.p - p + self.z * (self.rot @ ray)) @ rot[:, 2]
+            if (not any(score > 0. and _iou(x, predicted) >= min_iou
+                        for x, score in zip(boxes, detections["scores"]))
+                    or any(abs(expected - z.mean()) > max(cfg.max_anchor_shift_m, .05 * z.mean())
+                           for _, z in guesses)):
+                return None
+            return "lost", None, None
+        b = np.asarray(match["box"])
+        uv = np.asarray(match["raw_quad"])
+        dx = (uv - match["right_quad"])[:, 0]
+        depth = match["stereo_depth_m"]
+        if row_index is not None and ("disputed_index" in match or _iou(boxes[row_index], b) < min_iou
+                                      or not self._partial_row(detections, b, predicted)
+                                      or not weak_row(detections, b, self.size, row_index)):
+            return None
+        if (not self._trusted(b, predicted, p, rot)
+                or np.min(b[2:] - b[:2]) < detections.get("min_box_px", 12.)
+                or max(_iou(x, b) for x in boxes) < min_iou
+                or spans_row(boxes, b[:2], b[2:]) or not np.isfinite(depth)
+                or abs(depth - self.z) > max(.30, .15 * self.z)):
+            return None
+        for guess, z in guesses:
+            if (np.linalg.norm(uv - guess, axis=1).max() > tolerance
+                    or abs(depth - z.mean()) > max(cfg.max_anchor_shift_m, .05 * z.mean())
+                    or np.max(np.abs(dx - self.f*self.camera[-1]/z)) > 1.5*cfg.max_disp_residual_px):
+                return None
+        return "stereo", b, match
+
     def match(self, left, detections, sensors, *, local_pane=None, right=None, cfg=None,
-              allow_stereo_follow=False, docked_until=None):
+              allow_stereo_follow=False, docked_until=None, stable_pane=False, trusted_corners=None,
+              near_locked=False):
         import cv2
         self._pending = None
         self._stereo_only = False
@@ -454,9 +552,29 @@ class Association:
         cur = pane = None
         if predicted is not None:
             out["via"], cur, pane = self._identify(detections, predicted, p, rot)
-            followed = (self._follow(left, right, gray, detections, predicted, p, rot, t, out["via"], cfg,
-                                     allow_stereo_follow)
-                        if not long_gap and right is not None and cfg is not None else None)
+            followed = None
+            if not long_gap and right is not None and cfg is not None:
+                if (stable_pane is True and allow_stereo_follow and out["via"] == "ambiguous"
+                        and docked_until is not None and np.isfinite(docked_until)
+                        and t is not None and t <= docked_until + 1.e-9):
+                    followed = self._review_fragments(left, right, gray, detections, predicted,
+                                                      p, rot, t, cfg, trusted_corners)
+                elif (near_locked is True and allow_stereo_follow and out["via"] == "ambiguous"
+                      and docked_until is None and t is not None):
+                    index = projected_row(detections, predicted)
+                    if index is not None:
+                        followed = self._review_fragments(left, right, gray, detections, predicted,
+                                                          p, rot, t, cfg, trusted_corners, index)
+                        if followed is None:
+                            followed = "ambiguous", None, None
+                if followed is None:
+                    followed = self._follow(left, right, gray, detections, predicted, p, rot, t,
+                                            out["via"], cfg, allow_stereo_follow)
+                elif followed[0] != "ambiguous":
+                    out["weak_ambiguity"] = True
+                    out["weak_ambiguity_reason"] = ("fragment_keyframe" if docked_until is None
+                                                     else "fragment_stereo" if followed[2] is not None
+                                                     else "fragment_no_measurement")
             if followed is not None:
                 out["via"], cur, pane = followed
             elif local_pane is not None and out["via"] in ("lost", "tentative"):
@@ -472,13 +590,15 @@ class Association:
                     and np.max(np.abs((cur[2:]-cur[:2]) - (predicted[2:]-predicted[:2]))) > 18.
                     and not self._same_extent(cur, predicted, .925)):
                 out["via"], cur, pane = "ambiguous", None, None
+                out.pop("weak_ambiguity", None)
+                out.pop("weak_ambiguity_reason", None)
         previous_counts = self.misses, self.without_quad
         self.misses = self.misses + 1 if cur is None else 0
         self.without_quad = self.without_quad + 1 if pane is None else 0
         if (out["via"] == "tentative" and self.quad is not None and self.without_quad <= 2
                 and (t is None or self.stamp is not None and 0. < t - self.stamp <= .60 + 1.e-9)):
             out["via"] = "yolo"
-        if (out["via"] == "lost" and predicted is not None
+        if (out["via"] == "lost" and predicted is not None and not out.get("weak_ambiguity")
                 and self.misses <= 3 and self.prev is not None):
             cur = _flow(self.prev, gray, self.flow_box)
             if cur is not None:

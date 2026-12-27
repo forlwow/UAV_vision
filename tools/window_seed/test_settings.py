@@ -22,13 +22,15 @@ class WindowSettingsTests(unittest.TestCase):
         self.assertEqual(data["hover_speed_mps"], .10)
         self.assertEqual(data["confirm_timeout_s"], 2.)
         self.assertEqual(data["hover_recovery_s"], 3.)
+        self.assertEqual(data["hover_prediction_s"], .85)
+        self.assertEqual(data["hover_prediction_mps"], .06)
         self.assertEqual(WindowSettings.from_dict({"confirm_timeout_s": 1.2}).confirm_timeout_s, 1.2)
         self.assertEqual(data["mode"], "visual")
 
     def test_browser_round_trip(self):
         raw = {"weight": "C:/巡检组/model.pt", "mode": "observe", "fit_frames": 16,
                "min_parallax_deg": 1.1, "max_y_px": 1., "position_min_m": 1.8, "confirm_timeout_s": 1.05,
-               "hover_recovery_s": 2.5}
+               "hover_recovery_s": 2.5, "hover_prediction_s": 0., "hover_prediction_mps": .03}
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "window.json"
             path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8-sig")
@@ -45,6 +47,8 @@ class WindowSettingsTests(unittest.TestCase):
         invalid = [
             {"confirm_timeout_s": 0}, {"confirm_timeout_s": 2.1},
             {"hover_recovery_s": .09}, {"hover_recovery_s": 4.1},
+            {"hover_prediction_s": -.01}, {"hover_prediction_s": 1.01},
+            {"hover_prediction_mps": .061}, {"hover_prediction_mps": 0.},
             None, [], {"dry_run": False}, {"mode": "blind"}, {"mode": []}, {"weight": "bad\nfile"},
             {"conf": float("nan")}, {"box_iou": float("inf")}, {"imgsz": 650}, {"fit_frames": 1},
             {"patrol_hits": 6}, {"patrol_hits": False}, {"patrol_frames": 5.1},

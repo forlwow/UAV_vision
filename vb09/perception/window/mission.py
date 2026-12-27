@@ -4,10 +4,11 @@ from math import cos, radians
 
 import numpy as np
 
-from .guidance import _VOTE_SPAN_S, _limit, _number, _same_plane, _vec
+from .guidance import _VOTE_SPAN_S, _limit, _number, _same_plane, _vec, _wrap, _yaw
 from .guidance_boxes import _iou
 from .guidance_link import Approach, _stop, compensate
-from .hover import WindowHover
+from .hover import WindowHover, landmark_hold
+from .landmark import WindowLandmark
 
 
 _CONFLICTS = ("slant_conflict", "stereo_line_conflict")
@@ -64,11 +65,14 @@ class WindowMission:
             raise ValueError("offline_only")
         self.cfg = settings
         self.patrol = PatrolEvidence(settings)
+        self.landmark = WindowLandmark(settings)
+        self.prediction_after = self.motion_after = -np.inf
         self.stage, self.reason = "PATROL", "search"
         self.hits = 0
         self.control = None
         self.confirmed = self.last_seen = self.ready_at = None
         self.last_visible = self.last_identity = self.last_supported = None
+        self.identity_capture = None
         self.ready_point = None
         self.ranges = deque(maxlen=3)
         self.origin = None
@@ -80,6 +84,7 @@ class WindowMission:
         self.approach_late = False
 
     def hold(self, reason):
+        self.landmark.invalidate()
         self.stage, self.reason = "HOLD", reason
         self.control = None
         self.confirmed = self.ready_at = None
@@ -89,8 +94,11 @@ class WindowMission:
         if self.stage != "SELECT":
             raise ValueError("not_selecting")
         self.stage, self.reason = "OBSERVE", "selected"
+        self.landmark = WindowLandmark(self.cfg)
+        self.prediction_after = self.motion_after = stamp
         self.last_seen = stamp
         self.last_visible = self.last_identity = self.last_supported = None
+        self.identity_capture = None
         self.last_packet = (-1, stamp)
         self.failures = 0
         self.conflict_at = None
@@ -119,7 +127,9 @@ class WindowMission:
                 self.confirmed = pose["t"]
             return False
         self.control = self.confirmed = self.ready_at = self.last_seen = None
+        self.landmark.invalidate()
         self.last_visible = self.last_identity = self.last_supported = None
+        self.identity_capture = None
         self.ranges.clear()
         self.attempt += 1
         self.hits = 0
@@ -170,7 +180,7 @@ class WindowMission:
         return (np.min(dx) >= cfg.min_disp_px and np.max(np.abs(dy)) <= min(2., cfg.max_y_px)
                 and valid.sum() >= 3 and np.all(np.abs(disp[valid] - dx[valid]) <= 1.6))
 
-    def _unsafe(self, obs):
+    def unsafe(self, obs):
         z = _number(obs.get("z"))
         if z is not None and z <= self.cfg.safety_min_m:
             return "short_range"
@@ -178,6 +188,41 @@ class WindowMission:
         if d is not None and d <= self.cfg.safety_min_m:
             return "safety_distance"
         return None
+
+    def veto_prediction(self, frame):
+        """反证从曝光开始生效。迟到的旧好图不能在下一拍恢复短时移动。"""
+        if not frame:
+            return
+        obs = frame.get("obs") or {}
+        if (self.stage == "PENDING" and self.ready_point is not None
+                and frame["via"] in ("yolo", "stereo") and obs.get("seen")
+                and self._stereo_point(obs) is not None and not self._matches_ready(obs, strict=False)):
+            # 已有交接参照但尚无精锁。不能让冲突图之前的包在下一拍启动。
+            self.conflict_at = max(self.conflict_at or frame["t"], frame["t"])
+            self.ranges.clear()
+        # 旧包可能恰在本拍完成抵近。先记当前画面的反证，避免跨阶段丢失。
+        if self.stage not in ("APPROACH", "DOCKED") or self.control is None:
+            return
+        center, normal = _vec(obs.get("center")), _vec(obs.get("normal"), True)
+        guide = self.control.control
+        inconsistent = False
+        if frame.get("fit_reason") == "fit":
+            inconsistent = (center is None or normal is None or
+                            guide.identity is not None and not _same_plane(*guide.identity[1:], center, normal))
+            if not inconsistent and guide.dock_reference is not None:
+                # 与控制器一致，实测可跟随连续的小幅里程计漂移。无新测量时额外
+                # 受首次到位 15 cm 约束，禁止用平滑后的锁掩盖本帧越界。
+                _, fixed, axis = guide.dock_reference
+                if not _same_plane(fixed, axis, center, normal):
+                    self.prediction_after = max(self.prediction_after, frame["t"])
+                inconsistent = (np.linalg.norm(center - fixed) > guide.cfg.max_jump_m
+                                or normal @ axis < cos(radians(3.)))
+        if (frame["via"] in ("ambiguous", "tentative")
+                or inconsistent or frame.get("fit_reason") in _CONFLICTS + _REJECT_FIT
+                or (frame["via"] in ("yolo", "stereo") and obs.get("seen")
+                    and obs.get("z") is not None and not self.control.matches_identity(obs))):
+            self.prediction_after = max(self.prediction_after, frame["t"])
+            self.motion_after = max(self.motion_after, frame["t"])
 
     @staticmethod
     def _stereo_point(obs):
@@ -203,6 +248,27 @@ class WindowMission:
 
     def _evidence_timeout(self):
         return self.cfg.hover_recovery_s if self.stage == "DOCKED" else self.cfg.lost_timeout
+
+    def pane_support(self, pose):
+        """仅为关联提供搜索范围。靠近末段还要核对运动锁、机位和朝向。"""
+        lm = self.landmark
+        if (self.stage not in ("APPROACH", "DOCKED") or not lm.tick(pose)
+                or lm.corners_world is None or not lm.trusted(self._evidence_timeout())):
+            return {}
+        if self.stage == "DOCKED":
+            return (dict(stable_pane=True, trusted_corners=lm.corners_world)
+                    if lm.fixed is not None else {})
+        if (self.control is None or self.control.rechecking or lm.accepted < self.cfg.min_hits
+                or not self.control.control.lock_valid(pose["t"]) or np.linalg.norm(pose["v"]) > .14):
+            return {}
+        _, c, n = lm.reference
+        delta = c - pose["p"]
+        d = float(-delta @ n)
+        if (not _same_plane(c, n, *self.control.control.lock[1:])
+                or abs(d - self.cfg.target_m) > .15 or np.linalg.norm(delta + d*n) > .15
+                or abs(_wrap(_yaw(-n) - pose["yaw"])) > 3.):
+            return {}
+        return dict(near_locked=True, trusted_corners=lm.corners_world)
 
     def _approach_in_flight(self, pose, frame, requests):
         """已刹停且仍在原锁内，仅等已提交的、上次歧义后且截止前的曝光。"""
@@ -241,6 +307,37 @@ class WindowMission:
                 and frame.get("stereo_only") is not True and frame.get("fit_reason") == "fit"
                 and obs.get("seen") and obs.get("precise") and self._stereo_measurement(frame))
 
+    def _pair_support(self, frame):
+        """两次曝光分别核对原始双目中心，防止拟合平面掩盖单帧深度错误。"""
+        if (not self.landmark.valid or self.landmark.fixed is None or not frame
+                or frame.get("weak_ambiguity") or not self._boxed_fit(frame)):
+            return False
+        point = self._stereo_point(frame["obs"])
+        return point is not None and np.linalg.norm(point - self.landmark.fixed[1]) <= .15
+
+    def _identity_pair(self, pose, frame):
+        """过期后两张新精解可证明曾见到同格。遇到更新的框歧义时只记身份，禁止重锁。"""
+        link = self.control
+        if (self.stage != "DOCKED" or not link.rechecking or not link.control.relocking
+                or link.first_match is None or self.last_supported != link.first_capture
+                or self.identity_capture != link.first_capture or not self._pair_support(frame)
+                or not 0. < frame["t"] - link.first_capture <= _VOTE_SPAN_S
+                or not 0. < pose["t"] - link.first_match_at <= _VOTE_SPAN_S
+                or not self.last_seen < frame["t"] < pose["t"]
+                or link.control.before_expiry(pose["t"], link.first_capture)):
+            return False
+        obs = frame["obs"]
+        if not link.matches_identity(obs) or self.unsafe(obs):
+            return False
+        current = compensate(obs, pose)
+        if not link.matches_identity(current):
+            return False
+        verified = link.control.verify_reference(current, link.first_match)
+        if verified is None:
+            return False
+        fixed = self.landmark.fixed[1:]
+        return all(_same_plane(*fixed, *ref) for ref in (link.first_match, verified))
+
     def _approach_second(self, pose, previous, auxiliary, frame):
         """迟到首票后，同拍较旧实测只可否决，不替最新曝光投票或修改原锁。"""
         t = pose["t"]
@@ -262,7 +359,7 @@ class WindowMission:
                     or _number(item["obs"].get("t")) != item["t"]):
                 return False
             obs = item["obs"]
-            unsafe = self._unsafe(obs)
+            unsafe = self.unsafe(obs)
             if unsafe:
                 raise ValueError(unsafe)
             if not self.control.matches_identity(obs):
@@ -297,7 +394,7 @@ class WindowMission:
                     or item["t"] > deadline + 1.e-9 or _number(obs.get("t")) != item["t"]
                     or not 0. <= pose["t"] - item["t"] <= self.cfg.max_age_s + 1.e-9
                     or not self._stereo_measurement(item) or not self.control.matches_identity(obs)
-                    or self._unsafe(obs)):
+                    or self.unsafe(obs)):
                 return False
             point = self._stereo_point(obs)
             if np.linalg.norm(point - ref) > .15 or last is not None and np.linalg.norm(point - last) > .15:
@@ -327,7 +424,7 @@ class WindowMission:
             if (other["via"] != "yolo" or other.get("raw_quad") is None
                     or not obs or not obs.get("seen") or _number(obs.get("z")) is None):
                 continue
-            unsafe = self._unsafe(obs)
+            unsafe = self.unsafe(obs)
             if unsafe:
                 raise ValueError(unsafe)
             if pending:
@@ -366,7 +463,8 @@ class WindowMission:
                 and _number(pose.get("yaw")) is not None and rot.shape == (3, 3)
                 and np.allclose(rot.T @ rot, np.eye(3), atol=1.e-5) and np.linalg.det(rot) < 0)
 
-    def update(self, pose, frame, *, visible_pane=True, visible_conflict=False, auxiliary=(), requests=()):
+    def update(self, pose, frame, *, visible_pane=True, visible_conflict=False, auxiliary=(), requests=(),
+               prediction_veto=False, preview_ambiguous=False):
         """frame 为刚送达的新采集帧或 None。每个控制周期重新计算，缺测不可沿用速度。"""
         t, cfg = pose["t"], self.cfg
         if self.stage in ("MANUAL", "HOLD"):
@@ -380,8 +478,15 @@ class WindowMission:
                 self.stage, self.reason = "SELECT", "click_in_camera"
             return _stop(self.reason)
         visible_pane = visible_pane and not visible_conflict
+        self.landmark.tick(pose)
+        gap = frame is None and not auxiliary
         previous = self.last_packet
         if self._fresh(frame, t):
+            self.veto_prediction(frame)
+            if frame.get("weak_ambiguity") or frame.get("via") == "ambiguous":
+                self.landmark.weaken(frame["seq"], frame["t"])
+            gap = (not auxiliary and frame.get("via") == "lost" and not (frame.get("obs") or {}).get("seen")
+                   and frame.get("fit_reason") not in _REJECT_FIT + _CONFLICTS)
             if auxiliary and not visible_conflict:
                 try:
                     self._auxiliary_seen(pose, frame, auxiliary)
@@ -430,9 +535,11 @@ class WindowMission:
             except ValueError as exc:
                 return self.hold(str(exc))
         conflict = frame is not None and frame.get("fit_reason") in _CONFLICTS
+        if visible_conflict:
+            self.prediction_after = self.motion_after = t
         if visible and (self.stage == "PENDING" or self.control is not None
                         or conflict or visible_conflict):
-            unsafe = self._unsafe(obs)
+            unsafe = self.unsafe(obs)
             if unsafe:
                 return self.hold(unsafe)
         if self.stage == "PENDING":
@@ -477,6 +584,14 @@ class WindowMission:
                 return self.hold("recheck_timeout")
         if self.control is not None and visible_conflict:
             # 当前画面只可否决。复核从冲突后的曝光开始，失败次数由送达帧独立累计。
+            if preview_ambiguous and not auxiliary:
+                try:
+                    if self._identity_pair(pose, frame):
+                        # 只记最后看见同格的曝光时刻。下方 suspend 清掉所有票据，
+                        # 不改原精解、窗位信用、过期锁或重锁硬截止。
+                        self.last_identity = self.last_seen = frame["t"]
+                except ValueError as exc:
+                    return self.hold(str(exc))
             self.conflict_at = t
             if not self.control.suspend():
                 return self.hold("ambiguous_target")
@@ -559,9 +674,14 @@ class WindowMission:
             self.control.control.reset_arrival()
             # 当帧四角和独立双目中心仍对得上时，多帧残差超限只算空拍。
             # 上一票最多保留 0.65 s，不能用本拍完成、延长或更新它。
-            if not measured_quad or self.last_identity != t:
+            # 真正的弱空拍才可保留首票。拿到了双目实测但没通过身份或几何检查，
+            # 仍按原规则撤销首票，不能把反证当作缺测。
+            weak_gap = (self.stage == "DOCKED" and frame.get("weak_ambiguity") and via == "lost"
+                        and gap and not visible_conflict)
+            if (not measured_quad or self.last_identity != t) and not weak_gap:
                 self.control.control.relock_vote = None
-            if self.control.rechecking and (self.stage != "DOCKED" or via not in ("lost", "flow")):
+            if self.control.rechecking and (self.stage != "DOCKED" or via not in ("lost", "flow")
+                                            or frame.get("weak_ambiguity") and not weak_gap):
                 self.control.suspend()
         delivered = [(frame["seq"], obs)] if measured and not rejected_fit else []
         pending = self.control.rechecking
@@ -600,6 +720,7 @@ class WindowMission:
                     # 首张 YOLO 支持的双目实测已通过冻结窗位核对，可证明下一张
                     # 独立跟边的来源。只记曝光时刻，既不续锁也不延长身份时限。
                     self.last_supported = frame["t"]
+                    self.identity_capture = frame["t"] if self._pair_support(frame) else None
                 if boxed_vote and self.control.control.lock_valid(t):
                     # 新歧义清空票数。保留已核实精解争取的原地等待时间，不能
                     # 改写 last_seen 或续锁。再获首票也受原截止加一轮复核的硬上限。
@@ -618,15 +739,35 @@ class WindowMission:
         if self.control.control.relocking:
             self.reason = "await_relock"
             return _stop(self.reason)
-        if self.stage == "DOCKED":
-            # 到位后只允许新精解触发低速修正。缺帧、重新取景等分支不得驱动飞机。
-            if "hover_axes" in cmd:
-                return cmd
+        guide = self.control.control
+        if identifiable and guide.identity is not None and guide.identity[0] == t:
+            self.landmark.accept(frame, guide.identity, docked=guide.docked,
+                                 dock_reference=guide.dock_reference)
+        # 引导器首次到位时已经冻结参照。先同步阶段并无条件刹停，不能让
+        # 到位前计算的残余速度在旧包否决分支造成内外阶段不一致。
+        if self.stage == "APPROACH" and cmd["arrived"]:
+            self.stage = "DOCKED"
+            self.veto_prediction(frame)
+            return dict(_stop(self.reason), stage="maintain", arrived=True)
+        # 有同窗参照后，反证之前拍到的图不能继续驱动抵近或悬停修正。
+        if (guide.identity is not None and frame and frame["t"] < self.motion_after
+                and (any(cmd["v"]) or cmd["yaw_rate"])):
             self.reason = "await_verification"
             return _stop(self.reason)
-        if cmd["arrived"]:
-            self.stage = "DOCKED"
-            return dict(_stop(self.reason), stage="maintain", arrived=True)
+        if self.stage == "DOCKED":
+            if "hover_axes" in cmd:
+                return cmd
+            # 缺测只能在授权有效且没有几何冲突的短窗口内沿窗面限速保持。
+            # 拒收包、重锁、冲突复核及到期都不得使用此分支。
+            if (gap and self.reason == "await_fresh_frame" and not prediction_veto
+                    and not visible_conflict and self.landmark.reference is not None
+                    and self.landmark.reference[0] > self.prediction_after):
+                predicted = landmark_hold(self.landmark, pose, guide)
+                if predicted is not None:
+                    self.reason = predicted["reason"]
+                    return predicted
+            self.reason = "await_verification"
+            return _stop(self.reason)
         cmd["v"] = _limit(np.asarray(cmd["v"]), cfg.max_speed_mps).tolist()
         cmd["yaw_rate"] = float(np.clip(cmd["yaw_rate"], -cfg.max_yaw_dps, cfg.max_yaw_dps))
         return cmd
