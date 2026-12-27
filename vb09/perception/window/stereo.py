@@ -65,8 +65,8 @@ def _edge_disparity(a, b, start, end, ratio, rx, ry, limit, cfg):
     return d
 
 
-def match_window(left, right, quad, cfg, camera):
-    """返回 TL/TR/BR/BL 的四个水平视差。无局部支持处返回 None，保留原有 LK 基线。"""
+def match_window(left, right, quad, cfg, camera, *, conflicts=None):
+    """返回 TL/TR/BR/BL 的水平视差。可用空集合接收 NCC 与光流明确冲突的角序号。"""
     import cv2
     q = np.ascontiguousarray(quad, dtype=np.float32)
     if q.shape != (4, 2) or not np.isfinite(q).all():
@@ -106,6 +106,8 @@ def match_window(left, right, quad, cfg, camera):
             if gap <= cfg.max_disp_residual_px:
                 agreed += 1
             elif gap > 1.5 * cfg.max_disp_residual_px:
+                if conflicts is not None:
+                    conflicts.add(i)
                 d = None
         out.append(d)
     if agreed < 2:

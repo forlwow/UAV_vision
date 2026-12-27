@@ -240,6 +240,7 @@ class WindowGuidance:
             fit = self._check_fit(obs, t, p, measured_ray, optical, z)
         except ValueError as exc:
             return self._stop(str(exc))
+        no_plane = fit is None
         side = self._direction(t, bearing, _number(obs.get("angle")))
         if z is not None:
             # 校正相机俯仰和离轴视角，先转成局部世界点，降低滤波延迟。
@@ -313,6 +314,16 @@ class WindowGuidance:
         forward, right = _axes(heading)
         d, alpha, lower, reserve = self._clearance(delta, normal, v, dt, sd, sa)
         if reserve <= .05:
+            # 缺少一致粗角时仍按 50° 不确定度停车。只有无锁、同格有实测深度、
+            # 尚在目标距离以外且按当前速度能刹住时，可在原地等候重新测角。
+            if (self.hover is not None and no_plane and self.lock is None and not self.docked
+                    and side is None and z is not None and z >= self.target):
+                angle = _number(obs.get("angle"), 0.)
+                speed = float(np.linalg.norm(v))
+                direct = np.hypot(current[0], current[2]) * cos(radians(angle))
+                stop = speed * dt + speed**2 / (2. * self.brake)
+                if abs(angle) < 70. and min(direct, z) - sd - stop > self.safety + .05:
+                    return self._stop("await_heading")
             return self._stop("braking_margin")
         if self.docked and self.hover is not None and (not fine or z is None):
             return self._stop("await_verification")

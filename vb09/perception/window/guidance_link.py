@@ -1,7 +1,7 @@
 """单窗仿真交接。曝光和控制共用一个单调时钟及局部坐标系，不发送指令。"""
 import numpy as np
 
-from .guidance import WindowGuidance, _number, _vec, _wrap, _yaw
+from .guidance import WindowGuidance, _LOCK_MAX_AGE_S, _number, _vec, _wrap, _yaw
 
 
 def _stop(reason):
@@ -86,16 +86,70 @@ class Approach:
         self.turning = False
         self.rechecking = False
         self.first_match = None
+        # 仅用于确认中途短时丢失后看到的仍是原窗，禁止拿它代替精解或推进。
+        self.coarse = None
+        self.require_heading = False
 
     def suspend(self):
         """已确认的视觉任务暂遇歧义。保留原目标作比较，禁止用预估推进。"""
-        if self.control.lock is None or self.blind:
+        if self.blind or (self.control.lock is None and (self.coarse is None or self.control.docked)):
             return False
         if not self.rechecking:
             self.control.suspend()
             self.rechecking = True
         self.first_match = None
         return True
+
+    @staticmethod
+    def _point(obs):
+        ray = np.asarray(obs["box_ray"])
+        return np.asarray(obs["p"]) + ray * (obs["z"] / (ray @ obs["optical"]))
+
+    def _same_pane(self, obs, previous=None):
+        """比较独立双目深度与世界系横向偏差。冻结点仅用于否决，不参与控制。"""
+        if obs.get("z") is None:
+            return None
+        lock = self.control.lock
+        ref = lock if lock is not None else self.coarse
+        if ref is None or obs["t"] - ref[0] > _LOCK_MAX_AGE_S + 1.e-9:
+            return None
+        p = np.asarray(obs["p"])
+        ray = np.asarray(obs["box_ray"])
+        fit = self.control._check_fit(obs, obs["t"], p, ray, np.asarray(obs["optical"]), obs["z"],
+                                      commit=False)
+        if self.control.docked and (fit is None or not fit[-1]):
+            return None
+        point = self._point(obs)
+        for center in (ref[1], previous[0] if previous is not None else None):
+            if center is None:
+                continue
+            diff = point - center
+            along = float(diff @ ray)
+            if abs(along) > max(.3, .1 * obs["z"]) or np.linalg.norm(diff - along * ray) > .15:
+                raise ValueError("lock_conflict")
+        heading = None
+        if self.require_heading:
+            # 仅用新曝光形成世界系朝向共识。没有方向时双目深度不能代替它。
+            angle = _number(obs.get("angle"))
+            if fit is not None and fit[-1]:
+                heading = _yaw(-fit[1])
+            elif angle is not None and abs(angle) < 70.:
+                heading = _yaw(ray) + angle
+            if heading is None or (previous is not None and abs(_wrap(heading - previous[1])) > 6.):
+                return None
+        return point, heading, obs["t"]
+
+    def corroborates(self, exposure, pose):
+        """同拍被更新的空帧覆盖的实测只能证明身份，绝不更新控制器状态。"""
+        if (self.rechecking or self.invalid or self.blind or exposure.get("pose_ok") is not True
+                or exposure.get("reset") or (exposure.get("world_id"), exposure.get("reset_id")) != self.origin):
+            return False
+        current = compensate(exposure, pose)
+        if current.get("z") is None:
+            return False
+        if current["z"] <= self.control.safety:
+            raise ValueError("short_range")
+        return self._same_pane(current) is not None
 
     @property
     def blind(self):
@@ -131,11 +185,13 @@ class Approach:
             self.invalid = True
             return self._reject("restart_after_pose_loss")
         self.last_time = t
-        if self.rechecking:
+        if self.rechecking and self.control.lock is not None:
             try:
                 self.control.guard_reference(pose)
             except ValueError as exc:
                 return self._reject(str(exc))
+        elif self.rechecking and (self.coarse is None or t - self.coarse[0] > _LOCK_MAX_AGE_S + 1.e-9):
+            return self._reject("recheck_timeout")
         valid = []
         for seq, obs in delivered:
             if not isinstance(obs, dict):
@@ -154,6 +210,7 @@ class Approach:
             current = compensate(obs, pose)
         except (TypeError, KeyError, ValueError) as exc:
             return self._reject(str(exc), seq)
+        prior = self.coarse
         if current.get("seen"):
             # 偏轴取景也受保护。历史深度已经按相对位姿补偿至本控制周期。
             if current.get("z") is not None and current["z"] <= self.control.safety:
@@ -167,7 +224,12 @@ class Approach:
                 return self._reject("outside_view", seq)
             if self.rechecking:
                 try:
-                    accepted = self.control.verify_reference(current, self.first_match)
+                    if self.control.lock is not None:
+                        accepted = self.control.verify_reference(current, self.first_match)
+                    elif measured_quad:
+                        accepted = self._same_pane(current, self.first_match)
+                    else:
+                        accepted = None
                 except ValueError as exc:
                     return self._reject(str(exc), seq)
                 if accepted is None or not measured_quad:
@@ -175,8 +237,13 @@ class Approach:
                 if self.first_match is None:
                     self.first_match = accepted
                     return self._reject("recheck_once", seq)
+                if self.require_heading:
+                    self.control.headings.append((self.first_match[2], self.first_match[1]))
+                    self.require_heading = False
                 self.first_match = None
                 self.rechecking = False
+            if measured_quad and current.get("z") is not None:
+                self.coarse = (self.last_capture, self._point(current))
             self.turning = abs(turn) > (4. if self.turning else 10.)
             if self.turning:
                 self.control.reset_arrival()
@@ -185,6 +252,13 @@ class Approach:
         elif self.rechecking:
             return self._reject("ambiguous_wait", seq)
         cmd = self.control.step(current)
+        if cmd["reason"] == "await_heading":
+            # 过不了制动门限的帧只能触发停车，不得用它覆盖原窗参照。
+            self.coarse = prior
+            if not measured_quad or not self.suspend():
+                return self._reject("braking_margin", seq)
+            self.require_heading = True
+            return self._reject("ambiguous_wait", seq)
         if self.terminal is None:
             return cmd, seq, False
         frozen = self.terminal.observe(current, cmd)

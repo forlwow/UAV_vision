@@ -44,13 +44,14 @@ class Association:
     """一次人工点选绑定一格窗。坐标系与 GuidanceObserver 一致，像素系右下前。"""
 
     def __init__(self, camera):
+        self.camera = tuple(camera)
         w, h, self.f, cx, cy, _ = camera
         self.pp = np.array([cx, cy])
         self.size = (w, h)
         self.box = self.quad = self.world_quad = None
         self.update_depth = False
 
-    def bind(self, box, sensors, raw_quad=None, click_px=None):
+    def bind(self, box, sensors, raw_quad=None, click_px=None, *, outline_image=None):
         b = _box(box)
         if np.any(b[:2] < 0) or np.any(b[2:] > self.size):
             raise ValueError("bad_box")
@@ -67,6 +68,7 @@ class Association:
                                        or not np.all((b[:2] < self.click) & (self.click < b[2:]))):
             raise ValueError("bad_aim")
         self.prev = self.flow_box = None
+        self.outline_image = outline_image
         self.misses = self.without_quad = 0
         self.stamp = sensors.get("t")
         self.world_quad = self.world_stamp = None
@@ -180,11 +182,29 @@ class Association:
             return self._same_extent(box, ref, .90) and _iou(box, ref) >= .80
         return self._same_extent(box, ref) and _iou(box, ref) >= .65
 
+    def _verify_pane(self, b, pane, p, rot):
+        if not self._guard(b, p, rot):
+            return "ambiguous", None, None
+        if self.quad is None and self.click is not None:
+            xy = self._project_points(self.click[None], p, rot)
+            if xy is None or not _contains(pane["raw_quad"], xy[0]):
+                return "ambiguous", None, None
+        return "yolo", b, pane
+
+    def _trusted(self, b, predicted, p, rot):
+        # 暂选框、单次点击和只靠光流维持的历史不能解除整排否决。
+        return (self.seed is not None and self.seed_z is not None and self.seed_age >= 2
+                and self.without_quad <= 2 and self._same_extent(b, predicted, .90)
+                and _iou(b, predicted) >= .80 and self._guard(b, p, rot, strict=True))
+
     def _identify(self, detections, predicted, p, rot):
+        def trusted(b):
+            return self._trusted(b, predicted, p, rot)
+
         # 先在预测的原窗内找当帧实测四角。即使 YOLO 同时给出整扇、半扇和
         # 多格合并框，唯一同窗轮廓也可以独立完成关联。编号只作插件提示。
         nearby, matches = False, []
-        for pane in pane_candidates(detections):
+        for pane in pane_candidates(detections, trusted=trusted):
             b = np.asarray(pane["box"])
             iou = _iou(b, predicted)
             nearby |= iou >= .35
@@ -194,13 +214,7 @@ class Association:
             if len(matches) != 1:
                 return "ambiguous", None, None
             b, pane = matches[0]
-            if not self._guard(b, p, rot):
-                return "ambiguous", None, None
-            if self.quad is None and self.click is not None:
-                xy = self._project_points(self.click[None], p, rot)
-                if xy is None or not _contains(pane["raw_quad"], xy[0]):
-                    return "ambiguous", None, None
-            return "yolo", b, pane
+            return self._verify_pane(b, pane, p, rot)
 
         # 缺角只能短时借用尺寸与位置都吻合的当帧框。始终相对上一次实测
         # 四角复核，禁止从多个逐次缩小的框链式更新到局部或漂向相邻窗。
@@ -218,7 +232,66 @@ class Association:
             return "ambiguous", None, None
         return "tentative", b, None
 
-    def match(self, left, detections, sensors):
+    def _verify_local(self, pane, detections, predicted, p, rot):
+        """局部双目测量只能补原窗，不能借邻窗、合框或预测框重选。"""
+        try:
+            b = _box(pane["box"])
+            q = _pane_quad(pane["raw_quad"], self.size)
+            right = _pane_quad(pane["right_quad"], self.size)
+            depth = float(pane["stereo_depth_m"])
+            index = pane["index"]
+            if (pane["corner_source"] != "stereo_lines" or not np.isfinite(depth) or depth <= 0.
+                    or not isinstance(index, (int, np.integer)) or not 0 <= index < len(detections["boxes"])
+                    or detections["scores"][index] <= 0
+                    or not np.allclose(b, np.r_[q.min(0), q.max(0)])
+                    or np.min(b[2:] - b[:2]) < detections.get("min_box_px", 12.)
+                    or _iou(b, predicted) < .60 or not self._same_extent(b, predicted)
+                    or spans_row(detections["boxes"], b[:2], b[2:])):
+                return "ambiguous", None, None
+        except (ValueError, KeyError, TypeError, IndexError, OverflowError):
+            return "ambiguous", None, None
+        local = dict(pane, raw_quad=q.tolist(), right_quad=right.tolist(), track=None,
+                     stereo_depth_m=depth)
+        return self._verify_pane(b, local, p, rot)
+
+    def _follow(self, left, right, gray, detections, predicted, p, rot, t, via, cfg):
+        """已选连排格才复测同一条边。真有两个同尺度候选时禁止用跟踪强行选一个。"""
+        from .pane_follow import follow_pane
+        if (self.outline_image is None or self.quad is None or t is None or self.stamp is None
+                or not 0. < t - self.stamp <= min(.60, cfg.lost_timeout) + 1.e-9):
+            return None
+        if via == "ambiguous":
+            outlines = [np.asarray(item["box"]) for item in pane_candidates(detections)]
+            if any(_iou(b, predicted) >= .35 and self._same_extent(b, predicted) for b in outlines):
+                return None
+        projected = self._project_points(self.quad, p, rot)
+        if projected is None:
+            return None
+        match = follow_pane((self.outline_image, np.float32(self.quad)), gray, left, right,
+                            projected, self.camera, cfg)
+        if match is None:
+            return None
+        b = np.asarray(match["box"])
+        if spans_row(detections["boxes"], b[:2], b[2:], confirmed=self._trusted(b, predicted, p, rot)):
+            return "ambiguous", None, None
+        if (not self._same_extent(b, predicted, .87) or _iou(b, predicted) < .78
+                or not self._guard(b, p, rot)
+                or np.min(b[2:] - b[:2]) < detections.get("min_box_px", 12.)):
+            return None
+        support = [(float(_iou(b, _box(x))), i) for i, x in enumerate(detections["boxes"])
+                   if detections["scores"][i] > 0.]
+        if not support or max(support)[0] < max(.45, detections.get("box_iou", .30)):
+            return None
+        if via == "ambiguous":
+            similar = [_box(detections["boxes"][i]) for overlap, i in support
+                       if overlap > .42 and self._same_extent(_box(detections["boxes"][i]), predicted)]
+            if (any(_iou(a, b2) < .5 for a in similar for b2 in similar)
+                    or self.seed_z is None or not self._guard(b, p, rot, strict=True)):
+                return None
+        match["index"] = max(support)[1]
+        return self._verify_pane(b, match, p, rot)
+
+    def match(self, left, detections, sensors, *, local_pane=None, right=None, cfg=None):
         import cv2
         out = dict(box=None, raw_quad=None, via="lost", track=None)
         if self.box is None:
@@ -236,6 +309,21 @@ class Association:
         cur = pane = None
         if predicted is not None:
             out["via"], cur, pane = self._identify(detections, predicted, p, rot)
+            followed = (self._follow(left, right, gray, detections, predicted, p, rot, t, out["via"], cfg)
+                        if right is not None and cfg is not None else None)
+            if followed is not None:
+                out["via"], cur, pane = followed
+            elif local_pane is not None and out["via"] in ("lost", "tentative"):
+                local = local_pane(predicted.copy())
+                if local is not None:
+                    out["via"], cur, pane = self._verify_local(local, detections, predicted, p, rot)
+            # 跟边失效后重新找线可能从内沿跳到外沿。近时的投影只用来
+            # 拒绝突变，不能代替测量或把新边写回上一帧的跟踪参考。
+            if (pane is not None and self.outline_image is not None and self.world_quad is not None
+                    and t is not None and self.stamp is not None and 0. < t - self.stamp <= .60 + 1.e-9
+                    and np.max(np.abs((cur[2:]-cur[:2]) - (predicted[2:]-predicted[:2]))) > 18.
+                    and not self._same_extent(cur, predicted, .925)):
+                out["via"], cur, pane = "ambiguous", None, None
         self.misses = self.misses + 1 if cur is None else 0
         self.without_quad = self.without_quad + 1 if pane is None else 0
         if (out["via"] == "tentative" and self.quad is not None and self.without_quad <= 2
@@ -254,6 +342,8 @@ class Association:
             out["via"] = "lost"
             return out
         if pane is not None:
+            if self.outline_image is not None:
+                self.outline_image = gray
             self.box, self.p, self.rot, self.stamp = cur.copy(), p, rot, t
             self.quad = np.asarray(pane["raw_quad"])
             if self.seed is None:
@@ -262,6 +352,10 @@ class Association:
                 self.seed_age += 1
             self.update_depth = True
             out["raw_quad"], out["track"] = pane["raw_quad"], pane["track"]
+            if pane.get("corner_source") == "stereo_lines":
+                out["followed_edges"] = pane.get("followed_edges", False)
+                for key in ("corner_source", "right_quad", "stereo_depth_m"):
+                    out[key] = pane[key]
         if self.quad is not None:
             self.prev, self.flow_box = gray, cur.copy()
         out["box"] = cur.tolist()

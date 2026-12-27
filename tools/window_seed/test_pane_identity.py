@@ -105,6 +105,18 @@ class PickTest(unittest.TestCase):
         self.assertFalse(pane_candidates(detected([BOX, small], [pane(small)])))
         self.assertIsNone(pick_pane(detected([BOX, small], [pane(small)]), (150., 95.)))
 
+    def test_small_transom_needs_direct_support_and_an_aligned_peer(self):
+        outer = [25., 45., 360., 260.]
+        upper, peer = [130., 50., 210., 90.], [217., 52., 297., 92.]
+        for boxes in ([outer, upper], [outer, upper, [215., 65., 295., 105.]],
+                      [outer, upper, [217., 50., 259., 90.]],
+                      [outer, peer, [130., 50., 192., 90.]]):
+            self.assertFalse(pane_candidates(detected(boxes, [pane(upper)])))
+        d = detected([outer, upper, peer], [pane(upper)], scores=[.98, .05, .08])
+        self.assertEqual(pick_pane(d, (160., 75.))["raw_quad"], corners(upper))
+        self.assertIsNone(pick_pane(d, (160., 120.)))
+        self.assertFalse(pane_candidates(dict(d, scores=[.98, .05, 0.])))
+
 
 class AssociationTest(unittest.TestCase):
     def setUp(self):
@@ -127,6 +139,74 @@ class AssociationTest(unittest.TestCase):
         shift = [132., 70., 232., 230.]
         self.assertEqual(self.step(detected([shift], [pane(shift)]), 1.3)["via"], "ambiguous")
         self.assertEqual(self.step(detected([BOX], [pane()]), 1.4)["raw_quad"], corners(BOX))
+
+    def test_partial_strips_do_not_overrule_stable_pane_but_real_row_does(self):
+        strips = [[120., 70., 156., 230.], [156., 70., 191., 191.], [191., 70., 220., 178.]]
+        d = detected([BOX] + strips, [pane()])
+        self.assertIsNone(pick_pane(d, (160., 95.)))
+        self.assertEqual(self.step(d, 1.1)["via"], "ambiguous")
+        self.obj.depth(4.)
+        for t in (1.2, 1.4):
+            self.step(detected([BOX], [pane()]), t)
+            self.obj.depth(4.)
+        self.assertEqual(self.step(d, 1.6)["raw_quad"], corners(BOX))
+        # 两个贯通的子格与另一个较短的子格是强冲突，重复框不能算两格。
+        duplicate = detected([BOX] + strips + [strips[0]], [pane()])
+        self.assertEqual(self.step(duplicate, 1.8)["raw_quad"], corners(BOX))
+        strips[1][-1] = 225.
+        self.assertEqual(self.step(d, 2.)["via"], "ambiguous")
+        self.assertIsNone(self.step(d, 2.2)["box"])
+
+    @staticmethod
+    def local_result(b=BOX):
+        right = (np.asarray(corners(b)) - [3., 0.]).tolist()
+        return dict(box=b, raw_quad=corners(b), right_quad=right, track=None, index=0,
+                    corner_source="stereo_lines", stereo_depth_m=4.)
+
+    def test_local_measurement_only_fills_missing_or_tentative_quad(self):
+        def local(predicted):
+            np.testing.assert_allclose(predicted, BOX)
+            return self.local_result()
+
+        def unexpected(_):
+            self.fail("不允许以局部补角覆盖插件实测或硬歧义")
+
+        for t, det in ((1.2, detected([BOX])), (1.4, detected([[20., 30., 360., 240.]]))):
+            result = self.obj.match(self.image, det, dict(self.pose, t=t), local_pane=local)
+            self.assertEqual(result["via"], "yolo")
+            for key in ("raw_quad", "right_quad", "corner_source", "stereo_depth_m"):
+                self.assertEqual(result[key], self.local_result()[key])
+        for count, via in ((1, "yolo"), (2, "ambiguous")):
+            result = self.obj.match(self.image, detected([BOX], [pane()] * count),
+                                    dict(self.pose, t=1.4 + .2 * count), local_pane=unexpected)
+            self.assertEqual(result["via"], via)
+            self.assertNotIn("corner_source", result)
+
+    def test_local_measurement_cannot_change_click_or_original_reference(self):
+        self.obj.bind(BOX, self.pose, click_px=(123., 100.))
+        shifted = [130., 70., 230., 230.]
+        for b in (shifted, [226., 70., 326., 230.]):
+            result = self.obj.match(self.image, detected([BOX]), dict(self.pose, t=1.1),
+                                    local_pane=lambda _: self.local_result(b))
+            self.assertEqual(result["via"], "ambiguous")
+            self.assertIsNone(result["raw_quad"])
+        self.obj.bind(BOX, self.pose, raw_quad=corners(BOX))
+        for i in range(1, 5):
+            b = [120. + 9*i, 70., 220. + 9*i, 230.]
+            result = self.obj.match(self.image, detected([b]), dict(self.pose, t=1.1 + i/10.),
+                                    local_pane=lambda _: self.local_result(b))
+            if i > 2:
+                self.assertEqual(result["via"], "ambiguous")
+                self.assertIsNone(result["box"])
+
+    def test_invalid_local_pair_does_not_refresh_history(self):
+        for bad in (dict(stereo_depth_m=np.nan), dict(index=1), dict(box=[120., 70., 217., 230.]),
+                    dict(right_quad=corners(BOX)[:3]), dict(corner_source="predicted")):
+            result = self.obj.match(self.image, detected([BOX]), dict(self.pose, t=1.2),
+                                    local_pane=lambda _: dict(self.local_result(), **bad))
+            self.assertEqual(result["via"], "ambiguous")
+            self.assertIsNone(result["box"])
+            self.assertEqual(self.obj.stamp, 1.)
 
     def test_reordered_yolo_or_new_id_cannot_switch_panes(self):
         neighbor = [226., 70., 326., 230.]

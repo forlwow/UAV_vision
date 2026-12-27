@@ -34,6 +34,7 @@ class WindowSettings:
     arrival_tol_m: float = _param(.02, "引导与保护", "首次到位误差", "最近五个控制周期至少三次通过复核，当前帧也须通过且垂距误差在此范围内才停车。调小可能延长抵近时间。", "m", .005, .05)
     brake_mps2: float = _param(1.45, "引导与保护", "制动减速度", "用于估算制动距离。设得越大，预留的减速距离越短。", "m/s²", .1, 2.5)
     max_age_s: float = _param(.45, "引导与保护", "观测有效期", "从采集时刻计时，过期结果不能用来推进。", "s", .01, .5)
+    confirm_timeout_s: float = _param(1.2, "引导与保护", "确认等待时限", "按 K 后等待新采集的同窗测量。等待时保持停止，超时需重新确认。不会延长单帧有效期。", "s", .1, 2.)
     safety_min_m: float = _param(WindowConfig.safety_min_m, "引导与保护", "视觉保护距离", "在此距离之外预留制动余量。必须小于停靠垂距。", "m", 3., 29.)
     position_min_m: float = _param(WindowConfig.position_min_m, "引导与保护", "观测下限", "低于此垂距不再拟合窗面。下调此值不改变保护距离。", "m", .01, 29.)
     lost_timeout: float = _param(WindowConfig.lost_timeout, "引导与保护", "丢失时限", "同窗有效观测中断超过该时长就停止引导，须重选并重新确认。", "s", .01, 30.)

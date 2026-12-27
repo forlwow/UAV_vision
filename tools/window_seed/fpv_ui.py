@@ -26,7 +26,7 @@ _STAGES = dict(PATROL="巡逻搜索", BRAKE="制动中", SELECT="等待选窗", 
                READY="等待确认", PENDING="等待新帧", APPROACH="视觉抵近", DOCKED="到位保持",
                MANUAL="已接管", HOLD="暂停保持")
 _HINTS = dict(PATROL="发现稳定候选后暂停", BRAKE="停稳后开放选窗",
-              SELECT="实线四角 · 虚线暂选 · V 换帧 · N 跳过", OBSERVE="请观察同窗测量结果",
+              SELECT="点击格内 · 缺角双目找边 · V 换帧 · N 跳过", OBSERVE="请观察同窗测量结果",
               READY="回控制终端按 K + 回车确认", PENDING="复核确认后采集的同窗新帧",
               APPROACH="M 或空格接管", DOCKED="视觉悬停  ·  M 接管  ·  C 重选",
               MANUAL="模拟引导已撤销  ·  T 恢复巡逻", HOLD="C 重选  ·  N 跳过")
@@ -48,7 +48,7 @@ _REASONS = dict(target_timeout="目标超时", invalid_pose="位姿失效", ambi
                 lock_conflict="窗面复核冲突", plugin_unavailable="检测插件不可用")
 _FIT = dict(fit="窗面拟合", collect="积累视图", no_quad="暂无四角", few_matches="匹配点不足",
             current_view_conflict="本帧不一致", slant_conflict="窗框方向冲突",
-            disparity_conflict="视差不一致", inactive="暂停观测")
+            disparity_conflict="视差不一致", stereo_line_conflict="双目边线冲突", inactive="暂停观测")
 
 
 @lru_cache(maxsize=2)
@@ -120,9 +120,10 @@ def render(left, state):
     top, foot = canvas[:_TOP], canvas[-_BOTTOM:]
     stage, reason, obs = state["stage"], state["reason"], state.get("obs") or {}
     precise = bool(obs.get("precise") or state["command"]["arrived"])
+    measured = state.get("raw_quad") is not None
     color = (_RED if stage == "HOLD" or reason in ("ambiguous_wait", "recheck_once")
              or state["via"] in ("lost", "ambiguous") else
-             _GREEN if precise else _BLUE if state["chosen"] else _GOLD)
+             _GREEN if precise else _BLUE if state["chosen"] or measured else _GOLD)
     if stage in ("SELECT", "BRAKE", "PATROL"):
         _candidates(scene, state, scale)
     elif state["box"] is not None:
@@ -136,7 +137,7 @@ def render(left, state):
             for point in polygon:
                 cv2.circle(scene, tuple(point), 4, color, -1, cv2.LINE_AA)
         cv2.drawMarker(scene, tuple((rect[:2]+rect[2:])//2), color, cv2.MARKER_CROSS, 17, 2)
-    target = "#%02d" % state["chosen"] if state["chosen"] else "--"
+    target = "#%02d" % state["chosen"] if state["chosen"] else ("CV" if measured else "--")
     _label(top, (16, 23), "窗户巡检   /   离线模拟", "WINDOW    /    SIM", _MUTED)
     _label(top, (246, 23), _STAGES[stage] + "   " + target, stage + "  " + target, color, 20)
     hint = ("C 重选  ·  M 或空格接管" if reason in ("ambiguous_wait", "recheck_once") else _HINTS[stage])
@@ -162,6 +163,8 @@ def render(left, state):
     source = "实测四角" if state.get("raw_quad") is not None else "单框"
     if state.get("corner_source") == "tracked_edges":
         source = "四边重测"
+    elif state.get("corner_source") == "stereo_lines":
+        source = "双目找边"
     info = ("四角候选 %d   原框 %d   巡逻命中 %d 帧" % (len(state.get("panes", [])), len(state["boxes"]), state["hits"])
             if state["via"] == "search" else
             "%s    %s" % (dict(yolo=source, tentative="暂选等四角", flow="光流参考", lost="丢框", ambiguous="同窗存疑",
@@ -276,7 +279,8 @@ class WindowPanel:
         if self.clicked:
             accepted = trial.click(*self.clicked)
             self.clicked = None
-            notice = "已选中，等就绪后在控制终端确认" if trial.chosen else "已暂选，等待同格四角"
+            measured = accepted and trial.association is not None and trial.association.quad is not None
+            notice = "已选中，等就绪后在控制终端确认" if measured else "已暂选，等待同格四角"
             print("[选窗] " + (notice if accepted else "未选中，请在单格窗内重试"), flush=True)
         # 窗口里误按的 K 和在就绪前到达的 K 一律丢弃。
         if self.view and self.view[0] == "READY":

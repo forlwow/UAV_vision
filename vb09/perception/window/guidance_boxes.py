@@ -103,7 +103,7 @@ def _pane_quad(value, size):
     return q
 
 
-def spans_row(boxes, lo, hi):
+def spans_row(boxes, lo, hi, *, confirmed=False):
     """多格外圈也可能有清晰四角。寻找沿同一方向排开的互不重叠子框。"""
     # 两个半框可能来自一格玻璃内的反射。至少三个并排、基本贯穿另一轴的框
     # 才凭这种证据否决外圈。按终点从小到大挑选，重复报框不重复计数。
@@ -118,6 +118,16 @@ def spans_row(boxes, lo, hi):
                     & (coverage[:, axis] <= .50))
         if children.sum() < 3:
             continue
+        # 已连续验证的单格内可能同时冒出三个半截反射框。要推翻这种历史，
+        # 至少应有两段独立的分格线索，子框同时贴近两端，不能只齐一端。
+        # 初选、缺角和没有稳定参考的情况下仍沿用保守的三框否决。
+        if confirmed:
+            aligned = children & (coverage[:, other] >= .85)
+            aligned_intervals = boxes[aligned, axis::2]
+            if (len(aligned_intervals) < 2
+                    or aligned_intervals[:, 0].max() < aligned_intervals[:, 1].min()
+                    - .05 * (hi[axis] - lo[axis])):
+                continue
         intervals = boxes[children, axis::2]
         intervals = (intervals - lo[axis]) / (hi[axis] - lo[axis])
         end, number = 0., 0
@@ -129,7 +139,22 @@ def spans_row(boxes, lo, hi):
     return False
 
 
-def pane_candidates(detections):
+def _aligned_neighbor(boxes, lo, hi):
+    """大框内仍有单格时，要求另一格与其贴边、同排且大小接近。"""
+    extent = hi - lo
+    ratio = (boxes[:, 2:] - boxes[:, :2]) / extent
+    alike = (ratio.min(axis=1) >= .85) & (ratio.max(axis=1) <= 1. / .85)
+    gap = (np.maximum(lo, boxes[:, :2]) - np.minimum(hi, boxes[:, 2:])) / extent
+    aligned = np.maximum(abs(boxes[:, :2] - lo), abs(boxes[:, 2:] - hi)) / extent
+    for axis in (0, 1):
+        # 两侧只允许窄窗棂或少量标框重叠，隔着明显空洞的框不是相邻格。
+        if np.any(alike & (gap[:, axis] >= -.05) & (gap[:, axis] <= .125)
+                  & (aligned[:, 1 - axis] <= .15)):
+            return True
+    return False
+
+
+def pane_candidates(detections, *, trusted=None):
     """从本帧合格框重新核对实测外轮廓。框只提供语义支持，位置取四角本身。"""
     boxes = np.asarray(detections["boxes"], dtype=float)
     scores = np.asarray(detections["scores"], dtype=float)
@@ -169,10 +194,15 @@ def pane_candidates(detections):
         # 只在一个方向变大，仍可为多格独立实测四角提供语义支持。
         ratio = extent / (hi - lo)
         normalized = span / (hi - lo)
-        if spans_row(boxes[eligible], lo, hi):
+        # 只有实测轮廓与独立的单格框重合，才允许用邻格或可靠历史解释冲突。
+        # 首帧不能凭单个子框、插件编号或预测框放过多格外圈。
+        direct = overlap[support] >= .80
+        known = direct and trusted is not None and trusted(np.r_[lo, hi])
+        if spans_row(boxes[eligible], lo, hi, confirmed=known):
             continue
         broad = eligible & (ratio.min(axis=1) >= 1.5) & (ratio.max(axis=1) >= 3.)
-        if np.any(broad & (normalized.max(axis=1) >= .80) & (normalized.min(axis=1) >= -.35)):
+        if (np.any(broad & (normalized.max(axis=1) >= .80) & (normalized.min(axis=1) >= -.35))
+                and not known and not (direct and _aligned_neighbor(boxes[eligible], lo, hi))):
             continue
         # 极狭长的检测，若旁边有更宽的同排窗，需先确认是否反光竖条。
         slim = int(np.argmin(hi - lo))

@@ -1,5 +1,6 @@
 """已选单窗的滚动多视图估计。仅用于离线引导，不改变正式固定窗位。"""
 from dataclasses import replace
+from math import atan2, degrees
 
 import numpy as np
 
@@ -12,6 +13,63 @@ from .multiview import View, _solve
 _DOWN = np.diag([1., -1., 1.])
 
 
+def slant_gap_deg(cam, normal, angle):
+    """同时消去相机偏航和目标在画面内的偏心角。"""
+    a = degrees(atan2(-normal[0], -normal[2]) - atan2(cam[0], cam[2]))
+    return abs((a - angle + 180.) % 360. - 180.)
+
+
+def _review_translation(views, camera, cfg, review, slant_deg):
+    """仅复核小幅同向的四角残差。只在临时副本修正每帧光心的面内分量。"""
+    # 放宽仅为了量出残差，视差仍用原门限。此解永远不直接作为观测。
+    limit = cfg.max_reprojection_px
+    review.update(status="diagnostic_conflict", frames=len(views))
+    raw = _solve(views, camera, replace(cfg, max_reprojection_px=2. * limit))
+    xyz = np.asarray(raw["corners_world_m"])
+    _, _, f, cx, cy, _ = camera
+    cam = np.array([(xyz - v.origin) @ v.rotation for v in views])
+    depth = cam[:, :, 2:]
+    err = cam[:, :, :2] * f / depth + [cx, cy] - np.array([v.uv for v in views])
+    mean = err.mean(axis=1)
+    common = np.linalg.norm(mean, axis=1)
+    shape = np.linalg.norm(err - mean[:, None], axis=2)
+    scale = depth.mean(axis=1)[:, 0] / f
+    review.update(raw_p95_px=raw["reprojection_p95_px"],
+                  raw_last_px=float(np.linalg.norm(err[-1], axis=1).max()),
+                  common_px=float(common.max()), common_m=float((common * scale).max()),
+                  shape_last_px=float(shape[-1].max()), shape_p95_px=float(np.percentile(shape, 95)))
+    # 共同平移不能解释某一边跳到窗棂另一侧、整窗换格或大幅错位。
+    if (review["common_px"] > min(4.95, 1.65 * limit) or review["common_m"] > .026
+            or review["shape_last_px"] > min(1.8, .60 * limit)
+            or review["shape_p95_px"] > min(2.1, .70 * limit)
+            or shape.max() > min(3., limit)):
+        review["status"] = "inconsistent"
+        raise ValueError("reprojection_conflict")
+    cap = min(1.5, .5 * limit)
+    delta = mean * (scale * np.minimum(1., cap / np.maximum(common, 1.e-9)))[:, None]
+    corrected = [replace(v, origin=v.origin + v.rotation[:, :2] @ d) for v, d in zip(views, delta)]
+    review.update(status="strict_conflict", correction_px=float(min(cap, common.max())),
+                  correction_m=float(np.linalg.norm(delta, axis=1).max()))
+    fit = _solve(corrected, camera, cfg)
+    # 不能靠修正增大视差角、缩小不确定度或越过观测下限。
+    for key in ("center_sigma_m", "normal_sigma_deg"):
+        fit[key] = max(raw[key], fit[key])
+    fit["parallax_deg"] = min(raw["parallax_deg"], fit["parallax_deg"])
+    actual = float((views[-1].origin - fit["center_world_m"]) @ fit["normal_world"])
+    fit["plane_distance_m"] = min(raw["plane_distance_m"], fit["plane_distance_m"], actual)
+    # 补偿解额外要求本帧上下边给出一致的独立斜视方向。用原始位姿检查。
+    latest = views[-1]
+    cam = latest.rotation.T @ (fit["center_world_m"] - latest.origin)
+    normal = latest.rotation.T @ fit["normal_world"]
+    gap = slant_gap_deg(cam, normal, slant_deg)
+    review.update(strict_p95_px=fit["reprojection_p95_px"], slant_gap_deg=gap)
+    if not gap <= 4. or fit["plane_distance_m"] < cfg.position_min_m:
+        review["status"] = "geometry_conflict"
+        raise ValueError("reprojection_conflict")
+    review["status"] = "accepted"
+    return fit
+
+
 class GuidanceFit:
     """每个已确认的窗格独占。输入当前真实匹配的四角，绝不以旧帧补观测。"""
 
@@ -22,6 +80,7 @@ class GuidanceFit:
             raise ValueError("insufficient_buffer")
         self.views = []
         self.last_stamp = None
+        self.pose_review = None
 
     def _worst_view(self, views):
         # 只为定位坏帧保留残差。最终对有效集合重新跑原始严格门限。
@@ -42,8 +101,9 @@ class GuidanceFit:
             scores.append(max(pixel / cfg.max_reprojection_px, error / cfg.max_disp_residual_px))
         return int(np.argmax(scores))
 
-    def add(self, stamp, p, rotation, quad, disp):
+    def add(self, stamp, p, rotation, quad, disp, *, review_slant_deg=None):
         """p 是校正左目光心，rotation 将相机右下前转至局部右上前。"""
+        self.pose_review = None
         cfg = self.cfg
         origin = _DOWN @ np.asarray(p, dtype=float)
         rot = _DOWN @ np.asarray(rotation, dtype=float)
@@ -77,7 +137,13 @@ class GuidanceFit:
         views = [v for v in views if stamp - v.stamp <= 3. * cfg.lost_timeout]
         while len(views) >= cfg.min_hits:
             try:
-                fit = _solve(views, self.camera, cfg)
+                try:
+                    fit = _solve(views, self.camera, cfg)
+                except ValueError as exc:
+                    if review_slant_deg is None or str(exc) != "reprojection_conflict":
+                        raise
+                    self.pose_review = {}
+                    fit = _review_translation(views, self.camera, cfg, self.pose_review, review_slant_deg)
             except (ValueError, np.linalg.LinAlgError):
                 rejected = views.pop(self._worst_view(views))
                 if rejected is current:

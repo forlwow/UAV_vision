@@ -117,6 +117,17 @@ class PanelTest(unittest.TestCase):
         self.show("OBSERVE")
         self.assertEqual(self.panel.poll(self.trial), "")
 
+    def test_local_stereo_click_does_not_need_plugin_number(self):
+        self.trial.chosen = None
+        self.trial.click.return_value = True
+        for quad, msg in ((np.ones((4, 2)), "已选中"), (None, "已暂选")):
+            self.show("SELECT")
+            self.trial.association.quad = quad
+            self.panel.clicked = (70., 100., 6)
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(self.panel.poll(self.trial), "")
+            self.assertIn(msg, output.getvalue())
+
     def test_confirm_requires_new_terminal_keys_and_cancel_wins(self):
         self.keys.return_value = "k\n"
         self.show("READY")

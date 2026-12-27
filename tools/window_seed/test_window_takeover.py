@@ -120,6 +120,22 @@ class TakeoverTest(unittest.TestCase):
         self.assertEqual(state["stage"], "HOLD")
         self.stopped(state)
 
+    def test_lost_ambiguous_frame_still_invalidates_older_pending_evidence(self):
+        self.ready()
+        self.stopped(self.step("k"))
+        self.stopped(self.step(delay=.4))
+        previous = self.seq
+        self.detector.extra = [[132, 90, 192, 210]]
+        self.stopped(self.step(delay=.8))
+        self.detector.extra = []
+        state = self.step(delay=.2)
+        self.assertEqual(state["source_seq"], previous)
+        self.assertEqual(state["stage"], "PENDING")
+        self.assertFalse(self.trial.mission.ranges)
+        self.stopped(state)
+        self.stopped(self.step(delay=.2))
+        self.assertEqual(self.step(delay=.2)["stage"], "APPROACH")
+
     def test_simultaneous_move_and_confirm_cannot_authorize(self):
         self.ready(delay=.2)
         old = self.seq
@@ -208,6 +224,28 @@ class TakeoverTest(unittest.TestCase):
         state = self.step("K")
         self.stopped(state)
         self.assertEqual(state["stage"], "HOLD")
+
+    def test_same_tick_late_pane_only_keeps_identity_when_newest_is_missing(self):
+        self.start()
+        mission = self.trial.mission
+        lock = mission.control.control.lock
+        # 前三拍超时，第四拍中的四角与第五拍的缺测一同在第六拍抵达。
+        self.detector.missing = True
+        for _ in range(3):
+            self.stopped(self.step(delay=.8))
+        self.detector.missing = False
+        older = self.step(delay=.4)
+        self.detector.missing = True
+        self.stopped(self.step(delay=.2))
+        state = self.step(delay=.2)
+        self.stopped(state)
+        self.assertEqual((state["source_seq"], state["source_via"]), (older["seq"]+1, "lost"))
+        self.assertEqual(state["auxiliary_seqs"], [older["seq"]])
+        self.assertEqual(mission.last_seen, older["t"])
+        self.assertIs(mission.control.control.lock, lock)
+        self.assertEqual(state["stage"], "APPROACH")
+        self.detector.missing = False
+        self.assertGreater(self.step()["command"]["v"][2], 0.)
 
     def test_expired_ready_key_is_not_buffered(self):
         self.ready()
