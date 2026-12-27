@@ -60,25 +60,43 @@ def _corners(gray, rough):
     return q if np.linalg.norm(q-rough, axis=1).max() < 5. else None
 
 
-def follow_pane(previous, gray, left, right, projected, camera, cfg):
+def _track(old, q, gray, guess, cfg, allow_retry=False):
+    """重复窗棂在粗金字塔上易混叠。失败时单独用细尺度复测，不能拼接两次的投票。"""
+    import cv2
+    retry = None
+    for level, size in ((2, 25), (1, 17)):
+        opts = dict(winSize=(size, size), maxLevel=level, flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
+        cur, ok, _ = cv2.calcOpticalFlowPyrLK(old, gray, q, guess.copy(), **opts)
+        back, valid, _ = cv2.calcOpticalFlowPyrLK(gray, old, cur, q.copy(), **opts)
+        good = ((ok[:, 0] > 0) & (valid[:, 0] > 0) & (np.linalg.norm(back-q, axis=1) <= min(1.5, cfg.max_fb_px))
+                & (np.linalg.norm(cur-guess, axis=1) < 12.))
+        if good.sum() < 3:
+            continue
+        cur[~good] = guess[~good] + np.median(cur[good]-guess[good], axis=0)
+        _check_quad(cur, gray.shape, cfg.min_edge_px)
+        reliable = good & ((_patches(gray, cur, 19)*_patches(old, q, 19)).sum(1) > .68)
+        if reliable.sum() < 3:
+            continue
+        uv = _corners(gray, cur)
+        if uv is not None:
+            return uv
+        # 单角可能吸到同窗的另一条平行边。其余三角的位移只能重置搜索中心，
+        # 仍须重新测得四条边并通过后续右目独立检查，不能填入预测角。
+        if allow_retry:
+            shift = np.median(cur[reliable]-guess[reliable], axis=0)
+            if np.count_nonzero(reliable & (np.linalg.norm(cur-guess-shift, axis=1) < 2.)) >= 3:
+                retry = guess + shift
+    return _corners(gray, retry) if retry is not None else None
+
+
+def follow_pane(previous, gray, left, right, projected, camera, cfg, allow_retry=False):
     """需有上一帧实测角、当前四边、右目对应及一致性验证，不使用预测点充数。"""
     import cv2
     old, q = previous
     guess = np.float32(projected)
     try:
         _check_quad(guess, gray.shape, cfg.min_edge_px)
-        opts = dict(winSize=(25, 25), maxLevel=2, flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
-        cur, ok, _ = cv2.calcOpticalFlowPyrLK(old, gray, q, guess.copy(), **opts)
-        back, valid, _ = cv2.calcOpticalFlowPyrLK(gray, old, cur, q.copy(), **opts)
-        good = ((ok[:, 0] > 0) & (valid[:, 0] > 0) & (np.linalg.norm(back-q, axis=1) <= 1.5)
-                & (np.linalg.norm(cur-guess, axis=1) < 12.))
-        if good.sum() < 3:
-            return None
-        cur[~good] = guess[~good] + np.median(cur[good]-guess[good], axis=0)
-        _check_quad(cur, gray.shape, cfg.min_edge_px)
-        if np.count_nonzero(good & ((_patches(gray, cur, 19)*_patches(old, q, 19)).sum(1) > .68)) < 3:
-            return None
-        uv = _corners(gray, cur)
+        uv = _track(old, q, gray, guess, cfg, allow_retry)
         if uv is None:
             return None
         _check_quad(uv, gray.shape, cfg.min_edge_px)
@@ -93,19 +111,41 @@ def follow_pane(previous, gray, left, right, projected, camera, cfg):
             if inliers.sum() < 3:
                 return None
             d[~inliers] = np.nan
-        peer = uv.copy()
-        peer[:, 0] -= np.where(np.isfinite(d), d, np.nanmedian(d))
-        found = _corners(cv2.cvtColor(right, cv2.COLOR_BGR2GRAY), peer)
-        if found is None:
-            return None
-        _check_quad(found, gray.shape, cfg.min_edge_px)
-        dx, dy = (uv-found).T
-        if (np.min(dx) < cfg.min_disp_px or np.max(np.abs(dy)) > cfg.max_y_px
-                or (np.isnan(d).any() and np.ptp(dx) > max(2., .25 * np.median(dx)))
-                or np.nanmax(np.abs(dx-d)) > 1.5*cfg.max_disp_residual_px):
-            return None
+        other = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
+        # 四角 LK 视差不一致会令搜索边倾斜。用统一平移再找一次右图实测线。
+        # 两种初值都沿用同一次独立视差和行坐标检查，不用中值代替右目交点。
+        fallback = None
+        for offset in (np.where(np.isfinite(d), d, np.nanmedian(d)), np.nanmedian(d)):
+            peer = uv.copy()
+            peer[:, 0] -= offset
+            found = _corners(other, peer)
+            if found is None:
+                continue
+            _check_quad(found, gray.shape, cfg.min_edge_px)
+            dx, dy = (uv-found).T
+            if (np.min(dx) < cfg.min_disp_px or np.max(np.abs(dy)) > cfg.max_y_px
+                    or (np.isnan(d).any() and np.ptp(dx) > max(2., .25 * np.median(dx)))):
+                continue
+            err = np.abs(dx-d)
+            if np.nanmax(err) <= 1.5 * cfg.max_disp_residual_px:
+                fallback = None
+                break
+            # 一处轻微交点分歧只可在其余三角严格一致时舍弃。保留原测量，
+            # 下游会禁用分歧角视差，不能借同一次光流或 NCC 再补回。
+            if (fallback is None and np.max(err) <= min(2., 2.*cfg.max_disp_residual_px)
+                    and np.sum(err <= min(.60, cfg.max_disp_residual_px)) == 3
+                    and np.max(np.abs(dy)) <= .75 and np.ptp(dx) <= max(2., .25*np.median(dx))):
+                fallback = found, int(np.argmax(err))
+        else:
+            if fallback is None:
+                return None
+            found, disputed = fallback
+            d[disputed] = np.nan
     except (ValueError, np.linalg.LinAlgError):
         return None
-    return dict(box=np.r_[uv.min(0), uv.max(0)].tolist(), raw_quad=uv.tolist(),
-                right_quad=found.tolist(), track=None, corner_source="stereo_lines",
-                stereo_depth_m=float(camera[2]*camera[-1]/np.nanmedian(d)), followed_edges=True)
+    result = dict(box=np.r_[uv.min(0), uv.max(0)].tolist(), raw_quad=uv.tolist(),
+                  right_quad=found.tolist(), track=None, corner_source="stereo_lines",
+                  stereo_depth_m=float(camera[2]*camera[-1]/np.nanmedian(d)), followed_edges=True)
+    if fallback is not None:
+        result["disputed_index"] = disputed
+    return result

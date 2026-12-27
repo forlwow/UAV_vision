@@ -36,6 +36,7 @@ _REASONS = dict(target_timeout="目标超时", invalid_pose="位姿失效", ambi
                 confirmation_expired="确认过期", await_stereo_range="等待可靠双目测距",
                 outside_handoff="未进入交接区间", unstable_range="测距波动大", observe_only="仅观测",
                 observation_error="检测异常，详见日志", await_verification="等待再次复核",
+                await_relock="停住，等待原窗精定位", relock_timeout="原窗复核超时，需重选",
                 hover_correct="超出死区，低速修正",
                 press_k_in_terminal="已满足交接条件", safety_distance="触及保护距离",
                 short_range="距离过近", braking_margin="制动余量不足", verified="到位已复核",
@@ -119,9 +120,12 @@ def render(left, state):
     scene[:] = cv2.resize(left, (_WIDTH, h))
     top, foot = canvas[:_TOP], canvas[-_BOTTOM:]
     stage, reason, obs = state["stage"], state["reason"], state.get("obs") or {}
-    precise = bool(obs.get("precise") or state["command"]["arrived"])
+    # 当前画面的测量可能仍在传输。抵近和保持只按控制器已接收的精解显示锁定状态。
+    tracking = stage in ("APPROACH", "DOCKED")
+    precise = state.get("lock_valid") if tracking else obs.get("precise")
+    expired = stage == "DOCKED" and not precise
     measured = state.get("raw_quad") is not None
-    color = (_RED if stage == "HOLD" or reason in ("ambiguous_wait", "recheck_once")
+    color = (_RED if expired or stage == "HOLD" or reason in ("ambiguous_wait", "recheck_once", "await_relock")
              or state["via"] in ("lost", "ambiguous") else
              _GREEN if precise else _BLUE if state["chosen"] or measured else _GOLD)
     if stage in ("SELECT", "BRAKE", "PATROL"):
@@ -139,8 +143,10 @@ def render(left, state):
         cv2.drawMarker(scene, tuple((rect[:2]+rect[2:])//2), color, cv2.MARKER_CROSS, 17, 2)
     target = "#%02d" % state["chosen"] if state["chosen"] else ("CV" if measured else "--")
     _label(top, (16, 23), "窗户巡检   /   离线模拟", "WINDOW    /    SIM", _MUTED)
-    _label(top, (246, 23), _STAGES[stage] + "   " + target, stage + "  " + target, color, 20)
-    hint = ("C 重选  ·  M 或空格接管" if reason in ("ambiguous_wait", "recheck_once") else _HINTS[stage])
+    title = "精定位失效" if expired else _STAGES[stage]
+    _label(top, (246, 23), title + "   " + target, ("RELOCK" if expired else stage) + "  " + target, color, 20)
+    hint = ("C 重选  ·  M 或空格接管" if expired or reason in ("ambiguous_wait", "recheck_once", "await_relock")
+            else _HINTS[stage])
     _label(top, (477, 23), hint, dict(SELECT="V next frame / N skip", READY="K + Enter in terminal",
            HOLD="C retry  /  N skip", MANUAL="T resume").get(stage, "M / Space takeover"), _WHITE, 16)
     _label(top, (831, 23), "帧  %06d" % state["seq"], "F %06d" % state["seq"], _MUTED, 16)
@@ -167,7 +173,7 @@ def render(left, state):
         source = "双目找边"
     info = ("四角候选 %d   原框 %d   巡逻命中 %d 帧" % (len(state.get("panes", [])), len(state["boxes"]), state["hits"])
             if state["via"] == "search" else
-            "%s    %s" % (dict(yolo=source, tentative="暂选等四角", flow="光流参考", lost="丢框", ambiguous="同窗存疑",
+            "%s    %s" % (dict(yolo=source, stereo="独立双目跟边", tentative="暂选等四角", flow="光流参考", lost="丢框", ambiguous="同窗存疑",
                                off="已停止").get(state["via"], state["via"]),
                           _FIT.get(state["fit_reason"], state["fit_reason"])))
     _label(foot, (353, 51), info + "    观测帧龄 " + age, status, _MUTED, 16)

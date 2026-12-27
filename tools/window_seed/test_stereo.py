@@ -10,7 +10,7 @@ else:
     import run_session
 from vb09.perception.window.config import WindowConfig
 from vb09.perception.window.plugin import _match
-from vb09.perception.window.stereo import _peak, match_window
+from vb09.perception.window.stereo import _peak, match_window, remeasure_sides
 
 
 CAMERA = [720, 480, 580., 360., 240., .08]
@@ -69,6 +69,24 @@ class StereoTest(unittest.TestCase):
         got = match_window(left, right, q, self.cfg, CAMERA)
         self.assertIsNone(got[0])
         self.assertIsNone(got[3])
+
+    def test_disputed_scale_requires_new_independent_image_evidence(self):
+        for yaw in (-30., 30.):
+            left, right, q, d = pair(yaw)
+            other = q.copy()
+            other[:, 0] -= d
+            a, b = left[:, :, 0].copy(), right[:, :, 0].copy()
+            def retry(values, peer=other, image=b):
+                return remeasure_sides(a, image, q, peer, values, CAMERA, self.cfg)
+            self.assertIsNone(retry(d))
+            noisy = (d + [.78, -.78, .78, -.78]).tolist()
+            np.testing.assert_allclose(retry(noisy), d, atol=.15)
+            self.assertIsNone(retry(noisy, image=np.zeros_like(b)))
+            self.assertIsNone(retry(noisy, peer=other + [3., 0.]))
+            noisy[0] = None
+            self.assertIsNone(retry(noisy)[0])
+            noisy[1] = None
+            self.assertIsNone(retry(noisy))
 
     def test_does_not_accept_vertical_shift_blank_or_zero_disparity(self):
         left, right, q, _ = pair()

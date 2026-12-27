@@ -1,7 +1,7 @@
 """单窗仿真交接。曝光和控制共用一个单调时钟及局部坐标系，不发送指令。"""
 import numpy as np
 
-from .guidance import WindowGuidance, _LOCK_MAX_AGE_S, _number, _vec, _wrap, _yaw
+from .guidance import WindowGuidance, _LOCK_MAX_AGE_S, _VOTE_SPAN_S, _number, _vec, _wrap, _yaw
 
 
 def _stop(reason):
@@ -85,7 +85,7 @@ class Approach:
         self.invalid = False
         self.turning = False
         self.rechecking = False
-        self.first_match = None
+        self.first_match = self.first_match_at = self.first_capture = None
         # 仅用于确认中途短时丢失后看到的仍是原窗，禁止拿它代替精解或推进。
         self.coarse = None
         self.require_heading = False
@@ -97,13 +97,29 @@ class Approach:
         if not self.rechecking:
             self.control.suspend()
             self.rechecking = True
-        self.first_match = None
+        self.first_match = self.first_match_at = self.first_capture = None
         return True
 
     @staticmethod
     def _point(obs):
         ray = np.asarray(obs["box_ray"])
         return np.asarray(obs["p"]) + ray * (obs["z"] / (ray @ obs["optical"]))
+
+    def matches_identity(self, obs):
+        """独立双目中心只用于身份计时，禁止在此更新姿态、精锁或复核票。"""
+        ref = self.control.identity if self.control.identity is not None else self.coarse
+        if (ref is None or obs.get("pose_ok") is not True or obs.get("reset")
+                or (obs.get("world_id"), obs.get("reset_id")) != self.origin):
+            return False
+        ray = _vec(obs.get("box_ray"), True)
+        axis = _vec(obs.get("optical"), True)
+        z, p = _number(obs.get("z")), _vec(obs.get("p"))
+        if (ray is None or axis is None or ray @ axis < .5 or p is None or z is None
+                or not self.control.safety < z < 30.):
+            return False
+        diff = p + ray * (z / (ray @ axis)) - ref[1]
+        along = float(diff @ ray)
+        return abs(along) <= max(.3, .1 * z) and np.linalg.norm(diff - along * ray) <= .15
 
     def _same_pane(self, obs, previous=None):
         """比较独立双目深度与世界系横向偏差。冻结点仅用于否决，不参与控制。"""
@@ -158,7 +174,8 @@ class Approach:
     def _reject(self, reason, seq=None, *, gap=False):
         self.control.reset_arrival(gap=gap)
         if not gap and reason != "recheck_once":
-            self.first_match = None
+            self.first_match = self.first_match_at = self.first_capture = None
+            self.control.relock_vote = None
         return _stop(reason), seq, False
 
     def step(self, pose, delivered=(), *, measured_quad=False):
@@ -192,6 +209,12 @@ class Approach:
                 return self._reject(str(exc))
         elif self.rechecking and (self.coarse is None or t - self.coarse[0] > _LOCK_MAX_AGE_S + 1.e-9):
             return self._reject("recheck_timeout")
+        self.control.expire_lock(t)
+        if self.control.relocking:
+            try:
+                self.control.guard_reference(pose, relock=True)
+            except ValueError as exc:
+                return self._reject(str(exc))
         valid = []
         for seq, obs in delivered:
             if not isinstance(obs, dict):
@@ -222,7 +245,26 @@ class Approach:
             turn = _wrap(_yaw(current["box_ray"]) - pose["yaw"])
             if abs(turn) > 50.:
                 return self._reject("outside_view", seq)
+            if (self.control.hover is not None and self.control.identity is None and prior is not None
+                    and not self.rechecking and measured_quad and current.get("z") is not None
+                    and (not self.matches_identity(obs) or not self.matches_identity(current))):
+                # 首次精锁前也不能把偏移的独立测距写成下一拍的粗窗位。
+                return self._reject("await_stereo_range", seq)
+            if (self.control.identity is not None and measured_quad and current.get("z") is not None
+                    and (not self.matches_identity(obs) or not self.matches_identity(current))):
+                # 同窗粗证据不合时只停车，绝不更新参照、取景或投票。
+                # 完整精解反对原窗仍按原有硬冲突处理。
+                try:
+                    self.control.verify_reference(current, None)
+                    self.control.guard_reference(pose, relock=self.control.relocking)
+                except ValueError as exc:
+                    return self._reject(str(exc), seq)
+                return self._reject("await_stereo_range", seq)
             if self.rechecking:
+                if self.first_match is not None and (
+                        t - self.first_match_at > _VOTE_SPAN_S + 1.e-9
+                        or self.last_capture - self.first_capture > _VOTE_SPAN_S + 1.e-9):
+                    self.first_match = self.first_match_at = self.first_capture = None
                 try:
                     if self.control.lock is not None:
                         accepted = self.control.verify_reference(current, self.first_match)
@@ -235,17 +277,32 @@ class Approach:
                 if accepted is None or not measured_quad:
                     return self._reject("ambiguous_wait", seq)
                 if self.first_match is None:
-                    self.first_match = accepted
+                    self.first_match, self.first_match_at, self.first_capture = accepted, t, self.last_capture
                     return self._reject("recheck_once", seq)
                 if self.require_heading:
                     self.control.headings.append((self.first_match[2], self.first_match[1]))
                     self.require_heading = False
-                self.first_match = None
+                self.first_match = self.first_match_at = self.first_capture = None
                 self.rechecking = False
-            if measured_quad and current.get("z") is not None:
+            if self.control.hover is not None and (not measured_quad or current.get("z") is None):
+                # 仅框、光流预测或缺独立测距时不得取景、推进、续锁或累计到位。
+                if self.control.lock is not None:
+                    try:
+                        self.control.guard_reference(pose)
+                    except ValueError as exc:
+                        return self._reject(str(exc), seq)
+                elif not self.control.relocking and self.coarse is not None:
+                    # 无平面时按原粗引导的 50° 最坏角检查制动余量。
+                    delta = self.coarse[1] - pose["p"]
+                    direction = _vec(delta, True)
+                    if direction is None or self.control._clearance(
+                            delta, -direction, np.asarray(pose["v"]), dt, .5, 50.)[-1] <= .05:
+                        return self._reject("braking_margin", seq)
+                return self._reject("await_stereo_range", seq)
+            if measured_quad and current.get("z") is not None and not self.control.relocking:
                 self.coarse = (self.last_capture, self._point(current))
             self.turning = abs(turn) > (4. if self.turning else 10.)
-            if self.turning:
+            if self.turning and not self.control.relocking:
                 self.control.reset_arrival()
                 return dict(_stop("center_selected_window"), stage="center",
                             yaw_rate=float(np.clip(2.6 * turn, -20., 20.))), seq, False

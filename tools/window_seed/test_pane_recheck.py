@@ -250,7 +250,8 @@ class PaneRecheckTest(unittest.TestCase):
             self.assertIs(self.host.control.control.lock, lock)
 
     def test_auxiliary_rejects_stale_conflicted_or_missing_measurements(self):
-        for bad in ("expired", "seq", "raw", "z", "slant", "reset", "time", "world_id"):
+        for bad in ("expired", "seq", "raw", "z", "slant", "reset", "time", "world_id",
+                    "bad_quad", "disparity_conflict"):
             self.start()
             seen = self.host.last_seen
             self.stopped(self.tick(None))
@@ -264,6 +265,8 @@ class PaneRecheckTest(unittest.TestCase):
                 earlier["raw_quad"] = None
             elif bad == "slant":
                 earlier["fit_reason"] = "slant_conflict"
+            elif bad in ("bad_quad", "disparity_conflict"):
+                earlier["fit_reason"] = bad
             elif bad == "time":
                 earlier["obs"]["t"] += .01
             else:
@@ -433,6 +436,9 @@ class PaneRecheckTest(unittest.TestCase):
                    "stale": dict(stamp=(self.i-1.5)*.2),
                    "future": dict(stamp=(self.i+2)*.2)}[change]
             self.stopped(self.tick(**bad), "recheck_once")
+            if change == "stale":
+                # 第二张新曝光已经超过首票 0.65 s，只能从首票重计。
+                self.stopped(self.tick(), "recheck_once")
             self.assertGreater(self.tick()["v"][2], 0.)
 
     def test_missing_packets_expire_on_seen_deadline_or_lock_age(self):

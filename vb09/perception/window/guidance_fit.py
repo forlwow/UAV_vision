@@ -19,11 +19,77 @@ def slant_gap_deg(cam, normal, angle):
     return abs((a - angle + 180.) % 360. - 180.)
 
 
+def _short_upright(views, camera, cfg):
+    """短竖边矩形俯仰难估。左右竖边投影须与世界重力一致才尝试竖直候选。"""
+    uv = np.array([v.uv for v in views])
+    size = np.ptp(uv, axis=1)
+    if np.median(size[:, 1] / size[:, 0]) >= .8:
+        return False
+    _, _, f, cx, cy, _ = camera
+    down = np.array([v.rotation[1, :] for v in views])
+    sides = uv[:, [3, 2]] - uv[:, :2]
+    mid = uv[:, :2] + .5 * sides - [cx, cy]
+    along = f * down[:, None, :2] - mid * down[:, None, 2:]
+    # 内参投影的竖直线与观测竖边的横向差，避免用像面竖直替代重力。
+    length = np.linalg.norm(along, axis=2)
+    if np.any(length < .2 * f) or np.min((along * sides).sum(axis=2)) <= 0.:
+        return False
+    off = np.abs(sides[:, :, 0] * along[:, :, 1] - sides[:, :, 1] * along[:, :, 0]) / length
+    return max(float(np.percentile(off, 95)), float(off[-1].max())) <= min(2.5, cfg.max_reprojection_px)
+
+
+def _check_peer(last, peer, cfg):
+    if peer is None:
+        return None
+    peer = np.asarray(peer, float)
+    if peer.shape != (4, 2) or not np.isfinite(peer).all():
+        return None
+    dx, dy = (last.uv - peer).T
+    if (np.max(np.abs(dy)) > min(1., cfg.max_y_px) or np.min(dx) < cfg.min_disp_px
+            or np.sum(np.abs(last.disp - dx) <= min(.8, cfg.max_disp_residual_px)) < 3):
+        return None
+    # 同一个角既要通过实测视差互检，也要支持最终右目复核。
+    agree = np.abs(last.disp - dx) <= min(.8, cfg.max_disp_residual_px)
+    last.peer_y = np.where(agree, peer[:, 1], np.nan)
+    return np.where(agree, dx, np.nan)
+
+
+def _stereo_review(views, camera, cfg, slant, dx, upright):
+    """跟踪期间的附加候选。右目独立实测、四角形状、共同偏移和方向均须通过。"""
+    last = views[-1]
+    fit = _solve(views, camera, cfg, stereo_review=True, upright=upright)
+    xyz = np.asarray(fit["corners_world_m"])
+    _, _, f, cx, cy, baseline = camera
+    cam = np.array([(xyz - v.origin) @ v.rotation for v in views])
+    depth = cam[:, :, 2:]
+    err = cam[:, :, :2] * f / depth + [cx, cy] - np.array([v.uv for v in views])
+    common = err.mean(axis=1)
+    shift = np.linalg.norm(common, axis=1)
+    shape = np.linalg.norm(err - common[:, None], axis=2)
+    limit = cfg.max_reprojection_px
+    metric = float((shift * depth.mean(axis=1)[:, 0] / f).max())
+    # 四角共模可来自曝光位置扰动。逐角偏差或整格跳变绝不允许被吸收。
+    if (metric > .04 or shift.max() > min(9., 3. * limit)
+            or max(shape[-1].max(), np.percentile(shape, 95)) > min(1.8, .60 * limit)
+            or shape.max() > min(3., limit)
+            or np.sum(np.abs(dx - f * baseline / depth[-1, :, 0]) <= cfg.max_disp_residual_px) < 3):
+        raise ValueError("shape_conflict")
+    gap = slant_gap_deg(cam[-1].mean(axis=0), last.rotation.T @ fit["normal_world"], slant)
+    if not gap <= 4. or fit["plane_distance_m"] < cfg.position_min_m:
+        raise ValueError("geometry_conflict")
+    review = dict(mode="upright" if upright else "stereo_jitter", status="accepted",
+                  frames=len(views), raw_last_px=float(np.linalg.norm(err[-1], axis=1).max()),
+                  common_px=float(shift.max()), common_m=metric, shape_last_px=float(shape[-1].max()),
+                  shape_p95_px=float(np.percentile(shape, 95)), slant_gap_deg=gap,
+                  whitened_p95_px=fit["reprojection_p95_px"])
+    return fit, review
+
+
 def _review_translation(views, camera, cfg, review, slant_deg):
     """仅复核小幅同向的四角残差。只在临时副本修正每帧光心的面内分量。"""
     # 放宽仅为了量出残差，视差仍用原门限。此解永远不直接作为观测。
     limit = cfg.max_reprojection_px
-    review.update(status="diagnostic_conflict", frames=len(views))
+    review.update(status="diagnostic_conflict", mode="translation", frames=len(views))
     raw = _solve(views, camera, replace(cfg, max_reprojection_px=2. * limit))
     xyz = np.asarray(raw["corners_world_m"])
     _, _, f, cx, cy, _ = camera
@@ -101,7 +167,7 @@ class GuidanceFit:
             scores.append(max(pixel / cfg.max_reprojection_px, error / cfg.max_disp_residual_px))
         return int(np.argmax(scores))
 
-    def add(self, stamp, p, rotation, quad, disp, *, review_slant_deg=None):
+    def add(self, stamp, p, rotation, quad, disp, *, review_slant_deg=None, review_peer=None):
         """p 是校正左目光心，rotation 将相机右下前转至局部右上前。"""
         self.pose_review = None
         cfg = self.cfg
@@ -124,6 +190,7 @@ class GuidanceFit:
             ds[i] = disp[i]
         corners = np.asarray(single["corners_rect_m"]) @ rot.T + origin
         current = View(stamp, origin, rot, uv, ds, corners)
+        peer_dx = _check_peer(current, review_peer, cfg)
         if self.views and stamp - self.views[-1].stamp > cfg.lost_timeout:
             self.views = []
         # 高频相机也要留足跨度。替换最新的临时帧，避免前端 30 Hz 时
@@ -136,6 +203,8 @@ class GuidanceFit:
         # 不能用上个点位的历史重复满足视差，不能让单个坏角挤掉全部好帧。
         views = [v for v in views if stamp - v.stamp <= 3. * cfg.lost_timeout]
         while len(views) >= cfg.min_hits:
+            peer_ok = review_slant_deg is not None and peer_dx is not None
+            upright = peer_ok and _short_upright(views, self.camera, cfg)
             try:
                 try:
                     fit = _solve(views, self.camera, cfg)
@@ -143,7 +212,26 @@ class GuidanceFit:
                     if review_slant_deg is None or str(exc) != "reprojection_conflict":
                         raise
                     self.pose_review = {}
-                    fit = _review_translation(views, self.camera, cfg, self.pose_review, review_slant_deg)
+                    try:
+                        fit = _review_translation(views, self.camera, cfg, self.pose_review, review_slant_deg)
+                    except (ValueError, np.linalg.LinAlgError):
+                        if not peer_ok:
+                            raise
+                        fit, self.pose_review = _stereo_review(
+                            views, self.camera, cfg, review_slant_deg, peer_dx, False)
+                # 短窗的投影竖边即使在窗面倾斜时仍可接近竖直。先求自由解，
+                # 竖直先验只能提高精度，不能把显著倾斜的窗面强行拉直。
+                if upright and fit["normal_sigma_deg"] > cfg.max_normal_sigma_deg:
+                    try:
+                        alternate, review = _stereo_review(
+                            views, self.camera, cfg, review_slant_deg, peer_dx, True)
+                    except (ValueError, np.linalg.LinAlgError):
+                        pass
+                    else:
+                        alignment = np.dot(fit["normal_world"], alternate["normal_world"])
+                        if (alignment >= np.cos(np.radians(3.))
+                                and alternate["normal_sigma_deg"] < fit["normal_sigma_deg"]):
+                            fit, self.pose_review = alternate, review
             except (ValueError, np.linalg.LinAlgError):
                 rejected = views.pop(self._worst_view(views))
                 if rejected is current:

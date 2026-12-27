@@ -11,6 +11,10 @@ import numpy as np
 
 
 _LOCK_MAX_AGE_S = 2.
+# 只有持续取得原窗独立双目观测时才可在精锁过期后继续停住等待。
+# 再过两个锁周期仍无首票则撤销授权。首票只在一次短暂复核窗口内有效。
+_RELOCK_WAIT_S = 2. * _LOCK_MAX_AGE_S
+_VOTE_SPAN_S = .65
 
 
 def _number(x, default=None):
@@ -75,11 +79,27 @@ class WindowGuidance:
         self.headings = deque(maxlen=5)
         self.ranges = deque(maxlen=3)
         self.lock = None
+        # 精锁只在有效期内可控。过期后保留最后一次可信窗位，只能否决或复核。
+        self.identity = None
+        self.relock_vote = None
         self.probe = None
         self._arrival = deque(maxlen=5)
         self.settled = 0
         self.docked = False
         self.hover = hover
+
+    def lock_valid(self, t):
+        return self.lock is not None and 0. <= t - self.lock[0] <= _LOCK_MAX_AGE_S + 1.e-9
+
+    @property
+    def relocking(self):
+        return self.identity is not None and self.lock is None
+
+    def expire_lock(self, t):
+        """即使本拍无图也使过期锁失效。原窗参照不再参与控制或低视差续锁。"""
+        if self.hover is not None and self.lock is not None and not self.lock_valid(t):
+            self.lock = None
+            self.suspend()
 
     def reset_arrival(self, gap=False):
         """空周期占一个位置。无效测量、转向和身份冲突清空累计证据。"""
@@ -148,8 +168,13 @@ class WindowGuidance:
             elif valid:
                 # 新拟合即使单独合格，也不能在已有锁定冲突时换窗。
                 raise ValueError("lock_conflict")
+        if self.relocking and valid and not _same_plane(*self.identity[1:], center, normal):
+            raise ValueError("lock_conflict")
         if new and commit:
             self.lock = (t, center, normal)
+            if self.hover is not None:
+                self.identity = self.lock
+                self.relock_vote = None
             self.probe = None
         return center - p, normal, sd, sa, bool(new)
 
@@ -166,15 +191,24 @@ class WindowGuidance:
     def suspend(self):
         """只保留有期限的几何参照。清空到位、取景和悬停滤波历史。"""
         self._reset_views(keep_lock=True)
+        self.relock_vote = None
         self.last_seen = None
         if self.hover is not None:
             self.hover.reset()
 
-    def guard_reference(self, pose):
-        """歧义期间即使没有新图，也要检查旧锁期限和按当前速度刹停的余量。"""
-        if self.lock is None or pose["t"] - self.lock[0] > _LOCK_MAX_AGE_S + 1.e-9:
+    def guard_reference(self, pose, *, relock=False):
+        """无新图也核对刹停余量。明确歧义仍受原锁期限限制。"""
+        ref = self.identity if relock else self.lock
+        limit = _LOCK_MAX_AGE_S + (_RELOCK_WAIT_S if relock else 0.)
+        if ref is None:
             raise ValueError("recheck_timeout")
-        _, c, n = self.lock
+        deadline = ref[0] + limit
+        if relock and self.relock_vote is not None and self.relock_vote[0] <= deadline + 1.e-9:
+            # 首票必须在原期限内取得，后续空拍不能滚动延期。
+            deadline = max(deadline, self.relock_vote[0] + _VOTE_SPAN_S)
+        if pose["t"] > deadline + 1.e-9:
+            raise ValueError("recheck_timeout")
+        _, c, n = ref
         d, _, _, reserve = self._clearance(c - pose["p"], n, np.asarray(pose["v"]), pose["dt"], .15, 3.)
         if d <= self.safety:
             raise ValueError("safety_distance")
@@ -195,6 +229,33 @@ class WindowGuidance:
             raise ValueError("braking_margin")
         return c, n
 
+    def _relock(self, obs):
+        """过期后需两次独立精解，各自匹配原窗，且两次原始解互相吻合。"""
+        t = obs["t"]
+        self.guard_reference(obs, relock=True)
+        prior = self.relock_vote
+        capture = obs.get("capture_t", t)
+        if prior is not None and (t - prior[0] > _VOTE_SPAN_S + 1.e-9
+                                  or not 0. < capture - prior[2] <= _VOTE_SPAN_S + 1.e-9):
+            prior = None
+        accepted = self.verify_reference(obs, prior[1] if prior is not None else None)
+        self.relock_vote = None
+        if accepted is None:
+            return False
+        if prior is not None:
+            return True
+        self.relock_vote = (t, accepted, capture)
+        if self.docked:
+            # 第一拍只初始化悬停死区的同向判据。锁和运动仍须第二个新曝光确认。
+            c, n = accepted
+            delta = c - obs["p"]
+            heading = _yaw(-n)
+            forward, right = _axes(heading)
+            error = (-delta @ n - self.target, delta @ right, delta[1], _wrap(heading - obs["yaw"]))
+            self.hover.reset()
+            self.hover.step(t, error, forward, right, 0., False)
+        return False
+
     def step(self, obs):
         """消费一个曝光时刻的观测。目标切换或里程计重置后须另建实例。
 
@@ -212,6 +273,7 @@ class WindowGuidance:
                 or (self.last_t is not None and t <= self.last_t)):
             return self._stop("invalid_time", True)
         self.last_t = t
+        self.expire_lock(t)
         if not obs.get("pose_ok") or p is None or v is None or yaw is None:
             return self._stop("invalid_pose", True)
         ray = _vec(obs.get("ray"), True)
@@ -237,6 +299,8 @@ class WindowGuidance:
         if z is not None and not self.safety < z < 30.:
             return self._stop("short_range" if z <= self.safety else "invalid_range")
         try:
+            if self.relocking and not self._relock(obs):
+                return self._stop("await_relock")
             fit = self._check_fit(obs, t, p, measured_ray, optical, z)
         except ValueError as exc:
             return self._stop(str(exc))

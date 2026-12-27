@@ -18,6 +18,7 @@ class View:
     uv: np.ndarray
     disp: np.ndarray     # 未采用的视差为 NaN
     corners: np.ndarray  # 单帧解，只用来初始化
+    peer_y: np.ndarray = None  # 仅保存独立右图贴边测得的行坐标
 
 
 def _skew(x):
@@ -45,7 +46,7 @@ def _initial(views):
     return corners.mean(axis=0), np.column_stack((axes, np.cross(*axes.T))), half
 
 
-def _linearize(model, rotations, origins, obs, camera, sigma):
+def _linearize(model, rotations, origins, obs, camera, sigma, common=None, upright=False):
     """残差按图像坐标 u、v 和水平视差 d 构造，避免把推算的右目 v 重复计入。"""
     _, _, f, cx, cy, baseline = camera
     center, axes, half = model
@@ -69,22 +70,52 @@ def _linearize(model, rotations, origins, obs, camera, sigma):
     dp[:, :, 0, 0] = dp[:, :, 1, 1] = f / z
     dp[:, :, :, 2] = -pred / z[:, :, None]
     jac = dp @ rotations.transpose(0, 2, 1)[:, None] @ dxyz
+    if common is not None:
+        # 四个角共享曝光位姿误差。只白化 u/v 均值所在的两个方向，保留
+        # 去均值后的形状、四个视差和原始光心。残差与雅可比做相同变换。
+        residual[:, :, :2] -= common * residual[:, :, :2].mean(axis=1, keepdims=True)
+        jac[:, :, :2] -= common[..., None] * jac[:, :, :2].mean(axis=1, keepdims=True)
     mask = np.isfinite(obs)
     r = (residual / sigma)[mask]
-    j = (jac / sigma[:, None])[mask]
+    j = (jac / sigma[..., None])[mask]
     # Huber IRLS，2 个标准差以上的分量降权。被单帧拒绝的视差不再参与。
     scale = np.sqrt(np.minimum(1., 2. / np.maximum(np.abs(r), 1e-12)))
-    return r * scale, j * scale[:, None], residual, points
+    r, j = r * scale, j * scale[:, None]
+    if upright:
+        # 可选的竖边软约束。仅离线引导确认重力方向与实测边相符后启用。
+        side = axes[:, 1]
+        prior = np.zeros((3, 8))
+        prior[:, 3:6] = -_skew(side)
+        std = np.radians(.5)
+        r = np.r_[r, (side - [0., 1., 0.]) / std]
+        j = np.vstack((j, prior / std))
+    return r, j, residual, points
 
 
-def _solve(views, camera, cfg):
+def _solve(views, camera, cfg, *, stereo_review=False, upright=False):
     origins = np.array([v.origin for v in views])
     rotations = np.array([v.rotation for v in views])
     obs = np.array([np.column_stack((v.uv, v.disp)) for v in views])
     sigma = np.array([cfg.corner_sigma_px, cfg.corner_sigma_px, cfg.disparity_sigma_px])
+    common = None
+    if stereo_review:
+        # 单帧横向位姿扰动取 1 cm，对角度误差同样保守地视为共同平移。
+        # d/B = f/z。四角的共同方向方差为 sigma² + 4 * (f/z * .01)²。
+        jitter = .01 * np.nanmedian(obs[:, :, 2], axis=1) / camera[5]
+        sigma = np.tile(sigma, (len(views), 1, 1))
+        for i, v in enumerate(views):
+            if v.peer_y is not None:
+                # 校正后两目同一物理点应共行。独立拟合右边线可减小随机行误差，
+                # 同一窗棂的系统偏差仍共享，按半数方差相关作保守估计。
+                good = np.isfinite(v.peer_y)
+                obs[i, good, 1] = .5 * (obs[i, good, 1] + v.peer_y[good])
+                if good.all():  # 共模白化要求同一帧的四角共用行方差。
+                    sigma[i, :, 1] *= np.sqrt(.75)
+        noise = sigma[:, :, :2]
+        common = 1. - noise / np.hypot(noise, 2. * jitter[:, None, None])
     model = _initial(views)
     for _ in range(24):
-        r, j, _, _ = _linearize(model, rotations, origins, obs, camera, sigma)
+        r, j, _, _ = _linearize(model, rotations, origins, obs, camera, sigma, common, upright)
         step, _, rank, _ = np.linalg.lstsq(j, -r, rcond=None)
         if rank < 8 or not np.isfinite(step).all():
             raise ValueError("ill_conditioned")
@@ -95,7 +126,7 @@ def _solve(views, camera, cfg):
     else:
         if np.linalg.norm(step) > 1e-4:
             raise ValueError("fit_not_converged")
-    r, j, error, points = _linearize(model, rotations, origins, obs, camera, sigma)
+    r, j, error, points = _linearize(model, rotations, origins, obs, camera, sigma, common, upright)
     center, axes, half = model
     normal = -axes[:, 2]
     rays = center - origins
@@ -103,7 +134,7 @@ def _solve(views, camera, cfg):
     rays /= ray_lengths[:, None]
     parallax = np.degrees(np.arccos(np.clip(np.min(rays @ rays.T), -1., 1.)))
     # 局部线性近似，未建模 VIO、外参及同向偏差。不能当作绝对置信区间。
-    cov = np.linalg.inv(j.T @ j) * max(1., float(r @ r / (r.size - 8)))
+    cov = np.linalg.inv(j.T @ j) * max(1., float(r @ r / (r.size - 8 - int(upright))))
     tilt_cov = axes[:, :2].T @ cov[3:6, 3:6] @ axes[:, :2]
     center_sigma = np.sqrt(np.linalg.eigvalsh(cov[:3, :3])[-1])
     angle_sigma = np.degrees(np.sqrt(np.linalg.eigvalsh(tilt_cov)[-1]))
@@ -117,6 +148,9 @@ def _solve(views, camera, cfg):
     if (max(reprojection_p95, pixel[-1].max()) > cfg.max_reprojection_px
             or max(disparity_p95, np.nanmax(disp[-1])) > cfg.max_disp_residual_px):
         raise ValueError("reprojection_conflict")
+    # 诊断和复核仍使用原始曝光位姿下的像素坐标。
+    if common is not None:
+        error[:, :, :2] += common / (1. - common) * error[:, :, :2].mean(axis=1, keepdims=True)
     return dict(center_world_m=center.tolist(), normal_world=normal.tolist(),
                 corners_world_m=points.tolist(), width_m=float(2 * half[0]), height_m=float(2 * half[1]),
                 plane_distance_m=float((origins[-1] - center) @ normal), range_m=float(ray_lengths[-1]),

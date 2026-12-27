@@ -82,9 +82,17 @@ def _quads(groups, xy, minimum):
         # 中间有一对长而平行的窗棂边时，不跨过它取整排边界。
         inner = 0
         dividers = []
-        for group, (line, start, end) in zip(groups, sides):
+        for side, (group, (line, start, end)) in enumerate(zip(groups, sides)):
             inside = [e for e in group if abs(e[1])+3. < abs(line[1])
                       and abs(e[0]-line[0]) < .085 and _coverage(e, start, end) >= .68]
+            # 玻璃内的近邻倒影也可能形成双线。仅当实测横档穿过左右竖框，
+            # 且内侧线都紧贴横档、均未连接两根竖框时，才排除短反光。
+            if (side >= 2 and len(inside) >= 2 and line[2] <= start-.08*width
+                    and line[3] >= end+.08*width and line[3]-line[2] >= 1.35*width
+                    and all(abs(line[1])-abs(e[1]) <= .11*height
+                            and (e[2] > start or e[3] < end) for e in inside)
+                    and any(_coverage(e, start, end) < .93 for e in inside)):
+                inside = []
             if any(3. < abs(a[1]-b[1]) < .25*min(width, height)
                    and abs(a[0]-b[0]) < .035 for a in inside for b in inside):
                 break

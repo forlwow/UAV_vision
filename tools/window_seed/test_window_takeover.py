@@ -64,7 +64,9 @@ class TakeoverTest(unittest.TestCase):
         data = dict(pose, seen=box is not None, precise=True, parallax=1., hits=6, z=8.-self.pos_z,
                     center=[0., 0., 8.], normal=[0., 0., -1.], angle=0., sigma_d=.02,
                     sigma_a=.5, ray=ray, box_ray=ray, optical=ray)
-        return dict(data, **self.overrides), dict(fit_reason="test")
+        obs = dict(data, **self.overrides)
+        reason = "no_quad" if quad is None else "fit" if obs.get("center") is not None else "collect"
+        return obs, dict(fit_reason=reason)
 
     def step(self, keys="", delay=0., pair=None, **extra):
         self.seq += 1
@@ -349,7 +351,9 @@ class TakeoverTest(unittest.TestCase):
         self.assertLessEqual(np.linalg.norm(state["command"]["v"]), .150001)
         self.assertIsNone(self.trial.mission.control.control.lock)
         self.overrides = dict(center=None, normal=None, box_ray=[.35, 0., 1.], precise=False)
-        state = self.step()
+        self.stopped(self.step())  # 原窗横向跳变 2.8 m，不能追随。
+        self.overrides = dict(center=None, normal=None, precise=False)
+        state = self.step(yaw=-20.)  # 原窗不动，机头有偏差。
         self.assertAlmostEqual(abs(state["command"]["yaw_rate"]), 3.)
         self.assertEqual(state["command"]["v"], [0.]*3)
 

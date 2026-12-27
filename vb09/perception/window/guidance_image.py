@@ -6,7 +6,7 @@ import numpy as np
 from .guidance_fit import GuidanceFit, slant_gap_deg
 from .guidance_boxes import _iou
 from .edges import refine_corners
-from .stereo import match_window
+from .stereo import match_window, remeasure_sides
 from .plugin import _match
 from .temporal import CornerHistory, _link
 from .tracker import _check_quad
@@ -137,7 +137,7 @@ class GuidanceObserver:
         return uv
 
     def observe(self, left, right, sensors, box, quad=None, *, locked=False, remeasure=False,
-                corner_source=None, right_quad=None, followed_edges=False):
+                corner_source=None, right_quad=None, followed_edges=False, disputed_index=None):
         """输入同格框和可选的实测四角。仅宿主明确确认本帧框身份后才允许局部重测。"""
         import cv2
         w, h, f, cx, cy, baseline = self.camera
@@ -162,6 +162,7 @@ class GuidanceObserver:
         xy = .5 * (box[:2] + box[2:]) - [cx, cy]
         ray = rot @ np.r_[xy / f, 1.]
         z, count = _stereo_band(gray, other, box, f*baseline)
+        band_z = z
         obs.update(seen=True, angle=_slant(gray, box, f, cx), n=count,
                    box_ray=(ray / np.linalg.norm(ray)).tolist(), optical=rot[:, 2].tolist())
         if quad is not None or remeasure:
@@ -184,9 +185,20 @@ class GuidanceObserver:
                 if corner_source == "stereo_lines":
                     conflicts = set()
                     ds = match_window(left, right, uv, self.fit.cfg, self.camera, conflicts=conflicts)
+                    if disputed_index is not None:
+                        if type(disputed_index) is not int or disputed_index not in range(4):
+                            raise ValueError("stereo_line_conflict")
+                        conflicts.add(disputed_index)
+                        ds[disputed_index] = None
                     if conflicts:
                         detail["disputed_corners"] = sorted(conflicts)
+                        if len(conflicts) > 1:
+                            raise ValueError("stereo_line_conflict")
                     ds = _line_disparities(left, right, uv, right_quad, ds, self.fit.cfg, conflicts=conflicts)
+                    revised = remeasure_sides(gray, other, uv, right_quad, ds, self.camera, self.fit.cfg)
+                    if revised is not None:
+                        detail["initial_disp"] = ds
+                        ds = revised
                 else:
                     ds = match_window(left, right, uv, self.fit.cfg, self.camera)
                 good = [d for d in ds if d is not None and d > 0]
@@ -203,7 +215,8 @@ class GuidanceObserver:
                 review = followed_edges and quad is not None and corner_source == "stereo_lines"
                 try:
                     fit = self.fit.add(obs["t"], p, rot, uv, ds,
-                                       review_slant_deg=obs["angle"] if review else None)
+                                       review_slant_deg=obs["angle"] if review else None,
+                                       review_peer=right_quad if review and disputed_index is None else None)
                 finally:
                     if review and self.fit.pose_review is not None:
                         detail["pose_review"] = self.fit.pose_review
@@ -234,8 +247,10 @@ class GuidanceObserver:
                     detail.update(fit_reason="fit", center_cam=cam.tolist(), normal_cam=normal.tolist())
             except (ValueError, np.linalg.LinAlgError) as exc:
                 detail["fit_reason"] = str(exc)
+                # 角点和多帧几何冲突时保留上次可信跟踪图，粗测距仅可使用独立条带。
+                self.history.previous, self.history.stamp = previous_history
+                z = band_z
                 if str(exc) == "stereo_line_conflict":
-                    self.history.previous, self.history.stamp = previous_history
                     z = None
                     obs.update(seen=False, n=0)
         obs.update(z=z, ray=(ray / np.linalg.norm(ray)).tolist())

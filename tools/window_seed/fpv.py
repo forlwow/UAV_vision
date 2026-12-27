@@ -10,15 +10,12 @@ import numpy as np
 from vb09.perception.window.association import Association
 from vb09.perception.window.guidance_boxes import pane_candidates, pick_pane
 from vb09.perception.window.guidance_image import GuidanceObserver
-from vb09.perception.window.mission import WindowMission, plane_distance
+from vb09.perception.window.mission import WindowMission, _CONFLICTS, _VALID_FIT, plane_distance
 from vb09.perception.window.pane_follow import adjacent
 from vb09.perception.window.pane_lines import stereo_pane
 from vb09.perception.window.settings import WindowSettings
 from .inspection_worker import InspectionWorker, OperatorInterrupt
 from .trial_log import TrialLog
-
-
-_CONFLICTS = ("slant_conflict", "stereo_line_conflict")
 
 
 class WindowTrial:
@@ -132,29 +129,33 @@ class WindowTrial:
                 return stereo_pane(left, right, self.camera, eligible, projected_box=predicted,
                                    cfg=self.observer.fit.cfg)
 
-            # 启动前若上一帧已缺角，重新独立找边，避免跨缺帧追到另一条平行边。
-            reacquire = (self.mission.stage in ("OBSERVE", "READY", "PENDING")
-                         and self.association.without_quad > 0)
+            # K 后等待交接时允许在当前候选框内重测双目边，但仍不接受无框启动。
+            guiding = self.mission.stage in ("APPROACH", "DOCKED")
+            tracking = guiding or self.mission.stage == "PENDING"
+            reacquire = not tracking and self.association.without_quad > 0
             item = self.association.match(left, eligible, sensors, local_pane=local_pane,
-                                          right=None if reacquire else right, cfg=self.observer.fit.cfg)
-            if item["track"] is not None:
-                self.track = item["track"]
+                                          right=None if reacquire else right, cfg=self.observer.fit.cfg,
+                                          allow_stereo_follow=guiding)
             guide = self.mission.control
-            locked = guide is not None and guide.control.lock is not None
-            measured = item["via"] == "yolo"
+            locked = guide is not None and guide.control.lock_valid(self.t)
+            measured = item["via"] == "yolo" or (guiding and item["via"] == "stereo")
             checking = guide is not None and guide.rechecking
             obs, detail = self.observer.observe(left, right, sensors,
                                                 item["box"] if measured else None,
                                                 item["raw_quad"] if measured else None, locked=locked,
                                                 corner_source=item.get("corner_source"),
                                                 right_quad=item.get("right_quad"),
-                                                followed_edges=(self.mission.stage in ("APPROACH", "DOCKED")
-                                                                and item.get("followed_edges", False)),
+                                                disputed_index=item.get("disputed_index"),
+                                                followed_edges=tracking and item.get("followed_edges", False),
                                                 remeasure=measured and not checking and item["raw_quad"] is None)
             for key in ("R", "quality", "world_id", "reset_id", "reset", "pose_t"):
                 if key in sensors:
                     obs[key] = sensors[key]
-            if measured and detail["fit_reason"] not in _CONFLICTS:
+            # 跟边结果先交给双目几何复核。被拒的边不能刷新后续检测所用的编号和深度。
+            self.association.review(self.t, detail["fit_reason"])
+            if measured and detail["fit_reason"] in ("fit", "collect"):
+                if item["track"] is not None:
+                    self.track = item["track"]
                 self.association.depth(obs.get("z"))
                 if not checking and "corners_world_m" in detail:
                     detail["anchor_updated"] = self.association.anchor(detail["corners_world_m"], self.t)
@@ -218,7 +219,7 @@ class WindowTrial:
                 packet, rejected, auxiliary = self._deliver(frame, delay_s)
                 conflict = frame["via"] == "ambiguous" or frame["fit_reason"] in _CONFLICTS
                 visible = (not conflict and frame["raw_quad"] is not None
-                           and frame["fit_reason"] != "current_view_conflict")
+                           and frame["fit_reason"] in _VALID_FIT)
                 cmd = mission.update(sensors, packet, visible_pane=visible,
                                      visible_conflict=conflict, auxiliary=auxiliary)
             except OperatorInterrupt:
@@ -238,8 +239,15 @@ class WindowTrial:
             self.pending.clear()
         if before != mission.stage:
             self.log.event(seq, t, "stage", before=before, stage=mission.stage, reason=mission.reason)
+        # 来自控制器本拍实际消费的证据，和新曝光但尚未送达的 frame["obs"] 分开。
+        control = mission.control.control if mission.control is not None else None
+        tracking = mission.stage in ("APPROACH", "DOCKED")
         state = dict(frame, attempt=mission.attempt, stage=mission.stage, reason=mission.reason,
                      chosen=self.chosen, command=cmd, hits=mission.hits, target_m=self.settings.target_m,
+                     lock_valid=bool(tracking and control and control.lock_valid(t)),
+                     lock_age_s=t - control.lock[0] if tracking and control and control.lock is not None else None,
+                     visible_age_s=None if mission.last_visible is None else t - mission.last_visible,
+                     identity_age_s=None if mission.last_identity is None else t - mission.last_identity,
                      plane_m=plane_distance(frame["obs"]), rejected=rejected,
                      auxiliary_seqs=[other["seq"] for other in auxiliary],
                      source_seq=None if packet is None else packet["seq"],

@@ -65,6 +65,43 @@ def _edge_disparity(a, b, start, end, ratio, rx, ry, limit, cfg):
     return d
 
 
+def remeasure_sides(gray, peer, quad, right_quad, ds, camera, cfg):
+    """斜视时大块可能跨到隔壁窗。只在原三角以上测量的尺度不一致时复测窄条。"""
+    from .locate import estimate
+    try:
+        estimate(dict(quad=quad, disp=ds), camera, cfg)
+        return None
+    except ValueError as exc:
+        if str(exc) != "disparity_conflict":
+            return None
+    q = np.asarray(quad, dtype=float)
+    dx = (q - np.asarray(right_quad, dtype=float))[:, 0]
+    _, _, f, _, _, baseline = camera
+    limit = min(gray.shape[1], math.ceil(2 * f * baseline / cfg.position_min_m) + 3)
+    # 仅把同一竖边上小块的实测视差换算到各自端点。两种宽度、左右方向
+    # 和当帧右目交点必须一致，不能从另一条边或模型填补缺失、被否决的角。
+    rays = np.column_stack((q, np.ones(4)))
+    z = np.linalg.solve(np.vstack((rays.T * [1, -1, 1, -1], np.ones(4))), [0., 0., 0., 4.])
+    new = [None] * 4
+    for i, j in enumerate((3, 2, 1, 0)):
+        if ds[i] is None:
+            continue
+        a, b = (_edge_disparity(gray, peer, q[i], q[j], z[i] / z[j], rx, 4, limit, cfg)
+                for rx in (5, 9))
+        if a is None or b is None or abs(a-b) > cfg.disparity_sigma_px:
+            continue
+        d = .5 * (a+b)
+        if abs(d - ds[i]) <= cfg.max_disp_residual_px and abs(d - dx[i]) <= min(.75, cfg.max_disp_residual_px):
+            new[i] = d
+    if sum(v is not None for v in new) < 3:
+        return None
+    try:
+        estimate(dict(quad=q, disp=new), camera, cfg)
+    except ValueError:
+        return None
+    return new
+
+
 def match_window(left, right, quad, cfg, camera, *, conflicts=None):
     """返回 TL/TR/BR/BL 的水平视差。可用空集合接收 NCC 与光流明确冲突的角序号。"""
     import cv2
