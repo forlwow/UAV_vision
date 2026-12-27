@@ -65,6 +65,8 @@ class WindowMission:
         self.ranges = deque(maxlen=3)
         self.origin = None
         self.attempt = 1
+        self.last_packet = None
+        self.failures = 0
 
     def hold(self, reason):
         self.stage, self.reason = "HOLD", reason
@@ -77,6 +79,8 @@ class WindowMission:
             raise ValueError("not_selecting")
         self.stage, self.reason = "OBSERVE", "selected"
         self.last_seen = stamp
+        self.last_packet = (-1, stamp)
+        self.failures = 0
         self.ranges.clear()
 
     def operator(self, keys, pose, boxes):
@@ -89,7 +93,8 @@ class WindowMission:
               or "t" in keys and self.stage == "MANUAL"):
             self.patrol.skip(boxes if "n" in keys else [])
             self.stage, self.reason = "PATROL", "resume_patrol"
-        elif "c" in keys and self.stage in ("SELECT", "OBSERVE", "READY", "HOLD", "DOCKED"):
+        elif "c" in keys and (self.stage in ("SELECT", "OBSERVE", "READY", "HOLD", "DOCKED")
+                              or self.control and self.control.rechecking):
             self.stage, self.reason = "BRAKE", "reselect"
         else:
             if ("k" in keys and self.stage == "READY" and self.cfg.mode == "visual"
@@ -103,6 +108,20 @@ class WindowMission:
         self.attempt += 1
         self.hits = 0
         self.origin = None
+        return True
+
+    def _fresh(self, frame, t):
+        """复核仅消费独立的新曝光。输出队列空拍、重发和迟到包均不投票。"""
+        if frame is None:
+            return False
+        seq, stamp = frame.get("seq"), _number(frame.get("t"))
+        if (type(seq) is not int or stamp is None or not 0. <= t - stamp <= self.cfg.max_age_s + 1.e-9
+                or self.last_packet is not None and (seq <= self.last_packet[0] or stamp <= self.last_packet[1])):
+            return False
+        if (frame.get("via") == "yolo" and frame.get("obs")
+                and _number(frame["obs"].get("t")) != stamp):
+            return False
+        self.last_packet = (seq, stamp)
         return True
 
     def valid_pose(self, pose):
@@ -124,7 +143,7 @@ class WindowMission:
                 and _number(pose.get("yaw")) is not None and rot.shape == (3, 3)
                 and np.allclose(rot.T @ rot, np.eye(3), atol=1.e-5) and np.linalg.det(rot) < 0)
 
-    def update(self, pose, frame):
+    def update(self, pose, frame, *, visible_pane=True):
         """frame 为刚送达的新采集帧或 None。每个控制周期重新计算，缺测不可沿用速度。"""
         t, cfg = pose["t"], self.cfg
         if self.stage in ("MANUAL", "HOLD"):
@@ -137,20 +156,50 @@ class WindowMission:
             elif self.stage == "BRAKE" and frame and np.linalg.norm(pose["v"]) <= .16:
                 self.stage, self.reason = "SELECT", "click_in_camera"
             return _stop(self.reason)
+        if not self._fresh(frame, t):
+            frame = None
         obs = frame["obs"] if frame else None
-        if frame and frame["via"] == "ambiguous":
-            return self.hold("ambiguous_target")
-        measured = bool(obs and obs["seen"] and frame["via"] == "yolo")
+        via = frame["via"] if frame else None
+        measured = bool(obs and obs["seen"] and via == "yolo")
+        measured_quad = measured and frame.get("raw_quad") is not None
+        if self.stage == "PENDING" and t - self.confirmed > cfg.max_age_s + .5:
+            return self.hold("confirmation_expired")
         if t - self.last_seen > cfg.lost_timeout + 1.e-8:
-            return self.hold("target_timeout")
-        if measured:
+            return self.hold("recheck_timeout" if self.control and self.control.rechecking else "target_timeout")
+        if self.stage == "PENDING":
+            # 迟到的 K 前或同拍结果不能授权、续期、投票或触发换窗。明确越界仍须停车。
+            z = _number(obs.get("z")) if measured else None
+            d = plane_distance(obs) if measured else None
+            if z is not None and z <= cfg.safety_min_m:
+                return self.hold("short_range")
+            if d is not None and d <= cfg.safety_min_m:
+                return self.hold("safety_distance")
+            if not frame or frame["t"] <= self.confirmed:
+                return _stop(self.reason)
+            if measured and (not measured_quad or z is None or frame.get("fit_reason") == "current_view_conflict"):
+                self.reason = "await_stereo_range" if measured_quad else "await_pane"
+                return _stop(self.reason)
+        if measured and frame.get("fit_reason") == "slant_conflict":
+            # 透视边与拟合面明确相反时，不能再拿同一观测降级为粗引导。
+            z, d = _number(obs.get("z")), plane_distance(obs)
+            if z is not None and z <= cfg.safety_min_m:
+                return self.hold("short_range")
+            if d is not None and d <= cfg.safety_min_m:
+                return self.hold("safety_distance")
+            via, measured, measured_quad = "ambiguous", False, False
+        if via in ("ambiguous", "tentative"):
+            if self.stage in ("OBSERVE", "READY"):
+                self.stage, self.ready_at = "OBSERVE", None
+                self.reason = "await_pane" if via == "tentative" else "ambiguous_wait"
+                self.ranges.clear()
+                return _stop(self.reason)
+            if self.control is None or not self.control.suspend():
+                # 确认后尚无几何锁时，不能凭新候选自行换窗。
+                if via == "ambiguous":
+                    return self.hold("ambiguous_target")
+        if measured and not (self.control and self.control.rechecking):
             self.last_seen = t
         if self.stage in ("OBSERVE", "READY", "PENDING"):
-            if self.confirmed is not None:
-                if t - self.confirmed > cfg.max_age_s + .5:
-                    return self.hold("confirmation_expired")
-                if not frame or frame["t"] <= self.confirmed:
-                    return _stop(self.reason)
             d = plane_distance(obs) if measured else None
             if d is not None:
                 self.ranges.append((frame["t"], d))
@@ -177,18 +226,44 @@ class WindowMission:
                 self.stage, self.reason = "OBSERVE", reason
                 return _stop(reason)
             if self.confirmed is None:
+                # 网络队列可能刚送到上一张好图，而操作者已看见歧义或丢角。
+                # 画面只能否决提示，不能代替送达帧提供交接证据。
+                if not visible_pane or not measured_quad or frame.get("fit_reason") == "current_view_conflict":
+                    self.stage, self.reason, self.ready_at = "OBSERVE", "await_pane", None
+                    return _stop(self.reason)
                 self.stage, self.reason, self.ready_at = "READY", "press_k_in_terminal", t
+                return _stop(self.reason)
+            # K 后首条引导还需当下画面能唯一指认已选格。旧好帧不能跨过当前歧义启动。
+            if not visible_pane:
+                self.reason = "await_pane"
                 return _stop(self.reason)
             self.control = Approach(dry_run=True, switch_m=cfg.target_m, safety_m=cfg.safety_min_m,
                                     max_age_s=cfg.max_age_s, geometry=cfg.geometry(),
                                     brake_mps2=cfg.brake_mps2, arrival_tol_m=cfg.arrival_tol_m,
                                     hover=WindowHover(cfg))
             self.stage = "APPROACH"
+        if frame and (not measured or frame.get("fit_reason") == "current_view_conflict"):
+            self.control.control.reset_arrival()
+            if self.control.rechecking and not measured:
+                self.control.suspend()
         delivered = [(frame["seq"], obs)] if measured else []
-        cmd, _, _ = self.control.step(pose, delivered)
+        pending = self.control.rechecking
+        cmd, _, _ = self.control.step(pose, delivered, measured_quad=measured_quad)
         self.reason = cmd["reason"]
-        if self.control.invalid or self.reason in ("lock_conflict", "safety_distance", "short_range", "braking_margin"):
+        if self.control.invalid or self.reason in ("lock_conflict", "safety_distance", "short_range",
+                                                  "braking_margin", "recheck_timeout", "fit_depth_conflict",
+                                                  "fit_direction_conflict"):
             return self.hold(self.reason)
+        if self.control.rechecking:
+            if frame:
+                self.failures = 0 if self.reason == "recheck_once" else self.failures + 1
+            if self.failures >= 3:
+                return self.hold("ambiguous_target")
+            self.reason = "recheck_once" if self.control.first_match is not None else "ambiguous_wait"
+            return _stop(self.reason)
+        if pending:
+            self.failures = 0
+            self.last_seen = t
         if self.stage == "DOCKED":
             # 到位后只允许新精解触发低速修正。缺帧、重新取景等分支不得驱动飞机。
             if "hover_axes" in cmd:

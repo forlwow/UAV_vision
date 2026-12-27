@@ -11,8 +11,8 @@ import time
 import cv2
 import numpy as np
 
+from vb09.perception.window.guidance_boxes import tentative_allowed
 from vb09.perception.window.pose import checked_pose
-from vb09.perception.window.guidance_boxes import _iou
 from .fpv import InspectionWorker, WindowSettings, WindowTrial
 from .run_session import _manifest
 
@@ -26,18 +26,20 @@ _STAGES = dict(PATROL="巡逻搜索", BRAKE="制动中", SELECT="等待选窗", 
                READY="等待确认", PENDING="等待新帧", APPROACH="视觉抵近", DOCKED="到位保持",
                MANUAL="已接管", HOLD="暂停保持")
 _HINTS = dict(PATROL="发现稳定候选后暂停", BRAKE="停稳后开放选窗",
-              SELECT="在图中点击目标窗  ·  N 跳过", OBSERVE="请观察同窗测量结果",
+              SELECT="实线四角 · 虚线暂选 · V 换帧 · N 跳过", OBSERVE="请观察同窗测量结果",
               READY="回控制终端按 K + 回车确认", PENDING="复核确认后采集的同窗新帧",
               APPROACH="M 或空格接管", DOCKED="视觉悬停  ·  M 接管  ·  C 重选",
               MANUAL="模拟引导已撤销  ·  T 恢复巡逻", HOLD="C 重选  ·  N 跳过")
 _REASONS = dict(target_timeout="目标超时", invalid_pose="位姿失效", ambiguous_target="同窗身份冲突",
+                ambiguous_wait="同窗存疑，停住复核", recheck_once="同窗已复核 1 次，保持停止",
+                recheck_timeout="同窗复核超时，需重选", await_pane="暂选，等待单格四角",
                 confirmation_expired="确认过期", await_stereo_range="等待可靠双目测距",
                 outside_handoff="未进入交接区间", unstable_range="测距波动大", observe_only="仅观测",
                 observation_error="检测异常，详见日志", await_verification="等待再次复核",
                 hover_correct="超出死区，低速修正",
                 press_k_in_terminal="已满足交接条件", safety_distance="触及保护距离",
                 short_range="距离过近", braking_margin="制动余量不足", verified="到位已复核",
-                search="搜索稳定候选", stable_candidate="已发现稳定目标", click_in_camera="请点击单格窗户",
+                search="搜索稳定候选", stable_candidate="已发现稳定候选", click_in_camera="核对目标后点击单格窗户内部",
                 await_confirmation_frame="等待确认后的新图", bad_stereo_size="双目缺帧或格式错误",
                 current_fit="使用当前窗面", recent_fit="参考近期窗面", coarse_range="粗测距引导",
                 signed_side="侧移减小斜视角", collect_views="积累多角度观测", recheck_fit="复核窗面",
@@ -45,7 +47,8 @@ _REASONS = dict(target_timeout="目标超时", invalid_pose="位姿失效", ambi
                 await_fresh_frame="等待新图，暂停推进", operator_takeover="已撤销模拟引导",
                 lock_conflict="窗面复核冲突", plugin_unavailable="检测插件不可用")
 _FIT = dict(fit="窗面拟合", collect="积累视图", no_quad="暂无四角", few_matches="匹配点不足",
-            current_view_conflict="本帧不一致", disparity_conflict="视差不一致", inactive="暂停观测")
+            current_view_conflict="本帧不一致", slant_conflict="窗框方向冲突",
+            disparity_conflict="视差不一致", inactive="暂停观测")
 
 
 @lru_cache(maxsize=2)
@@ -92,38 +95,19 @@ def _fmt(value, suffix=""):
 
 
 def _candidates(scene, state, scale):
-    """所有可选框均保留标记，只给优先候选标号，避免文字遮挡相邻窗格。"""
-    boxes = np.asarray(state["boxes"])
-    if not len(boxes):
-        return
-    outlines = {}
-    for quad in state.get("outlines", []):
-        q = np.asarray(quad)
-        b = np.r_[q.min(0), q.max(0)]
-        score, i = max((_iou(box, b), i) for i, box in enumerate(boxes))
-        if score >= .45:
-            outlines[i] = np.rint(q*scale).astype(np.int32)
-    order = sorted(range(len(boxes)), key=lambda i: (i in outlines, state["scores"][i]), reverse=True)
-    rects = np.rint(boxes*scale).astype(int)
-    for i in order[8:]:
-        x1, y1, x2, y2 = rects[i]
-        for x, dx in ((x1, 6), (x2, -6)):
-            for y, dy in ((y1, 6), (y2, -6)):
-                cv2.line(scene, (x, y), (x+dx, y), _MUTED, 1, cv2.LINE_AA)
-                cv2.line(scene, (x, y), (x, y+dy), _MUTED, 1, cv2.LINE_AA)
-    used = []
-    for i in order[:8]:
-        rect = rects[i]
-        if i in outlines:
-            cv2.polylines(scene, [outlines[i]], True, _GOLD, 2, cv2.LINE_AA)
-        else:
-            _box(scene, rect, _GOLD, True)
-        x, y = min(_WIDTH-69, rect[0]), max(18, rect[1])
-        if not any(abs(x-xx) < 70 and abs(y-yy) < 20 for xx, yy in used):
-            used.append((x, y))
-            cv2.rectangle(scene, (x, y-17), (x+68, y), _INK, -1)
-            cv2.putText(scene, "%02d  %.2f" % (i+1, state["scores"][i]), (x+4, y-4),
-                        cv2.FONT_HERSHEY_SIMPLEX, .42, _GOLD, 1, cv2.LINE_AA)
+    """单格实测轮廓优先，弱化框内局部和跨窗大框，序号不绑定跟踪号。"""
+    panes = state.get("panes", [])
+    for index, box in enumerate(state["boxes"]):
+        if tentative_allowed(index, state["boxes"], panes):
+            _box(scene, np.rint(np.asarray(box)*scale).astype(int), _MUTED, True)
+    for i, pane in enumerate(panes, 1):
+        polygon = np.rint(np.asarray(pane["raw_quad"])*scale).astype(np.int32)
+        cv2.polylines(scene, [polygon], True, _GOLD, 2, cv2.LINE_AA)
+        x, y = polygon[0]
+        x, y = min(_WIDTH-35, x+2), max(18, y-2)
+        cv2.rectangle(scene, (x, y-17), (x+30, y), _INK, -1)
+        cv2.putText(scene, "%02d" % i, (x+5, y-4), cv2.FONT_HERSHEY_SIMPLEX,
+                    .42, _GOLD, 1, cv2.LINE_AA)
 
 
 def render(left, state):
@@ -136,7 +120,8 @@ def render(left, state):
     top, foot = canvas[:_TOP], canvas[-_BOTTOM:]
     stage, reason, obs = state["stage"], state["reason"], state.get("obs") or {}
     precise = bool(obs.get("precise") or state["command"]["arrived"])
-    color = (_RED if stage == "HOLD" or state["via"] in ("lost", "ambiguous") else
+    color = (_RED if stage == "HOLD" or reason in ("ambiguous_wait", "recheck_once")
+             or state["via"] in ("lost", "ambiguous") else
              _GREEN if precise else _BLUE if state["chosen"] else _GOLD)
     if stage in ("SELECT", "BRAKE", "PATROL"):
         _candidates(scene, state, scale)
@@ -154,7 +139,8 @@ def render(left, state):
     target = "#%02d" % state["chosen"] if state["chosen"] else "--"
     _label(top, (16, 23), "窗户巡检   /   离线模拟", "WINDOW    /    SIM", _MUTED)
     _label(top, (246, 23), _STAGES[stage] + "   " + target, stage + "  " + target, color, 20)
-    _label(top, (477, 23), _HINTS[stage], dict(SELECT="Click window  /  N skip", READY="K + Enter in terminal",
+    hint = ("C 重选  ·  M 或空格接管" if reason in ("ambiguous_wait", "recheck_once") else _HINTS[stage])
+    _label(top, (477, 23), hint, dict(SELECT="V next frame / N skip", READY="K + Enter in terminal",
            HOLD="C retry  /  N skip", MANUAL="T resume").get(stage, "M / Space takeover"), _WHITE, 16)
     _label(top, (831, 23), "帧  %06d" % state["seq"], "F %06d" % state["seq"], _MUTED, 16)
     d, z = _fmt(state["plane_m"], " m"), _fmt(obs.get("z"), " m")
@@ -173,9 +159,12 @@ def render(left, state):
     age = "--" if state["age_ms"] is None else "%.0f ms" % state["age_ms"]
     _label(foot, (16, 51), _REASONS.get(reason, reason), reason, color, 16)
     status = " | ".join((state["via"], state["fit_reason"], age))
-    info = ("候选 %d    巡逻命中 %d 帧" % (len(state["boxes"]), state["hits"])
+    source = "实测四角" if state.get("raw_quad") is not None else "单框"
+    if state.get("corner_source") == "tracked_edges":
+        source = "四边重测"
+    info = ("四角候选 %d   原框 %d   巡逻命中 %d 帧" % (len(state.get("panes", [])), len(state["boxes"]), state["hits"])
             if state["via"] == "search" else
-            "%s    %s" % (dict(yolo="YOLO", flow="光流", lost="丢框", ambiguous="同窗存疑",
+            "%s    %s" % (dict(yolo=source, tentative="暂选等四角", flow="光流参考", lost="丢框", ambiguous="同窗存疑",
                                off="已停止").get(state["via"], state["via"]),
                           _FIT.get(state["fit_reason"], state["fit_reason"])))
     _label(foot, (353, 51), info + "    观测帧龄 " + age, status, _MUTED, 16)
@@ -280,10 +269,15 @@ class WindowPanel:
         if cancel:
             self.clicked, self.confirm = None, False
             return cancel
+        if self.view and self.view[0] == "SELECT" and "v" in keys + chr(key).lower():
+            # 离线清单在选窗时暂停，允许看下一张图，不清除整批候选或批准运动。
+            self.clicked, self.confirm = None, False
+            return "v"
         if self.clicked:
             accepted = trial.click(*self.clicked)
             self.clicked = None
-            print("[选窗] " + ("已选中，请回到控制终端" if accepted else "未选中，请在单格窗内重试"), flush=True)
+            notice = "已选中，等就绪后在控制终端确认" if trial.chosen else "已暂选，等待同格四角"
+            print("[选窗] " + (notice if accepted else "未选中，请在单格窗内重试"), flush=True)
         # 窗口里误按的 K 和在就绪前到达的 K 一律丢弃。
         if self.view and self.view[0] == "READY":
             for k in keys:

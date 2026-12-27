@@ -4,8 +4,14 @@ from math import atan2, degrees
 import numpy as np
 
 from .guidance_fit import GuidanceFit
+from .guidance_boxes import _iou
+from .edges import refine_corners
 from .stereo import match_window
-from .temporal import CornerHistory
+from .temporal import CornerHistory, _link
+from .tracker import _check_quad
+
+
+_MAX_SLANT_GAP_DEG = 8.  # 上下边的透视方向与拟合法向不符时，舍弃本次平面。
 
 
 def _slant(gray, box, f, cx):
@@ -77,9 +83,35 @@ class GuidanceObserver:
         self.fit = GuidanceFit(camera, cfg)
         self.history = CornerHistory(self.fit.cfg)
         self.camera = self.fit.camera
+        self._seed = None
 
-    def observe(self, left, right, sensors, box, quad=None, *, locked=False):
-        """box 为 xyxy。quad 可选，只接受同格外框 TL/TR/BR/BL。缺角时只出粗观测。"""
+    def _remeasure(self, left, gray, box, p, rot, stamp):
+        """只在近期同格实测附近找四条真边。搜索初值、光流或缺失边都不能充当交点。"""
+        if self._seed is None or self.history.previous is None:
+            return None
+        seen, corners = self._seed
+        if seen != self.history.stamp or not 0. < stamp - seen <= min(.60, self.fit.cfg.lost_timeout) + 1.e-9:
+            return None
+        _, _, f, cx, cy, _ = self.camera
+        xyz = (corners - p) @ rot
+        if np.any(xyz[:, 2] <= 0.):
+            return None
+        seed = np.float32(xyz[:, :2] / xyz[:, 2:] * f + [cx, cy])
+        _check_quad(seed, gray.shape, self.fit.cfg.min_edge_px)
+        link = _link(self.history.previous, gray, seed)
+        if link is None:
+            return None
+        tracked, _ = link
+        _check_quad(tracked, gray.shape, self.fit.cfg.min_edge_px)
+        uv, count = refine_corners(left, tracked)
+        if (count != 4 or np.linalg.norm(uv - tracked, axis=1).max() > 2.
+                or _iou(box, np.r_[uv.min(0), uv.max(0)]) < .70):
+            return None
+        _check_quad(uv, gray.shape, self.fit.cfg.min_edge_px)
+        return uv
+
+    def observe(self, left, right, sensors, box, quad=None, *, locked=False, remeasure=False):
+        """输入同格框和可选的实测四角。仅宿主明确确认本帧框身份后才允许局部重测。"""
         import cv2
         w, h, f, cx, cy, baseline = self.camera
         obs = {k: sensors.get(k) for k in ("t", "dt", "pose_ok", "p", "v", "yaw")}
@@ -105,22 +137,55 @@ class GuidanceObserver:
         z, count = _stereo_band(gray, other, box, f*baseline)
         obs.update(seen=True, angle=_slant(gray, box, f, cx), n=count,
                    box_ray=(ray / np.linalg.norm(ray)).tolist(), optical=rot[:, 2].tolist())
-        if quad is not None:
+        if quad is not None or remeasure:
             try:
-                uv, stats = self.history.measure(left, np.asarray(quad, np.float32), obs["t"],
-                                                 locked=locked, identified=True)
+                if quad is None:
+                    uv = self._remeasure(left, gray, box, p, rot, obs["t"])
+                    if uv is None:
+                        raise ValueError("no_quad")
+                    stats = dict(refined_edges=4)
+                else:
+                    uv, stats = self.history.measure(left, np.asarray(quad, np.float32), obs["t"],
+                                                     locked=locked, identified=True)
                 ds = match_window(left, right, uv, self.fit.cfg, self.camera)
-                detail.update(quad=uv.tolist(), edges=stats["refined_edges"], disp=ds)
                 good = [d for d in ds if d is not None and d > 0]
-                if len(good) >= 3 and np.ptp(good) < 1.7:
-                    z = float(f * baseline / np.median(good))
+                if quad is None and len(good) < 3:
+                    raise ValueError("few_matches")
+                detail.update(quad=uv.tolist(), edges=stats["refined_edges"], disp=ds,
+                              corner_source="tracked_edges" if quad is None else "plugin")
+                z_quad = (float(f * baseline / np.median(good))
+                          if len(good) >= 3 and np.ptp(good) < 1.7 else None)
+                if quad is not None and z_quad is not None:
+                    z = z_quad
+                previous = self.fit.views
                 fit = self.fit.add(obs["t"], p, rot, uv, ds)
+                world = fit.pop("corners_world_m", None)
+                if "center" in fit:
+                    cam = rot.T @ (fit["center"] - p)
+                    normal = rot.T @ fit["normal"]
+                    if obs["angle"] is not None:
+                        # 同时消去相机偏航和目标在画面内的偏心角，拒绝镜像平面。
+                        a = degrees(atan2(-normal[0], -normal[2]) - atan2(cam[0], cam[2]))
+                        gap = abs((a - obs["angle"] + 180.) % 360. - 180.)
+                        detail["slant_gap_deg"] = gap
+                        if gap > _MAX_SLANT_GAP_DEG:
+                            self.fit.views = previous
+                            raise ValueError("slant_conflict")
+                    if quad is None and z_quad is not None:
+                        z = z_quad
+                if quad is not None:
+                    # 重测结果不延长搜索时限，也不改变关联锚点。单帧时仅用中值深度引导搜索。
+                    if world is not None and fit["precise"]:
+                        detail["corners_world_m"] = world
+                        self._seed = obs["t"], np.asarray(world)
+                    elif z is not None:
+                        rays = np.column_stack(((uv - [cx, cy]) / f, np.ones(4)))
+                        self._seed = obs["t"], p + (rays * z) @ rot.T
                 obs.update(fit)
                 detail["fit_reason"] = "collect"
                 if "center" in fit:
                     ray = fit["center"] - p
-                    detail.update(fit_reason="fit", center_cam=(rot.T @ ray).tolist(),
-                                  normal_cam=(rot.T @ fit["normal"]).tolist())
+                    detail.update(fit_reason="fit", center_cam=cam.tolist(), normal_cam=normal.tolist())
             except (ValueError, np.linalg.LinAlgError) as exc:
                 detail["fit_reason"] = str(exc)
         obs.update(z=z, ray=(ray / np.linalg.norm(ray)).tolist())

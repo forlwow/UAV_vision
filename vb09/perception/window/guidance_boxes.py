@@ -82,3 +82,144 @@ def projected_match(candidates, confidence, ref):
         if score - other < .08 and _iou(candidates[best], candidates[second]) < .5:
             return None, "ambiguous"
     return best, "yolo"
+
+
+def _contains(q, xy):
+    """校正图内按四边形判断，压在公共边上的点击不归属任一窗。"""
+    q = np.asarray(q)
+    edge = np.roll(q, -1, axis=0) - q
+    d = xy - q
+    return bool(np.all(edge[:, 0] * d[:, 1] > edge[:, 1] * d[:, 0]))
+
+
+def _pane_quad(value, size):
+    from .config import WindowConfig
+    from .tracker import _check_quad
+    q = np.asarray(value, dtype=float)
+    _check_quad(q, size[::-1], WindowConfig.min_edge_px)
+    if (q[0, 0] + q[3, 0] >= q[1, 0] + q[2, 0]
+            or q[0, 1] + q[1, 1] >= q[2, 1] + q[3, 1]):
+        raise ValueError("corner_order")
+    return q
+
+
+def spans_row(boxes, lo, hi):
+    """多格外圈也可能有清晰四角。寻找沿同一方向排开的互不重叠子框。"""
+    # 两个半框可能来自一格玻璃内的反射。至少三个并排、基本贯穿另一轴的框
+    # 才凭这种证据否决外圈。按终点从小到大挑选，重复报框不重复计数。
+    if len(boxes) < 3:
+        return False
+    boxes = np.asarray(boxes, dtype=float)
+    span = np.minimum(boxes[:, 2:], hi) - np.maximum(boxes[:, :2], lo)
+    coverage = span / (hi - lo)
+    for axis in (0, 1):
+        other = 1 - axis
+        children = ((coverage[:, other] >= .65) & (coverage[:, axis] >= .16)
+                    & (coverage[:, axis] <= .50))
+        if children.sum() < 3:
+            continue
+        intervals = boxes[children, axis::2]
+        intervals = (intervals - lo[axis]) / (hi[axis] - lo[axis])
+        end, number = 0., 0
+        for left, right in intervals[np.argsort(intervals[:, 1])]:
+            if left >= end - .05 and right <= 1.05:
+                end, number = right, number + 1
+                if number >= 3:
+                    return True
+    return False
+
+
+def pane_candidates(detections):
+    """从本帧合格框重新核对实测外轮廓。框只提供语义支持，位置取四角本身。"""
+    boxes = np.asarray(detections["boxes"], dtype=float)
+    scores = np.asarray(detections["scores"], dtype=float)
+    if not len(boxes):
+        return []
+    if (boxes.shape != (len(boxes), 4) or not np.isfinite(boxes).all()
+            or np.any(boxes[:, 2:] <= boxes[:, :2]) or scores.shape != (len(boxes),)
+            or not np.isfinite(scores).all() or np.any((scores < 0) | (scores > 1))):
+        raise ValueError("invalid_selection")
+    extent = boxes[:, 2:] - boxes[:, :2]
+    areas = extent.prod(axis=1)
+    size = detections.get("size", (16384, 16384))
+    minimum = detections.get("min_box_px", 12.)
+    eligible = (scores > 0) & (extent.min(axis=1) >= minimum)
+    # 插件可以收紧门限。保留宿主原先四角绑定的 0.45 下限。
+    minimum_iou = max(.45, detections.get("box_iou", .30))
+    candidates = []
+    for item in detections["items"]:
+        if item.get("boundary") != "frame_outer":
+            continue
+        try:
+            q = _pane_quad(item.get("polygon"), size)
+        except (TypeError, ValueError):
+            continue
+        lo, hi = q.min(axis=0), q.max(axis=0)
+        if np.min(hi - lo) < minimum:
+            continue
+        span = np.minimum(boxes[:, 2:], hi) - np.maximum(boxes[:, :2], lo)
+        inter = np.maximum(span, 0.).prod(axis=1)
+        overlap = inter / (areas + np.prod(hi - lo) - inter)
+        overlap[~eligible] = 0.
+        support = int(np.argmax(overlap))
+        if overlap[support] < minimum_iou:
+            continue
+        # 反射的局部也能形成高分四角。跨多行多列的大框若包含或紧邻
+        # 该候选，且共用大部分水平或垂直跨度，暂不确认。单行合并框
+        # 只在一个方向变大，仍可为多格独立实测四角提供语义支持。
+        ratio = extent / (hi - lo)
+        normalized = span / (hi - lo)
+        if spans_row(boxes[eligible], lo, hi):
+            continue
+        broad = eligible & (ratio.min(axis=1) >= 1.5) & (ratio.max(axis=1) >= 3.)
+        if np.any(broad & (normalized.max(axis=1) >= .80) & (normalized.min(axis=1) >= -.35)):
+            continue
+        # 极狭长的检测，若旁边有更宽的同排窗，需先确认是否反光竖条。
+        slim = int(np.argmin(hi - lo))
+        if (np.max(hi - lo) > 5. * (hi - lo)[slim]
+                and np.any(eligible & (ratio[:, slim] >= 1.5) & (normalized[:, slim] >= -.5)
+                           & (normalized[:, 1 - slim] >= .80))):
+            continue
+        candidates.append(dict(box=np.r_[lo, hi].tolist(), index=support,
+                               raw_quad=q.tolist(), track=item.get("track_id")))
+    return candidates
+
+
+def tentative_allowed(index, boxes, panes):
+    """显示和点选必须共用排除规则，防止点到未画出的局部框或跨格大框。"""
+    a = np.asarray(boxes[index], dtype=float)
+    if spans_row(boxes, a[:2], a[2:]):
+        return False
+    for pane in panes:
+        b = np.asarray(pane["box"])
+        overlap = np.maximum(0., np.minimum(b[2:], a[2:]) - np.maximum(b[:2], a[:2])).prod()
+        smaller = min((b[2:] - b[:2]).prod(), (a[2:] - a[:2]).prod())
+        if index == pane["index"] or overlap >= .5 * smaller or _iou(a, b) >= .25:
+            return False
+    return True
+
+
+def pick_pane(detections, click_px):
+    """点击明确的一格，或暂选唯一粗框等待实测。多个轮廓竞争时不按分数猜。"""
+    xy = np.asarray(click_px, dtype=float)
+    if xy.shape != (2,) or not np.isfinite(xy).all():
+        raise ValueError("bad_aim")
+    panes = pane_candidates(detections)
+    hits = [pane for pane in panes if _contains(pane["raw_quad"], xy)]
+    if hits:
+        return hits[0] if len(hits) == 1 else None
+    # 在斜窗外接框的空角、相邻格共边、已识别单格之外的大合并框上均不暂选。
+    boxes = np.asarray(detections["boxes"], dtype=float)
+    if not len(boxes):
+        return None
+    hits = np.flatnonzero(np.all((boxes[:, :2] < xy) & (xy < boxes[:, 2:]), axis=1)
+                          & (np.asarray(detections["scores"]) > 0)
+                          & ((boxes[:, 2:] - boxes[:, :2]).min(axis=1)
+                             >= detections.get("min_box_px", 12.)))
+    if len(hits) != 1:
+        return None
+    index = int(hits[0])
+    box = boxes[index]
+    if not tentative_allowed(index, boxes, panes):
+        return None
+    return dict(box=box.tolist(), raw_quad=None, track=None, index=index)

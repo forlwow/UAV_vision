@@ -90,6 +90,7 @@ class GuidanceFit:
             sd, sa = fit["center_sigma_m"], fit["normal_sigma_deg"]
             return dict(center=(_DOWN @ fit["center_world_m"]).tolist(),
                         normal=(_DOWN @ fit["normal_world"]).tolist(),
+                        corners_world_m=(np.asarray(fit["corners_world_m"]) @ _DOWN).tolist(),
                         hits=fit["frames"], parallax=fit["parallax_deg"],
                         sigma_d=sd, sigma_a=sa,
                         precise=(fit["span_s"] + 1.e-9 >= cfg.min_fit_span_s

@@ -14,8 +14,12 @@ class WindowHover:
                               settings.hover_offset_m, settings.hover_yaw_deg])
         self.speed = min(settings.max_speed_mps, settings.hover_speed_mps)
         self.rate = min(settings.max_yaw_dps, settings.hover_yaw_dps)
-        self.filtered = self.previous = self.last_t = None
         self.active = np.zeros(4, dtype=bool)
+        self.reset()
+
+    def reset(self):
+        self.filtered = self.previous = self.last_t = None
+        self.active.fill(False)
 
     def step(self, t, error, forward, right, max_close, verified):
         """只接收已用当前位姿补偿、通过同窗精解与制动余量检查的观测。"""

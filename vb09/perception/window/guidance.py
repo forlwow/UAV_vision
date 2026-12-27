@@ -50,6 +50,10 @@ def _limit(v, bound):
     return v * min(1., bound / max(1.e-9, np.linalg.norm(v)))
 
 
+def _same_plane(c, n, center, normal):
+    return np.linalg.norm(c - center) <= .15 and n @ normal >= cos(radians(3.))
+
+
 class WindowGuidance:
     """粗方向只用于取景，精定位后才消除到目标垂距的最后一段误差。"""
 
@@ -72,12 +76,21 @@ class WindowGuidance:
         self.ranges = deque(maxlen=3)
         self.lock = None
         self.probe = None
+        self._arrival = deque(maxlen=5)
         self.settled = 0
         self.docked = False
         self.hover = hover
 
-    def _reset_views(self, keep_lock=False):
+    def reset_arrival(self, gap=False):
+        """空周期占一个位置。无效测量、转向和身份冲突清空累计证据。"""
         self.settled = 0
+        if gap:
+            self._arrival.append(False)
+        else:
+            self._arrival.clear()
+
+    def _reset_views(self, keep_lock=False):
+        self.reset_arrival()
         self.headings.clear()
         self.ranges.clear()
         self.probe = None
@@ -88,7 +101,7 @@ class WindowGuidance:
         if reset:
             self._reset_views()
         else:
-            self.settled = 0
+            self.reset_arrival()
         return dict(stage="hold", reason=reason, v=[0., 0., 0.], yaw_rate=0., arrived=False)
 
     def _direction(self, t, bearing, angle):
@@ -104,7 +117,7 @@ class WindowGuidance:
             return None
         return med
 
-    def _check_fit(self, obs, t, p, measured_ray, optical, z):
+    def _check_fit(self, obs, t, p, measured_ray, optical, z, *, commit=True):
         """视差只用于首次锁定。悬停时允许同窗小视差的新拟合继续复核。"""
         center, normal = _vec(obs.get("center")), _vec(obs.get("normal"), True)
         if center is None or normal is None:
@@ -125,20 +138,62 @@ class WindowGuidance:
         new = valid and obs.get("precise") and parallax >= self.cfg.min_parallax_deg
         if self.lock is not None:
             stamp, c, n = self.lock
-            if (t - stamp <= _LOCK_MAX_AGE_S + 1.e-9 and valid and np.linalg.norm(c - center) <= .15
-                    and n @ normal >= cos(radians(3.))):
+            if (t - stamp <= _LOCK_MAX_AGE_S + 1.e-9 and valid and _same_plane(c, n, center, normal)):
                 center = c * .6 + center * .4
                 normal = _vec(n * .6 + normal * .4, True)
                 new = True
             elif t - stamp > _LOCK_MAX_AGE_S + 1.e-9:
-                self.lock = None
+                if commit:
+                    self.lock = None
             elif valid:
                 # 新拟合即使单独合格，也不能在已有锁定冲突时换窗。
                 raise ValueError("lock_conflict")
-        if new:
+        if new and commit:
             self.lock = (t, center, normal)
             self.probe = None
         return center - p, normal, sd, sa, bool(new)
+
+    def _clearance(self, delta, normal, v, dt, sd, sa):
+        d = float(-delta @ normal)
+        # 估计误差带是仿真策略的余量，按实际侧距计入角误差。
+        alpha = radians(sa)
+        tangent = sqrt(max(0., float(delta @ delta) - d*d))
+        lower = d*cos(alpha) - tangent*sin(alpha) - sd
+        closing = max(0., float(-v @ normal)) + np.linalg.norm(v) * sin(alpha)
+        reserve = lower - self.safety - closing*dt - closing**2 / (2.*self.brake)
+        return d, alpha, lower, reserve
+
+    def suspend(self):
+        """只保留有期限的几何参照。清空到位、取景和悬停滤波历史。"""
+        self._reset_views(keep_lock=True)
+        self.last_seen = None
+        if self.hover is not None:
+            self.hover.reset()
+
+    def guard_reference(self, pose):
+        """歧义期间即使没有新图，也要检查旧锁期限和按当前速度刹停的余量。"""
+        if self.lock is None or pose["t"] - self.lock[0] > _LOCK_MAX_AGE_S + 1.e-9:
+            raise ValueError("recheck_timeout")
+        _, c, n = self.lock
+        d, _, _, reserve = self._clearance(c - pose["p"], n, np.asarray(pose["v"]), pose["dt"], .15, 3.)
+        if d <= self.safety:
+            raise ValueError("safety_distance")
+        if reserve <= .05:
+            raise ValueError("braking_margin")
+
+    def verify_reference(self, obs, previous):
+        """先与冻结窗位复核，再比两帧原始精解。首帧不得移动或续期。"""
+        p, z = np.asarray(obs["p"]), _number(obs.get("z"))
+        fit = self._check_fit(obs, obs["t"], p, np.asarray(obs["box_ray"]),
+                              np.asarray(obs["optical"]), z, commit=False)
+        if fit is None or not fit[-1] or z is None:
+            return None
+        c, n = _vec(obs["center"]), _vec(obs["normal"], True)
+        if previous is not None and not _same_plane(*previous, c, n):
+            raise ValueError("lock_conflict")
+        if self._clearance(c - p, n, np.asarray(obs["v"]), obs["dt"], fit[2], fit[3])[-1] <= .05:
+            raise ValueError("braking_margin")
+        return c, n
 
     def step(self, obs):
         """消费一个曝光时刻的观测。目标切换或里程计重置后须另建实例。
@@ -164,7 +219,7 @@ class WindowGuidance:
             self.start = p.copy()
         if self.last_seen is not None and t - self.last_seen > .65:
             # 只保留尚未过期的同窗参照。恢复后仍须用新图验证，不能据旧锁运动。
-            self._reset_views(keep_lock=self.docked and self.hover is not None
+            self._reset_views(keep_lock=self.hover is not None
                               and self.lock is not None and t - self.lock[0] <= _LOCK_MAX_AGE_S + 1.e-9)
         if not obs.get("seen") or ray is None or abs(ray[1]) > .7:
             return self._stop("missing_target")
@@ -249,21 +304,14 @@ class WindowGuidance:
                     return self._stop("missing_range")
                 velocity = _limit(v + _limit(want - v, 2.5 * dt), 1.3)
                 rate = 2.6 * yaw_error - degrees(float(velocity @ across) / 8.)
-                self.settled = 0
+                self.reset_arrival()
                 return dict(stage="align", reason="view_only", v=velocity.tolist(),
                             yaw_rate=float(np.clip(rate, -20., 20.)), arrived=False)
             delta = ray * distance
             normal = -_axes(heading)[0]
 
         forward, right = _axes(heading)
-        d = float(-delta @ normal)
-        # 估计误差带是仿真策略的余量，不是实飞保证。按实际侧距计入角误差。
-        alpha = radians(sa)
-        tangent = sqrt(max(0., float(delta @ delta) - d*d))
-        lower = d*cos(alpha) - tangent*sin(alpha) - sd
-        closing = max(0., float(-v @ normal)) + np.linalg.norm(v) * sin(alpha)
-        # 速度目标的变化率上限 2.5，制动能力按较慢的模拟执行器单独计算。
-        reserve = lower - self.safety - closing*dt - closing**2 / (2.*self.brake)
+        d, alpha, lower, reserve = self._clearance(delta, normal, v, dt, sd, sa)
         if reserve <= .05:
             return self._stop("braking_margin")
         if self.docked and self.hover is not None and (not fine or z is None):
@@ -283,11 +331,19 @@ class WindowGuidance:
             if abs(lateral) < .18 and abs(err) < .35:
                 yaw_error = turn
             # 外框深度与玻璃可能有台阶差，留出部分验收余量，不写入场景偏置。
-            within = (fine and abs(err) <= .05 and abs(lateral) <= .10 and abs(up) <= .10
+            within = (abs(err) <= .05 and abs(lateral) <= .10 and abs(up) <= .10
                       and abs(turn) <= 1. and np.linalg.norm(v) <= .14)
-            self.settled = self.settled + 1 if within else 0
+            if self.hover is not None and not self.docked:
+                # 仅视觉抵近首次到位允许五拍中三次精解。当前拍必须亲自通过。
+                if within and fine and z is not None:
+                    self._arrival.append(True)
+                    self.settled = sum(self._arrival)
+                else:
+                    self.reset_arrival(gap=within)
+            else:
+                self.settled = self.settled + 1 if fine and within else 0
         else:
-            self.settled = 0
+            self.reset_arrival()
             stage, reason = "approach", "coarse_range"
             # 大角度时优先去掉横向偏差。角度误差跨过零时不反复换向。
             cross = 0.

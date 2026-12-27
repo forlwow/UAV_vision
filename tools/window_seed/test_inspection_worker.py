@@ -120,7 +120,7 @@ class AssociationTest(unittest.TestCase):
         self.obj = Association((320, 300, 200., 160., 150., .06))
         self.p = dict(p=[0., 0., 0.], R=np.diag([1., -1., 1.]), pose_ok=True)
         self.box = [100., 50., 200., 250.]
-        self.obj.bind(self.box, self.p)
+        self.obj.bind(self.box, self.p, [[100, 50], [200, 50], [200, 250], [100, 250]])
         self.left = np.random.default_rng(12).integers(0, 256, (300, 320, 3), dtype=np.uint8)
 
     def match(self, *boxes, items=None, pose=None):
@@ -153,7 +153,9 @@ class AssociationTest(unittest.TestCase):
             self.assertEqual(result["via"], "flow")
             self.assertIsNone(result["raw_quad"])
         self.assertEqual(self.match()["via"], "lost")
-        self.assertEqual(self.match(self.box)["via"], "yolo")
+        self.assertEqual(self.match(self.box)["via"], "tentative")
+        contour = dict(boundary="frame_outer", polygon=self.obj.quad.tolist())
+        self.assertEqual(self.match(self.box, items=[contour])["via"], "yolo")
 
     def test_multiple_contours_or_glass(self):
         contour = dict(boundary="frame_outer", track_id="A",

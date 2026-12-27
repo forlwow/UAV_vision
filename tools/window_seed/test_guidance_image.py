@@ -110,19 +110,30 @@ class ImageLoopTest(unittest.TestCase):
                 expected = yaw - np.degrees(np.arctan2(center[0]-480., 800.))
                 self.assertAlmostEqual(_slant(image, box, 800., 480.), expected, places=6)
 
-    def test_image_only_end_to_end(self):
+    @staticmethod
+    def pair(i):
         import cv2
+        x = 480 - 4*i
+        box = [x-100, 120, x+100, 420]
+        quad = [[x-100, 120], [x+100, 120], [x+100, 420], [x-100, 420]]
+        left = np.full((540, 960, 3), 207, np.uint8)
+        cv2.rectangle(left, tuple(quad[0]), tuple(quad[2]), (18, 18, 18), -1)
+        cv2.rectangle(left, (x-90, 130), (x+90, 410), (124, 132, 140), -1)
+        return left, np.roll(left, -12, axis=1), pose(i), box, quad
+
+    def initialized(self):
         model = GuidanceObserver(CAMERA)
         for i in range(7):
-            x = 480 - 4*i
-            box = [x-100, 120, x+100, 420]
-            quad = [[x-100, 120], [x+100, 120], [x+100, 420], [x-100, 420]]
-            left = np.full((540, 960, 3), 207, np.uint8)
-            cv2.rectangle(left, tuple(quad[0]), tuple(quad[2]), (18, 18, 18), -1)
-            cv2.rectangle(left, (x-90, 130), (x+90, 410), (124, 132, 140), -1)
-            right = np.roll(left, -12, axis=1)
-            obs, detail = model.observe(left, right, pose(i), box, quad)
+            obs, detail = model.observe(*self.pair(i))
         self.assertTrue(obs["precise"], detail)
+        return model, obs, detail
+
+    def test_image_only_end_to_end(self):
+        model, obs, detail = self.initialized()
+        left, right, _, box, _ = self.pair(6)
+        np.testing.assert_allclose(detail["corners_world_m"],
+                                   [[-.5, .75, 4.], [.5, .75, 4.], [.5, -.75, 4.], [-.5, -.75, 4.]],
+                                   atol=.02)
         self.assertAlmostEqual(obs["z"], 4., delta=.03)
         self.assertAlmostEqual(obs["angle"], 1.72, delta=.4)
         np.testing.assert_allclose(obs["center"], [0., 0., 4.], atol=.02)
@@ -133,6 +144,47 @@ class ImageLoopTest(unittest.TestCase):
         self.assertAlmostEqual(coarse["z"], 4., delta=.03)
         missing, _ = model.observe(left, right, pose(8), None)
         self.assertEqual(WindowGuidance().step(missing)["stage"], "hold")
+
+    def test_current_edges_and_stereo_can_recover_without_renewing_anchor(self):
+        model, _, _ = self.initialized()
+        stamp = model.history.stamp
+        for i in (7, 8):
+            obs, detail = model.observe(*self.pair(i)[:4], remeasure=True)
+            self.assertTrue(obs["precise"], detail)
+            self.assertEqual(detail["corner_source"], "tracked_edges")
+            self.assertEqual(detail["edges"], 4)
+            self.assertNotIn("corners_world_m", detail)
+            self.assertAlmostEqual(obs["z"], 4., delta=.03)
+            self.assertEqual(model.history.stamp, stamp)
+        self.assertFalse(model.observe(*self.pair(10)[:4], remeasure=True)[0]["precise"])
+
+    def test_projection_cannot_replace_edges_stereo_or_matching_box(self):
+        model, _, _ = self.initialized()
+        left, right, sensor, box, _ = self.pair(7)
+        blank = np.full_like(left, 207)
+        for a, b, rect in ((blank, blank, box), (left, blank, box),
+                           (left, right, [560, 120, 760, 420])):
+            obs, detail = model.observe(a, b, sensor, rect, remeasure=True)
+            self.assertFalse(obs["precise"])
+            self.assertNotIn("center", obs)
+            self.assertNotIn("corners_world_m", detail)
+            self.assertEqual(model.history.stamp, pose(6)["t"])
+
+    def test_mirror_normal_veto_applies_to_plugin_and_remeasured_edges(self):
+        for measured in (True, False):
+            model, _, _ = self.initialized()
+            previous = [v.stamp for v in model.fit.views]
+            sample = self.pair(7)
+            with patch("vb09.perception.window.guidance_image._slant", return_value=-13.):
+                obs, detail = model.observe(*sample[:4], sample[4] if measured else None,
+                                            remeasure=not measured)
+            self.assertEqual(detail["fit_reason"], "slant_conflict")
+            self.assertGreater(detail["slant_gap_deg"], 10.)
+            self.assertNotIn("corners_world_m", detail)
+            self.assertNotIn("normal", obs)
+            self.assertFalse(obs["precise"])
+            self.assertEqual(previous, [v.stamp for v in model.fit.views])
+            self.assertTrue(model.observe(*self.pair(8))[0]["precise"])
 
     def test_identity_and_ray_are_independent_of_fit(self):
         for change, reason in [

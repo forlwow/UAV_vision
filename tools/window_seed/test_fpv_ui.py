@@ -103,6 +103,20 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(self.panel.poll(self.trial), "m")
         self.trial.click.assert_not_called()
 
+    def test_step_selection_cannot_also_select_or_authorize(self):
+        self.show("SELECT")
+        self.panel._mouse(cv2.EVENT_LBUTTONDOWN, 140, 248, None, None)
+        self.waitKey.return_value = ord("V")
+        self.keys.return_value = "k\n"
+        self.assertEqual(self.panel.poll(self.trial), "v")
+        self.assertIsNone(self.panel.clicked)
+        self.trial.click.assert_not_called()
+        self.keys.return_value = "m"
+        self.assertEqual(self.panel.poll(self.trial), "m")
+        self.keys.return_value = ""
+        self.show("OBSERVE")
+        self.assertEqual(self.panel.poll(self.trial), "")
+
     def test_confirm_requires_new_terminal_keys_and_cancel_wins(self):
         self.keys.return_value = "k\n"
         self.show("READY")

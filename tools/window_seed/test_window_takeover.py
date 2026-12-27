@@ -21,6 +21,7 @@ class Detector:
         self.factor = 1.
         self.score = .8
         self.extra = []
+        self.show_quads = True
 
     def reset(self, task_id, attempt):
         self.resets += 1
@@ -33,7 +34,10 @@ class Detector:
         boxes = [] if self.missing else [[160 - 30*self.factor, 150 - 60*self.factor,
                                          160 + 30*self.factor, 150 + 60*self.factor]]
         boxes.extend(self.extra)
-        return dict(boxes=boxes, scores=[self.score]*len(boxes), items=[], inference_ms=10.)
+        items = [dict(boundary="frame_outer", track_id="W%d" % i, score=self.score,
+                      polygon=[[a, b], [c, b], [c, d], [a, d]])
+                 for i, (a, b, c, d) in enumerate(boxes)] if self.show_quads else []
+        return dict(boxes=boxes, scores=[self.score]*len(boxes), items=items, inference_ms=10.)
 
 
 class TakeoverTest(unittest.TestCase):
@@ -101,6 +105,20 @@ class TakeoverTest(unittest.TestCase):
         state = self.step()
         self.assertEqual(state["stage"], "APPROACH")
         self.assertGreater(state["command"]["v"][2], 0.)
+
+    def test_pending_current_ambiguity_vetoes_delayed_start(self):
+        self.ready(delay=.2)
+        self.stopped(self.step("k", delay=.2))
+        self.stopped(self.step(delay=.2))
+        self.detector.extra = [[132, 90, 192, 210]]
+        state = self.step(delay=.2)
+        self.assertEqual((state["via"], state["source_via"]), ("ambiguous", "yolo"))
+        self.assertEqual((state["stage"], state["reason"]), ("PENDING", "await_pane"))
+        self.stopped(state)
+        self.detector.extra = []
+        state = self.step(delay=.2)
+        self.assertEqual(state["stage"], "HOLD")
+        self.stopped(state)
 
     def test_simultaneous_move_and_confirm_cannot_authorize(self):
         self.ready(delay=.2)
@@ -349,6 +367,90 @@ class TakeoverTest(unittest.TestCase):
             self.stopped(state)
             self.assertEqual(state["stage"], "OBSERVE")
             self.assertEqual(state["reason"], "observe_only")
+
+    def test_tentative_needs_current_single_pane_and_new_confirmation(self):
+        self.detector.show_quads = False
+        self.select()
+        for _ in range(2):
+            state = self.step("K")
+            self.assertEqual((state["stage"], state["via"]), ("OBSERVE", "tentative"))
+            self.stopped(state)
+        self.detector.show_quads = True
+        for _ in range(2):
+            state = self.step()
+            self.stopped(state)
+        self.assertEqual(state["stage"], "READY")
+        self.assertIsNone(self.trial.mission.confirmed)
+
+    def test_click_snapshot_preserves_pane_inside_merged_box(self):
+        self.detector.extra = [[50, 85, 255, 215], [133, 95, 169, 207]]
+        actual_detect = self.detector.detect
+
+        def single(*args):
+            raw = actual_detect(*args)
+            raw["items"] = raw["items"][:1]
+            raw["scores"] = [.1, .7, .95]
+            return raw
+
+        with patch.object(self.detector, "detect", side_effect=single):
+            for _ in range(5):
+                state = self.step()
+            self.assertEqual(len(state["panes"]), 1)
+            state["panes"][0]["raw_quad"][0][0] = 0
+            self.assertTrue(self.trial.click(144, 150, self.seq))
+            self.assertEqual(self.trial.chosen, 1)
+            state = self.step()
+            self.assertEqual(state["box"], [130., 90., 190., 210.])
+            self.assertEqual(state["track"], "W0")
+            self.stopped(state)
+
+    def test_hidden_multi_pane_box_cannot_be_selected_in_the_gaps(self):
+        self.detector.extra = [[5, 75, 315, 225]]
+        original = self.detector.detect
+
+        def merged(*args):
+            result = original(*args)
+            return dict(result, items=result["items"][:1])
+
+        with patch.object(self.detector, "detect", side_effect=merged):
+            for _ in range(5):
+                state = self.step()
+            self.assertEqual(len(state["panes"]), 1)
+            self.assertFalse(self.trial.click(288, 145, self.seq))
+            self.assertTrue(self.trial.click(162, 145, self.seq))
+
+    def test_ready_needs_both_delivered_and_displayed_pane(self):
+        self.ready(delay=.2)
+        self.detector.extra = [[132, 90, 192, 210]]
+        state = self.step(delay=.2)
+        self.assertEqual((state["via"], state["source_via"]), ("ambiguous", "yolo"))
+        self.assertEqual(state["stage"], "OBSERVE")
+        self.detector.extra = []
+        state = self.step("k", delay=.2)
+        self.assertEqual((state["via"], state["source_via"]), ("yolo", "ambiguous"))
+        self.assertEqual(state["stage"], "OBSERVE")
+        self.assertIsNone(self.trial.mission.confirmed)
+        self.stopped(state)
+
+    def test_competing_quads_stop_and_recover_after_two_delivered_frames(self):
+        self.start()
+        self.detector.extra = [[132, 90, 192, 210]]
+        self.stopped(self.step(delay=.2))
+        one = self.step(delay=.2)
+        self.assertEqual(one["reason"], "ambiguous_wait")
+        self.detector.extra = []
+        for expected in ("ambiguous_wait", "recheck_once"):
+            state = self.step(delay=.2)
+            self.assertEqual(state["reason"], expected)
+            self.stopped(state)
+        self.assertGreater(self.step(delay=.2)["command"]["v"][2], 0.)
+        self.detector.extra = [[132, 90, 192, 210]]
+        for _ in range(3):
+            state = self.step()
+            self.stopped(state)
+        self.assertEqual(state["stage"], "HOLD")
+        self.detector.extra = []
+        self.assertEqual(self.step("k")["stage"], "HOLD")
 
     def test_custom_handoff_accepts_endpoints_but_never_outside(self):
         for d in (7.79, 7.8, 8.2, 8.21):

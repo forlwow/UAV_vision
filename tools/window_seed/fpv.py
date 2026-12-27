@@ -1,5 +1,6 @@
 """独立窗户目标的离线入口。Unity 台架与本地双目清单共用同一检测、点选和手动交接路径。"""
 from collections import deque
+from copy import deepcopy
 import math
 from time import perf_counter
 from uuid import uuid4
@@ -7,7 +8,7 @@ from uuid import uuid4
 import numpy as np
 
 from vb09.perception.window.association import Association
-from vb09.perception.window.guidance_boxes import select_box
+from vb09.perception.window.guidance_boxes import pane_candidates, pick_pane
 from vb09.perception.window.guidance_image import GuidanceObserver
 from vb09.perception.window.mission import WindowMission, plane_distance
 from vb09.perception.window.settings import WindowSettings
@@ -56,21 +57,26 @@ class WindowTrial:
                 or type(seq) is not int or not np.isfinite([x, y]).all()):
             self.log.event(self.seq, self.t, "click_rejected", reason="stale_selection")
             return False
-        boxes, scores, sensors = self.snapshot
-        hits = [i for i, (a, b, c, d) in enumerate(boxes) if a < x < c and b < y < d]
-        index = hits[0] if len(hits) == 1 else select_box(boxes, scores, click_px=(x, y))
-        if index is None:
+        eligible, sensors = self.snapshot
+        choice = pick_pane(eligible, (x, y))
+        if choice is None:
             self.log.event(seq, self.t, "click_rejected", reason="ambiguous_or_missing", xy=[x, y])
             return False
+        quad, box = choice["raw_quad"], choice["box"]
         self.association = Association(self.camera)
-        self.association.bind(boxes[index], sensors)
+        self.association.bind(box, sensors, raw_quad=quad, click_px=(x, y))
+        self.track = choice["track"]
         self.observer = GuidanceObserver(self.camera, self.settings.geometry())
         self.mission.select(self.t)
         self.pending.clear()
         self.snapshot = None
-        self.chosen = index + 1
+        # HUD 编号仅标识点击瞬间的单格，不复用巡检插件可能换号的 track_id。
+        self.chosen = next((i for i, p in enumerate(pane_candidates(eligible), 1)
+                            if np.array_equal(p["raw_quad"], quad)), None)
         self.log.event(seq, self.t, "select", xy=[x, y], candidate=self.chosen,
-                       attempt=self.mission.attempt, box=boxes[index], stage="OBSERVE")
+                       selection="tentative" if quad is None else "pane", raw_quad=quad,
+                       support_index=choice["index"], track=self.track,
+                       attempt=self.mission.attempt, box=box, stage="OBSERVE")
         return True
 
     def _detect(self, left, sensors, right):
@@ -85,22 +91,33 @@ class WindowTrial:
                  if min(b[2]-b[0], b[3]-b[1]) >= self.settings.min_box_px and s >= self.settings.conf]
         frame = dict(seq=self.seq, t=self.t, boxes=[b for b, _ in pairs], scores=[s for _, s in pairs],
                      via="search", box=None, raw_quad=None, track=None, obs=None, fit_reason="unselected")
-        if self.association is not None:
-            # 关联和点选使用同一批合格框。插件的未过滤结果单独写入检测日志。
-            eligible = dict(result, boxes=frame["boxes"], scores=frame["scores"])
+        # 检测窗、点击快照和后续关联共用过滤结果。原输出独立保留在检测日志。
+        eligible = dict(boxes=frame["boxes"], scores=frame["scores"], items=result["items"],
+                        min_box_px=self.settings.min_box_px, box_iou=self.settings.box_iou,
+                        size=self.camera[:2])
+        if self.association is None:
+            frame["panes"] = pane_candidates(eligible)
+        else:
             item = self.association.match(left, eligible, sensors)
             if item["track"] is not None:
                 self.track = item["track"]
             guide = self.mission.control
             locked = guide is not None and guide.control.lock is not None
-            obs, detail = self.observer.observe(left, right, sensors, item["box"], item["raw_quad"],
-                                                locked=locked)
+            measured = item["via"] == "yolo"
+            checking = guide is not None and guide.rechecking
+            obs, detail = self.observer.observe(left, right, sensors,
+                                                item["box"] if measured else None,
+                                                item["raw_quad"] if measured else None, locked=locked,
+                                                remeasure=measured and not checking and item["raw_quad"] is None)
             for key in ("R", "quality", "world_id", "reset_id", "reset", "pose_t"):
                 if key in sensors:
                     obs[key] = sensors[key]
-            self.association.depth(obs.get("z"))
+            if measured and detail["fit_reason"] != "slant_conflict":
+                self.association.depth(obs.get("z"))
+                if not checking and "corners_world_m" in detail:
+                    detail["anchor_updated"] = self.association.anchor(detail["corners_world_m"], self.t)
             frame.update(item, obs=obs, **detail)
-        return result, frame
+        return result, frame, eligible
 
     def _deliver(self, frame, delay):
         self.pending.append((self.t + delay, frame))
@@ -154,9 +171,11 @@ class WindowTrial:
             cmd = mission.hold("bad_stereo_size")
         else:
             try:
-                detection, frame = self._detect(left, sensors, right)
+                detection, frame, eligible = self._detect(left, sensors, right)
                 packet, rejected = self._deliver(frame, delay_s)
-                cmd = mission.update(sensors, packet)
+                visible = (frame["raw_quad"] is not None
+                           and frame["fit_reason"] not in ("current_view_conflict", "slant_conflict"))
+                cmd = mission.update(sensors, packet, visible_pane=visible)
             except OperatorInterrupt:
                 mission.operator("m", sensors, self._boxes)
                 self._reset()
@@ -168,7 +187,7 @@ class WindowTrial:
                 cmd = mission.hold("observation_error")
         self._boxes = frame["boxes"]
         if mission.stage == "SELECT" and np.linalg.norm(sensors["v"]) <= .16:
-            self.snapshot = (frame["boxes"], frame["scores"], sensors)
+            self.snapshot = deepcopy((eligible, sensors))
         if mission.stage == "HOLD":
             self.pending.clear()
         if before != mission.stage:
@@ -177,8 +196,7 @@ class WindowTrial:
                      chosen=self.chosen, command=cmd, hits=mission.hits, target_m=self.settings.target_m,
                      plane_m=plane_distance(frame["obs"]), rejected=rejected,
                      source_seq=None if packet is None else packet["seq"],
+                     source_via=None if packet is None else packet["via"],
                      age_ms=None if packet is None else round(1000.*(t-packet["t"]), 3))
         self.log.frame(state, sensors, detection, 1000.*(perf_counter()-start), delay_s)
-        state["outlines"] = [item["polygon"] for item in detection["items"]
-                             if item.get("boundary") == "frame_outer"]
         return state

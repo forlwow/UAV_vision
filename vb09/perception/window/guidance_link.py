@@ -84,17 +84,30 @@ class Approach:
         self.origin = None
         self.invalid = False
         self.turning = False
+        self.rechecking = False
+        self.first_match = None
+
+    def suspend(self):
+        """已确认的视觉任务暂遇歧义。保留原目标作比较，禁止用预估推进。"""
+        if self.control.lock is None or self.blind:
+            return False
+        if not self.rechecking:
+            self.control.suspend()
+            self.rechecking = True
+        self.first_match = None
+        return True
 
     @property
     def blind(self):
         return self.terminal is not None and self.terminal.active
 
-    def _reject(self, reason, seq=None):
-        # 被拒的帧不能把前后两段有效观测拼成连续到位证据。
-        self.control.settled = 0
+    def _reject(self, reason, seq=None, *, gap=False):
+        self.control.reset_arrival(gap=gap)
+        if not gap and reason != "recheck_once":
+            self.first_match = None
         return _stop(reason), seq, False
 
-    def step(self, pose, delivered=()):
+    def step(self, pose, delivered=(), *, measured_quad=False):
         """返回本周期模拟命令、采用的帧号和冻结事件，帧号只用于回放追溯。"""
         if self.blind:
             return self.terminal.step(pose), None, False
@@ -118,6 +131,11 @@ class Approach:
             self.invalid = True
             return self._reject("restart_after_pose_loss")
         self.last_time = t
+        if self.rechecking:
+            try:
+                self.control.guard_reference(pose)
+            except ValueError as exc:
+                return self._reject(str(exc))
         valid = []
         for seq, obs in delivered:
             if not isinstance(obs, dict):
@@ -130,7 +148,7 @@ class Approach:
                 valid.append((stamp, seq, obs))
         if not valid:
             # 乱序、断包和未抵达都不能重复上一条速度或凑够交接证据。
-            return self._reject("await_fresh_frame")
+            return self._reject("await_fresh_frame", gap=not delivered)
         self.last_capture, seq, obs = max(valid, key=lambda v: v[0])
         try:
             current = compensate(obs, pose)
@@ -147,11 +165,25 @@ class Approach:
             turn = _wrap(_yaw(current["box_ray"]) - pose["yaw"])
             if abs(turn) > 50.:
                 return self._reject("outside_view", seq)
+            if self.rechecking:
+                try:
+                    accepted = self.control.verify_reference(current, self.first_match)
+                except ValueError as exc:
+                    return self._reject(str(exc), seq)
+                if accepted is None or not measured_quad:
+                    return self._reject("ambiguous_wait", seq)
+                if self.first_match is None:
+                    self.first_match = accepted
+                    return self._reject("recheck_once", seq)
+                self.first_match = None
+                self.rechecking = False
             self.turning = abs(turn) > (4. if self.turning else 10.)
             if self.turning:
-                self.control.settled = 0
+                self.control.reset_arrival()
                 return dict(_stop("center_selected_window"), stage="center",
                             yaw_rate=float(np.clip(2.6 * turn, -20., 20.))), seq, False
+        elif self.rechecking:
+            return self._reject("ambiguous_wait", seq)
         cmd = self.control.step(current)
         if self.terminal is None:
             return cmd, seq, False
