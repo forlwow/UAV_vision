@@ -132,7 +132,7 @@ class WindowRelockTest(unittest.TestCase):
     def test_late_batch_can_only_stop_and_ask_for_two_new_precise_fits(self):
         h = self.h
         for variant in ("valid", "once", "no_pair", "stale", "wrong", "missing", "late", "duplicate", "conflict"):
-            h.dock()
+            h.dock(hover_recovery_s=1.)
             ctl = h.host.control.control
             ref = ctl.identity
             for _ in range(5):
@@ -277,7 +277,7 @@ class WindowRelockTest(unittest.TestCase):
     def test_slant_in_pending_needs_two_new_measurements_after_conflict(self):
         h = self.h
         for kind in ("valid", "foreign", "timeout"):
-            h.select()
+            h.select(confirm_timeout_s=1.2)
             h.tick()
             h.tick()
             h.stopped(h.tick(key="k"))
@@ -301,7 +301,7 @@ class WindowRelockTest(unittest.TestCase):
             if bad == "approach":
                 h.start()
             else:
-                h.dock()
+                h.dock(hover_recovery_s=1.)
             old, lock = h.host.last_seen, h.host.control.control.lock
             h.stopped(h.tick("ambiguous", visible_conflict=True), "ambiguous_wait")
             for _ in range(4):

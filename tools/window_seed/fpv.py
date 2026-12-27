@@ -8,7 +8,7 @@ from uuid import uuid4
 import numpy as np
 
 from vb09.perception.window.association import Association
-from vb09.perception.window.guidance_boxes import pane_candidates, pick_pane
+from vb09.perception.window.guidance_boxes import pane_candidates, pick_pane, spans_grid
 from vb09.perception.window.guidance_image import GuidanceObserver
 from vb09.perception.window.mission import WindowMission, _CONFLICTS, _VALID_FIT, plane_distance
 from vb09.perception.window.pane_follow import adjacent
@@ -16,6 +16,15 @@ from vb09.perception.window.pane_lines import stereo_pane
 from vb09.perception.window.settings import WindowSettings
 from .inspection_worker import InspectionWorker, OperatorInterrupt
 from .trial_log import TrialLog
+
+
+def _selection_panes(eligible):
+    """只给单格编号。多格外圈仍参与暂选框的冲突检查。"""
+    singles, grids = [], []
+    for pane in pane_candidates(eligible):
+        group = grids if spans_grid(eligible["boxes"], pane["box"]) else singles
+        group.append(pane)
+    return singles, grids
 
 
 class WindowTrial:
@@ -72,6 +81,8 @@ class WindowTrial:
                 return None
         local = stereo_pane(*self._selection_pair, self.camera, eligible, click_px=(x, y),
                             cfg=self.settings.geometry())
+        if local and spans_grid(eligible["boxes"], local["box"]):
+            return None
         return local or choice
 
     def click(self, x, y, seq):
@@ -97,7 +108,8 @@ class WindowTrial:
         self.pending.clear()
         self.snapshot = self._selection_pair = None
         # HUD 编号仅标识点击瞬间的单格，不复用巡检插件可能换号的 track_id。
-        self.chosen = next((i for i, p in enumerate(pane_candidates(eligible), 1)
+        singles, _ = _selection_panes(eligible)
+        self.chosen = next((i for i, p in enumerate(singles, 1)
                             if np.array_equal(p["raw_quad"], quad)), None)
         self.log.event(seq, self.t, "select", xy=[x, y], candidate=self.chosen,
                        corner_source=choice.get("corner_source", "plugin" if quad is not None else None),
@@ -123,7 +135,7 @@ class WindowTrial:
                         min_box_px=self.settings.min_box_px, box_iou=self.settings.box_iou,
                         size=self.camera[:2])
         if self.association is None:
-            frame["panes"] = pane_candidates(eligible)
+            frame["panes"], frame["blocked_grids"] = _selection_panes(eligible)
         else:
             def local_pane(predicted):
                 return stereo_pane(left, right, self.camera, eligible, projected_box=predicted,
@@ -133,9 +145,11 @@ class WindowTrial:
             guiding = self.mission.stage in ("APPROACH", "DOCKED")
             tracking = guiding or self.mission.stage == "PENDING"
             reacquire = not tracking and self.association.without_quad > 0
+            docked_until = (self.mission.last_seen + self.settings.hover_recovery_s
+                            if self.mission.stage == "DOCKED" else None)
             item = self.association.match(left, eligible, sensors, local_pane=local_pane,
                                           right=None if reacquire else right, cfg=self.observer.fit.cfg,
-                                          allow_stereo_follow=guiding)
+                                          allow_stereo_follow=guiding, docked_until=docked_until)
             guide = self.mission.control
             locked = guide is not None and guide.control.lock_valid(self.t)
             measured = item["via"] == "yolo" or (guiding and item["via"] == "stereo")
@@ -143,6 +157,7 @@ class WindowTrial:
             obs, detail = self.observer.observe(left, right, sensors,
                                                 item["box"] if measured else None,
                                                 item["raw_quad"] if measured else None, locked=locked,
+                                                docked_plugin=self.mission.stage == "DOCKED" and item["via"] == "yolo",
                                                 corner_source=item.get("corner_source"),
                                                 right_quad=item.get("right_quad"),
                                                 disputed_index=item.get("disputed_index"),
@@ -216,12 +231,14 @@ class WindowTrial:
         else:
             try:
                 detection, frame, eligible = self._detect(left, sensors, right)
+                # 只传已提交的曝光编号和时刻。不可提前查看送达时间或在途识别结果。
+                requests = tuple((q["seq"], q["t"]) for _, q in self.pending)
                 packet, rejected, auxiliary = self._deliver(frame, delay_s)
                 conflict = frame["via"] == "ambiguous" or frame["fit_reason"] in _CONFLICTS
                 visible = (not conflict and frame["raw_quad"] is not None
                            and frame["fit_reason"] in _VALID_FIT)
                 cmd = mission.update(sensors, packet, visible_pane=visible,
-                                     visible_conflict=conflict, auxiliary=auxiliary)
+                                     visible_conflict=conflict, auxiliary=auxiliary, requests=requests)
             except OperatorInterrupt:
                 mission.operator("m", sensors, self._boxes)
                 self._reset()

@@ -215,10 +215,44 @@ def pane_candidates(detections, *, trusted=None):
     return candidates
 
 
-def tentative_allowed(index, boxes, panes):
+def spans_grid(boxes, box):
+    """仅初选。两列独立的上下分格共同否决多行外圈，不从子框中猜选另一格。"""
+    if len(boxes) < 4:
+        return False
+    b = _box(box)
+    # 宽高按待选外圈归一化。不能裁剪跨出外圈的邻窗，否则会凭空制造子格。
+    cells = ((np.asarray(boxes, dtype=float).reshape(-1, 2, 2) - b[:2])
+             / (b[2:] - b[:2])).reshape(-1, 4)
+    w, h = (cells[:, 2:] - cells[:, :2]).T
+    inside = (cells.min(axis=1) >= -.06) & (cells.max(axis=1) <= 1.06)
+    cells = cells[inside & (w >= .12) & (w <= .60) & (h >= .12) & (h <= .80)]
+    upper = cells[cells[:, 1] <= .12]
+    lower = cells[cells[:, 3] >= .72]
+    if len(upper) < 2 or len(lower) < 2:
+        return False
+    # 下格可能被竖条切分。必须落在同一列、至少覆盖上格半宽并贴合一侧竖边；
+    # 相邻横档只允许窄窗棂或轻微重叠。
+    gap = lower[:, 1] - upper[:, None, 3]
+    left = lower[:, 0] - upper[:, None, 0]
+    right = upper[:, None, 2] - lower[:, 2]
+    same_col = ((abs(np.minimum(left, right)) <= .045)
+                & (lower[:, 2] - lower[:, 0] >= .5 * (upper[:, None, 2] - upper[:, None, 0]))
+                & (gap >= -.03) & (gap <= .10))
+    columns = upper[same_col.any(axis=1)]
+    if len(columns) < 2:
+        return False
+    # 同一列的重复框不能充当第二列，两列的横档还须对齐且横跨至少半个候选。
+    return bool(np.any((columns[:, 0] >= columns[:, None, 2] - .025)
+                       & (columns[:, 2] - columns[:, None, 0] >= .50)
+                       & (abs(columns[:, 3] - columns[:, None, 3]) <= .07)
+                       & (abs(columns[:, 1] - columns[:, None, 1]) <= .07)))
+
+
+def tentative_allowed(index, boxes, panes, *, support=None):
     """显示和点选必须共用排除规则，防止点到未画出的局部框或跨格大框。"""
     a = np.asarray(boxes[index], dtype=float)
-    if spans_row(boxes, a[:2], a[2:]):
+    support = boxes if support is None else support
+    if spans_row(support, a[:2], a[2:]) or spans_grid(support, a):
         return False
     for pane in panes:
         b = np.asarray(pane["box"])
@@ -235,21 +269,23 @@ def pick_pane(detections, click_px):
     if xy.shape != (2,) or not np.isfinite(xy).all():
         raise ValueError("bad_aim")
     panes = pane_candidates(detections)
-    hits = [pane for pane in panes if _contains(pane["raw_quad"], xy)]
-    if hits:
-        return hits[0] if len(hits) == 1 else None
-    # 在斜窗外接框的空角、相邻格共边、已识别单格之外的大合并框上均不暂选。
     boxes = np.asarray(detections["boxes"], dtype=float)
     if not len(boxes):
         return None
-    hits = np.flatnonzero(np.all((boxes[:, :2] < xy) & (xy < boxes[:, 2:]), axis=1)
-                          & (np.asarray(detections["scores"]) > 0)
-                          & ((boxes[:, 2:] - boxes[:, :2]).min(axis=1)
-                             >= detections.get("min_box_px", 12.)))
+    eligible = ((np.asarray(detections["scores"]) > 0)
+                & ((boxes[:, 2:] - boxes[:, :2]).min(axis=1) >= detections.get("min_box_px", 12.)))
+    hits = [pane for pane in panes if _contains(pane["raw_quad"], xy)]
+    if hits:
+        # 已否决的多格外圈不与画面中独立的单格四角争抢点击。仅命中
+        # 外圈时仍直接拒绝，不能绕回暂选框或让补边猜一格。
+        singles = [p for p in hits if not spans_grid(boxes[eligible], p["box"])]
+        return singles[0] if len(singles) == 1 else None
+    # 在斜窗外接框的空角、相邻格共边、已识别单格之外的大合并框上均不暂选。
+    hits = np.flatnonzero(eligible & np.all((boxes[:, :2] < xy) & (xy < boxes[:, 2:]), axis=1))
     if len(hits) != 1:
         return None
     index = int(hits[0])
     box = boxes[index]
-    if not tentative_allowed(index, boxes, panes):
+    if not tentative_allowed(index, boxes, panes, support=boxes[eligible]):
         return None
     return dict(box=box.tolist(), raw_quad=None, track=None, index=index)

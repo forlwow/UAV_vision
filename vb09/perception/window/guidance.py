@@ -11,7 +11,7 @@ import numpy as np
 
 
 _LOCK_MAX_AGE_S = 2.
-# 只有持续取得原窗独立双目观测时才可在精锁过期后继续停住等待。
+# 失锁后仅保留刹停和原窗复核参照，同格观测中断还受任务端独立时限限制。
 # 再过两个锁周期仍无首票则撤销授权。首票只在一次短暂复核窗口内有效。
 _RELOCK_WAIT_S = 2. * _LOCK_MAX_AGE_S
 _VOTE_SPAN_S = .65
@@ -81,6 +81,9 @@ class WindowGuidance:
         self.lock = None
         # 精锁只在有效期内可控。过期后保留最后一次可信窗位，只能否决或复核。
         self.identity = None
+        # 到位首次确认的世界坐标只作永久身份上界，不能被后续弱跟踪逐帧拖走。
+        # identity 和 lock 是有新精解时可校正的近期参照及运动授权。
+        self.dock_reference = None
         self.relock_vote = None
         self.probe = None
         self._arrival = deque(maxlen=5)
@@ -94,6 +97,13 @@ class WindowGuidance:
     @property
     def relocking(self):
         return self.identity is not None and self.lock is None
+
+    def before_expiry(self, t, capture):
+        """运动锁已自然过期时，过期前拍摄的在途包只可否决，不能重锁。"""
+        if self.dock_reference is None or self.identity is None:
+            return False
+        deadline = self.identity[0] + _LOCK_MAX_AGE_S + 1.e-9
+        return t > deadline and capture <= deadline
 
     def expire_lock(self, t):
         """即使本拍无图也使过期锁失效。原窗参照不再参与控制或低视差续锁。"""
@@ -156,6 +166,13 @@ class WindowGuidance:
         valid = (hits >= self.cfg.min_hits and 0. <= sd <= self.cfg.max_center_sigma_m
                  and 0. <= sa <= self.cfg.max_normal_sigma_deg)
         new = valid and obs.get("precise") and parallax >= self.cfg.min_parallax_deg
+        if self.dock_reference is not None and valid:
+            # 近期复核仍为 15 cm、3°。到位时固定的原格额外约束整段累计漂移，
+            # 允许一分钟内有界的里程计误差，禁止逐帧小步换到相邻格。
+            _, fixed_center, fixed_normal = self.dock_reference
+            if (np.linalg.norm(center - fixed_center) > self.cfg.max_jump_m
+                    or fixed_normal @ normal < cos(radians(3.))):
+                raise ValueError("lock_conflict")
         if self.lock is not None:
             stamp, c, n = self.lock
             if (t - stamp <= _LOCK_MAX_AGE_S + 1.e-9 and valid and _same_plane(c, n, center, normal)):
@@ -197,7 +214,7 @@ class WindowGuidance:
             self.hover.reset()
 
     def guard_reference(self, pose, *, relock=False):
-        """无新图也核对刹停余量。明确歧义仍受原锁期限限制。"""
+        """无新图也核对刹停余量。超出运动锁期限后仅允许在重锁时限内停车复核。"""
         ref = self.identity if relock else self.lock
         limit = _LOCK_MAX_AGE_S + (_RELOCK_WAIT_S if relock else 0.)
         if ref is None:
@@ -227,6 +244,8 @@ class WindowGuidance:
             raise ValueError("lock_conflict")
         if self._clearance(c - p, n, np.asarray(obs["v"]), obs["dt"], fit[2], fit[3])[-1] <= .05:
             raise ValueError("braking_margin")
+        if self.before_expiry(obs["t"], obs.get("capture_t", obs["t"])):
+            return None
         return c, n
 
     def _relock(self, obs):
@@ -235,7 +254,8 @@ class WindowGuidance:
         self.guard_reference(obs, relock=True)
         prior = self.relock_vote
         capture = obs.get("capture_t", t)
-        if prior is not None and (t - prior[0] > _VOTE_SPAN_S + 1.e-9
+        if prior is not None and (self.before_expiry(t, prior[2])
+                                  or t - prior[0] > _VOTE_SPAN_S + 1.e-9
                                   or not 0. < capture - prior[2] <= _VOTE_SPAN_S + 1.e-9):
             prior = None
         accepted = self.verify_reference(obs, prior[1] if prior is not None else None)
@@ -459,6 +479,8 @@ class WindowGuidance:
         # 首次停车要收敛到更小的误差带。保持复核仍用三帧判据，避免边界反复切换。
         arrived = self.settled >= 3 and (self.docked or abs(err) <= self.arrival_tol)
         if arrived:
+            if not self.docked and self.hover is not None:
+                self.dock_reference = self.identity
             self.docked = True
             stage, reason = "arrived", "verified"
         return dict(stage=stage, reason=reason, v=velocity.tolist(), yaw_rate=rate,

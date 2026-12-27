@@ -167,7 +167,8 @@ class GuidanceFit:
             scores.append(max(pixel / cfg.max_reprojection_px, error / cfg.max_disp_residual_px))
         return int(np.argmax(scores))
 
-    def add(self, stamp, p, rotation, quad, disp, *, review_slant_deg=None, review_peer=None):
+    def add(self, stamp, p, rotation, quad, disp, *, review_slant_deg=None, review_peer=None,
+            require_all_disp_for_translation=False):
         """p 是校正左目光心，rotation 将相机右下前转至局部右上前。"""
         self.pose_review = None
         cfg = self.cfg
@@ -188,6 +189,9 @@ class GuidanceFit:
         ds = np.full(4, np.nan)
         for i in single["inlier_indices"]:
             ds[i] = disp[i]
+        # 原始四个数值不代表四角都支持同一平面。到位插件复核不接受被剔除的角。
+        if require_all_disp_for_translation and not np.isfinite(ds).all():
+            review_slant_deg = None
         corners = np.asarray(single["corners_rect_m"]) @ rot.T + origin
         current = View(stamp, origin, rot, uv, ds, corners)
         peer_dx = _check_peer(current, review_peer, cfg)

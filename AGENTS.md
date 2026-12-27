@@ -7,6 +7,7 @@
 | 需要了解 | 阅读入口 |
 | --- | --- |
 | 比赛要求、设备现状、用户偏好、已知问题和下一步 | [项目记忆](docs/PROJECT_MEMORY.md) |
+| 单格初选、到位复核、关键帧与斜窗复测 | [两套参数和 3840×1080 输入验收](docs/validation/2026-12-27-window-recovery.md) · [恢复条件](tools/window_seed/APPROACH.md#单格关联和恢复) |
 | 宿主四角复测、双目跟踪、失锁等待和同窗复核 | [九组 4 m 闭环与一分钟验收](docs/validation/2026-12-27-window-tracking.md) · [状态和时限](tools/window_seed/APPROACH.md#单格关联和恢复) |
 | 单格选窗、连排合框、歧义恢复与复杂场景 | [选窗和复核规则](tools/window_seed/APPROACH.md#单格关联和恢复) · [双目补角与九组闭环复测](docs/validation/2026-12-27-window-panes-v2.md) · [初版验收](docs/validation/2026-12-27-window-panes.md) |
 | 4 m 窗户抵近限速、到位死区、漂移和网络延迟 | [一分钟悬停与接管验收](docs/validation/2026-12-26-window-hold.md) · [悬停参数和失效处理](tools/window_seed/APPROACH.md#到位后的视觉悬停) |

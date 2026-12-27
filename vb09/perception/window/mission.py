@@ -4,9 +4,9 @@ from math import cos, radians
 
 import numpy as np
 
-from .guidance import _VOTE_SPAN_S, _limit, _number, _vec
+from .guidance import _VOTE_SPAN_S, _limit, _number, _same_plane, _vec
 from .guidance_boxes import _iou
-from .guidance_link import Approach, _stop
+from .guidance_link import Approach, _stop, compensate
 from .hover import WindowHover
 
 
@@ -77,6 +77,7 @@ class WindowMission:
         self.failures = 0
         self.conflict_at = None
         self.review_until = None
+        self.approach_late = False
 
     def hold(self, reason):
         self.stage, self.reason = "HOLD", reason
@@ -94,6 +95,7 @@ class WindowMission:
         self.failures = 0
         self.conflict_at = None
         self.review_until = None
+        self.approach_late = False
         self.ranges.clear()
 
     def operator(self, keys, pose, boxes):
@@ -199,19 +201,81 @@ class WindowMission:
         along = float(diff @ ray)
         return abs(along) <= max(.30, .10 * obs["z"]) and np.linalg.norm(diff - along * ray) <= .15
 
-    def _late_first(self, pose, frame):
-        """到位复核时，截止前曝光的首张精解可在传输后原地验票。"""
+    def _evidence_timeout(self):
+        return self.cfg.hover_recovery_s if self.stage == "DOCKED" else self.cfg.lost_timeout
+
+    def _approach_in_flight(self, pose, frame, requests):
+        """已刹停且仍在原锁内，仅等已提交的、上次歧义后且截止前的曝光。"""
         deadline = self.last_seen + self.cfg.lost_timeout
-        return (self.stage == "DOCKED" and self.control.rechecking
+        if (self.stage != "APPROACH" or not self.control.rechecking or self.review_until is not None
+                or self.control.first_match is not None or not self.control.control.lock_valid(pose["t"])
+                or self.conflict_at is None or self.conflict_at <= self.last_seen
+                or np.linalg.norm(pose["v"]) > .14 or pose["t"] > deadline + self.cfg.max_age_s + 1.e-9):
+            return False
+        # 只允许空拍或已经在屏幕上否决过的旧歧义继续原地等。旧歧义仍计失败。
+        waiting = frame is None or (frame["via"] == "ambiguous" and frame["t"] <= self.conflict_at
+                                    and frame.get("fit_reason") not in _CONFLICTS + _REJECT_FIT)
+        for seq, stamp in requests:
+            if (self.conflict_at < stamp <= deadline + 1.e-9
+                    and 0. <= pose["t"] - stamp <= self.cfg.max_age_s + 1.e-9):
+                if waiting and seq > self.last_packet[0] and stamp > self.last_packet[1]:
+                    return True
+                if frame and frame["via"] == "yolo" and (seq, stamp) == (frame["seq"], frame["t"]):
+                    return True
+        return False
+
+    def _late_first(self, pose, frame, in_flight):
+        """截止前曝光的首张精解可在传输后原地验票，抵近还需有对应在途请求。"""
+        deadline = self.last_seen + self._evidence_timeout()
+        return ((self.stage == "DOCKED" or in_flight) and self.control.rechecking
                 and self.control.first_match is None and self.review_until is None
                 and self.control.control.lock_valid(pose["t"])
                 and pose["t"] < deadline + _VOTE_SPAN_S
                 and self.last_seen < frame["t"] <= deadline + 1.e-9
                 and (self.conflict_at is None or frame["t"] > self.conflict_at)
-                and frame["via"] == "yolo" and frame.get("corner_source") == "stereo_lines"
+                and self._boxed_fit(frame) and self.control.matches_identity(frame["obs"]))
+
+    def _boxed_fit(self, frame):
+        obs = frame.get("obs") or {}
+        return (frame.get("via") == "yolo" and frame.get("corner_source") == "stereo_lines"
                 and frame.get("stereo_only") is not True and frame.get("fit_reason") == "fit"
-                and frame["obs"].get("precise") and self._stereo_measurement(frame)
-                and self.control.matches_identity(frame["obs"]))
+                and obs.get("seen") and obs.get("precise") and self._stereo_measurement(frame))
+
+    def _approach_second(self, pose, previous, auxiliary, frame):
+        """迟到首票后，同拍较旧实测只可否决，不替最新曝光投票或修改原锁。"""
+        t = pose["t"]
+        if np.linalg.norm(pose["v"]) > .14 or not self.control.control.lock_valid(t):
+            return False
+        if frame is None:
+            return not auxiliary
+        if frame["t"] <= self.last_seen + self.cfg.lost_timeout + 1.e-9 or not self._boxed_fit(frame):
+            return False
+        # 各自贴合首票仍可能落在相反的容差边界，同批新曝光也须彼此相容。
+        center, normal = _vec(frame["obs"].get("center")), _vec(frame["obs"].get("normal"), True)
+        if center is None or normal is None:
+            return False
+        peers = [(center, normal)]
+        for item in auxiliary:
+            if (not self._boxed_fit(item) or not previous[0] < item["seq"] < frame["seq"]
+                    or not previous[1] < item["t"] < frame["t"]
+                    or not 0. <= t - item["t"] <= self.cfg.max_age_s + 1.e-9
+                    or _number(item["obs"].get("t")) != item["t"]):
+                return False
+            obs = item["obs"]
+            unsafe = self._unsafe(obs)
+            if unsafe:
+                raise ValueError(unsafe)
+            if not self.control.matches_identity(obs):
+                return False
+            current = compensate(obs, pose)
+            if not self.control.matches_identity(current):
+                return False
+            plane = self.control.control.verify_reference(current, self.control.first_match)
+            if plane is None or not all(_same_plane(*peer, *plane) for peer in peers):
+                return False
+            peers.append(plane)
+            previous = (item["seq"], item["t"])
+        return True
 
     def _delayed_pair(self, pose, previous, auxiliary, frame, deadline):
         """仅到位后，一批两张截止前曝光的双目证据可触发原地重锁，不投票。"""
@@ -302,7 +366,7 @@ class WindowMission:
                 and _number(pose.get("yaw")) is not None and rot.shape == (3, 3)
                 and np.allclose(rot.T @ rot, np.eye(3), atol=1.e-5) and np.linalg.det(rot) < 0)
 
-    def update(self, pose, frame, *, visible_pane=True, visible_conflict=False, auxiliary=()):
+    def update(self, pose, frame, *, visible_pane=True, visible_conflict=False, auxiliary=(), requests=()):
         """frame 为刚送达的新采集帧或 None。每个控制周期重新计算，缺测不可沿用速度。"""
         t, cfg = pose["t"], self.cfg
         if self.stage in ("MANUAL", "HOLD"):
@@ -335,7 +399,7 @@ class WindowMission:
             self.last_visible = t
         if self.stage == "PENDING" and t - self.confirmed > cfg.confirm_timeout_s + 1.e-9:
             return self.hold("confirmation_expired")
-        deadline = self.last_seen + cfg.lost_timeout
+        deadline = self.last_seen + self._evidence_timeout()
         if self.control and self.control.rechecking:
             first = self.control.first_match_at
             if first is not None and first <= deadline + 1.e-8:
@@ -343,9 +407,13 @@ class WindowMission:
                 deadline = max(deadline, first + _VOTE_SPAN_S)
             if self.review_until is not None:
                 deadline = max(deadline, self.review_until)
-        late_first = (t > deadline + 1.e-8 and visible_pane and measured_quad
-                      and not auxiliary and self._late_first(pose, frame))
-        if t > deadline + 1.e-8 and not late_first:
+        overdue = t > deadline + 1.e-8
+        in_flight = (overdue and visible_pane and not auxiliary and requests
+                     and self._approach_in_flight(pose, frame, requests))
+        late_first = (overdue and visible_pane and measured_quad
+                      and not auxiliary and self._late_first(pose, frame, in_flight))
+        waiting = in_flight and (frame is None or via == "ambiguous")
+        if overdue and not (late_first or waiting):
             if self.stage == "PENDING":
                 return self.hold("confirmation_expired")
             if not visible_pane or not self._delayed_pair(pose, previous, auxiliary, frame, deadline):
@@ -355,6 +423,12 @@ class WindowMission:
             self.control.control.lock = None
             self.control.control.suspend()
             frame, measured, measured_quad = None, False, False
+        if self.approach_late:
+            try:
+                if not visible_pane or not self._approach_second(pose, previous, auxiliary, frame):
+                    return self.hold("recheck_timeout")
+            except ValueError as exc:
+                return self.hold(str(exc))
         conflict = frame is not None and frame.get("fit_reason") in _CONFLICTS
         if visible and (self.stage == "PENDING" or self.control is not None
                         or conflict or visible_conflict):
@@ -395,6 +469,12 @@ class WindowMission:
         if conflict:
             # 透视方向或左右边线冲突时，禁止降级为粗引导。
             via, measured, measured_quad = "ambiguous", False, False
+        if (self.stage == "DOCKED" and not self.control.rechecking
+                and t - self.last_seen > cfg.lost_timeout + 1.e-8
+                and not self.control.control.relocking):
+            # 普通同格时限后只允许原地等待，两张新实测一致才重新授权。
+            if not self.control.suspend():
+                return self.hold("recheck_timeout")
         if self.control is not None and visible_conflict:
             # 当前画面只可否决。复核从冲突后的曝光开始，失败次数由送达帧独立累计。
             self.conflict_at = t
@@ -416,7 +496,9 @@ class WindowMission:
         rejected_fit = frame is not None and frame.get("fit_reason") not in _VALID_FIT
         if measured and self.control is None:
             self.last_seen = t
-        if measured_quad and _number(obs.get("z")) is not None and not (self.control and self.control.rechecking):
+        if (measured_quad and _number(obs.get("z")) is not None
+                and not (self.control and (self.control.rechecking
+                         or self.control.control.before_expiry(t, frame["t"])))):
             # 匹配框只能说明当前可见。多帧拟合冲突时，只有独立双目中心与冻结
             # 参照重合，才有资格保留原窗身份。这类观测始终不投到位票，不续精锁。
             needs_check = self.control and (rejected_fit or self.control.control.identity is not None
@@ -479,15 +561,15 @@ class WindowMission:
             # 上一票最多保留 0.65 s，不能用本拍完成、延长或更新它。
             if not measured_quad or self.last_identity != t:
                 self.control.control.relock_vote = None
-            if self.control.rechecking:
+            if self.control.rechecking and (self.stage != "DOCKED" or via not in ("lost", "flow")):
                 self.control.suspend()
         delivered = [(frame["seq"], obs)] if measured and not rejected_fit else []
         pending = self.control.rechecking
         identifiable = measured_quad and not rejected_fit
         if (pending and self.stage == "DOCKED" and identifiable
                 and self.control.first_match_at is not None
-                and self.control.first_match_at > self.last_seen + cfg.lost_timeout + 1.e-8
-                and (not visible_pane or frame["t"] <= self.last_seen + cfg.lost_timeout + 1.e-8)):
+                and self.control.first_match_at > self.last_seen + self._evidence_timeout() + 1.e-8
+                and (not visible_pane or frame["t"] <= self.last_seen + self._evidence_timeout() + 1.e-8)):
             # 迟到首票后，两个截止前的包不能共同恢复旧锁。还要当前屏幕可见，
             # 且第二张照片确实来自截止后。明确的几何冲突仍交给控制器否决。
             identifiable = False
@@ -500,22 +582,38 @@ class WindowMission:
         if late_first and (not self.control.rechecking or self.reason != "recheck_once"):
             # 只能成为首票，不能在过期时直接授权运动或因复核失败而延期。
             return self.hold("recheck_timeout")
+        if late_first and self.stage == "APPROACH":
+            self.approach_late = True
+        elif self.approach_late and frame and self.control.rechecking:
+            # 这次第二票未通过，不能再拿它作新首票。
+            return self.hold("recheck_timeout")
         if self.control.rechecking:
             if frame:
-                self.failures = 0 if self.reason == "recheck_once" else self.failures + 1
-                if (self.reason == "recheck_once" and via == "yolo" and identifiable
-                        and self.control.control.lock_valid(t) and obs.get("precise")
-                        and self.control.first_match_at == t):
+                # 抵近沿用连续三次失败撤销。悬停时普通缺测、拟合不足或框歧义
+                # 不证明已换窗，只能零速等到固定截止；明确几何矛盾仍累计。
+                count = self.stage != "DOCKED" or conflict
+                self.failures = self.failures + 1 if count and self.reason != "recheck_once" else 0
+                boxed_vote = (self.reason == "recheck_once" and via == "yolo" and identifiable
+                              and obs.get("precise") and self.control.first_match_at == t)
+                if (self.stage == "DOCKED" and boxed_vote and frame.get("corner_source") == "stereo_lines"
+                        and frame.get("stereo_only") is not True and self._stereo_measurement(frame)):
+                    # 首张 YOLO 支持的双目实测已通过冻结窗位核对，可证明下一张
+                    # 独立跟边的来源。只记曝光时刻，既不续锁也不延长身份时限。
+                    self.last_supported = frame["t"]
+                if boxed_vote and self.control.control.lock_valid(t):
                     # 新歧义清空票数。保留已核实精解争取的原地等待时间，不能
                     # 改写 last_seen 或续锁。再获首票也受原截止加一轮复核的硬上限。
-                    self.review_until = min(t, self.last_seen + cfg.lost_timeout) + _VOTE_SPAN_S
+                    self.review_until = min(t, self.last_seen + self._evidence_timeout()) + _VOTE_SPAN_S
             if self.failures >= 3:
                 return self.hold("ambiguous_target")
             self.reason = "recheck_once" if self.control.first_match is not None else "ambiguous_wait"
             return _stop(self.reason)
         if pending:
+            if self.stage == "DOCKED" and via == "yolo" and identifiable:
+                self.last_supported = frame["t"]
             self.failures = 0
             self.review_until = None
+            self.approach_late = False
             self.last_identity = self.last_seen = t
         if self.control.control.relocking:
             self.reason = "await_relock"

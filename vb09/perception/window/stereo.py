@@ -44,10 +44,10 @@ def _patch_disparity(a, b, x, y, rx, ry, limit, cfg, *, lk=None):
     return .5 * (d + back)
 
 
-def _edge_disparity(a, b, start, end, ratio, rx, ry, limit, cfg):
+def _edge_disparity(a, b, start, end, ratio, rx, ry, limit, cfg, *, span=(.04, .32)):
     """只从此角附近同一侧框条取证。平面逆深度沿像素直线线性变化。"""
     votes, seen = [], set()
-    for t in np.linspace(.04, .32, 6):
+    for t in np.linspace(*span, 6):
         x, y = np.rint(start + t * (end - start)).astype(int)
         if (x, y) in seen:
             continue
@@ -65,7 +65,36 @@ def _edge_disparity(a, b, start, end, ratio, rx, ry, limit, cfg):
     return d
 
 
-def remeasure_sides(gray, peer, quad, right_quad, ds, camera, cfg):
+def _strip_measurements(gray, peer, color_pair, q, dx, ds, z, limit, cfg):
+    """反光改变亮度时，窄条色差仍可保留框条。只复测已被双目支持的角。"""
+    import cv2
+
+    def chroma(image):
+        channel = cv2.addWeighted(image[:, :, 0], 4., image[:, :, 2], -4., 128.)
+        return cv2.GaussianBlur(channel, (3, 11), .6, sigmaY=2.5)
+
+    pairs = ((gray, peer), tuple(chroma(im) for im in color_pair))
+    values = [None] * 4
+    for i, j in enumerate((3, 2, 1, 0)):
+        if ds[i] is None:
+            continue
+        votes = []
+        for a, b in pairs:
+            for rx, ry in ((5, 6), (7, 10), (10, 9)):
+                d = _edge_disparity(a, b, q[i], q[j], z[i]/z[j], rx, ry, limit, cfg, span=(.09, .44))
+                if d is not None:
+                    votes.append(d)
+        if len(votes) < 2:
+            continue
+        d = float(np.median(votes))
+        if (np.count_nonzero(np.abs(np.subtract(votes, d)) <= cfg.disparity_sigma_px) >= 2
+                and abs(d - ds[i]) <= cfg.max_disp_residual_px
+                and abs(d - dx[i]) <= min(.75, cfg.max_disp_residual_px)):
+            values[i] = d
+    return values
+
+
+def remeasure_sides(gray, peer, quad, right_quad, ds, camera, cfg, *, color_pair=None, slant=None):
     """斜视时大块可能跨到隔壁窗。只在原三角以上测量的尺度不一致时复测窄条。"""
     from .locate import estimate
     try:
@@ -93,13 +122,24 @@ def remeasure_sides(gray, peer, quad, right_quad, ds, camera, cfg):
         d = .5 * (a+b)
         if abs(d - ds[i]) <= cfg.max_disp_residual_px and abs(d - dx[i]) <= min(.75, cfg.max_disp_residual_px):
             new[i] = d
-    if sum(v is not None for v in new) < 3:
-        return None
     try:
         estimate(dict(quad=q, disp=new), camera, cfg)
+        return new
+    except ValueError:
+        if color_pair is None or slant is None:
+            return None
+    # 长竖边可把小片的纵向支持扩至半边。横档透视与本次左图矩形须独立同意，
+    # 避免误把整格竖边和半格横档拼在一起。仍按原来的米制散布门限验收。
+    if np.min(np.abs(q[[3, 2], 1] - q[:2, 1])) < 64.:
+        return None
+    new = _strip_measurements(gray, peer, color_pair, q, dx, ds, z, limit, cfg)
+    try:
+        state = estimate(dict(quad=q, disp=new), camera, cfg)
     except ValueError:
         return None
-    return new
+    from .guidance_fit import slant_gap_deg
+    gap = slant_gap_deg(state["center_rect_m"], state["normal_rect"], slant)
+    return new if gap <= 8. else None
 
 
 def match_window(left, right, quad, cfg, camera, *, conflicts=None):

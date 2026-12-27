@@ -83,19 +83,21 @@ class TranslationReviewTest(unittest.TestCase):
         np.testing.assert_array_equal([v.uv for v in new.views], [v.uv for v in old.views])
         self.assertEqual(old.add(*_frame(9)), new.add(*_frame(9)))
 
-    def _observe(self, source, followed, angle=0.):
+    def _observe(self, source, followed, angle=0., *, docked=False, edges=4, disparity=None):
         model = GuidanceObserver(_CAMERA)
         model.fit = _history()
         t, p, rot, quad, ds = _frame(8, dy=4.)
+        if disparity is not None:
+            ds = np.asarray(disparity)
         sensors = dict(t=t, dt=.2, p=p, pose_ok=True, R=rot)
         blank = np.zeros((540, 960, 3), np.uint8)
         box = np.r_[quad.min(0), quad.max(0)]
         module = "vb09.perception.window.guidance_image."
         with patch(module + "_slant", return_value=angle), \
                 patch(module + "match_window", return_value=ds.tolist()), \
-                patch.object(model.history, "measure", return_value=(quad, dict(refined_edges=4))):
+                patch.object(model.history, "measure", return_value=(quad, dict(refined_edges=edges))):
             return model.observe(blank, blank, sensors, box, quad, corner_source=source,
-                                 followed_edges=followed, right_quad=quad - [12., 0.])
+                                 followed_edges=followed, docked_plugin=docked, right_quad=quad - [12., 0.])
 
     def test_missing_or_inconsistent_slant_does_not_upgrade_an_ordinary_rejection(self):
         for angle in (None, -5., -15.):
@@ -106,7 +108,20 @@ class TranslationReviewTest(unittest.TestCase):
             if angle is not None:
                 self.assertEqual(detail["pose_review"]["status"], "geometry_conflict")
 
-    def test_only_current_tracked_stereo_lines_enable_review_and_logging(self):
+    def test_docked_plugin_translation_requires_four_measured_edges_and_inlier_disparities(self):
+        for source in ("plugin", None):
+            obs, detail = self._observe(source, False, docked=True)
+            self.assertTrue(obs["precise"])
+            self.assertEqual(detail["pose_review"]["mode"], "translation")
+            self.assertEqual(detail["pose_review"]["status"], "accepted")
+        for fault in (dict(edges=3), dict(disparity=[None, 12., 12., 12.]),
+                      dict(disparity=[14., 12., 12., 12.]), dict(angle=None), dict(angle=-6.)):
+            with self.subTest(fault=fault):
+                obs, detail = self._observe("plugin", False, docked=True, **fault)
+                self.assertFalse(obs["precise"])
+                self.assertNotEqual(detail.get("pose_review", {}).get("status"), "accepted")
+
+    def test_before_docking_only_current_tracked_stereo_lines_enable_review_and_logging(self):
         for source, followed in [("stereo_lines", False), (None, True), ("plugin", False)]:
             with self.subTest(source=source, followed=followed):
                 obs, detail = self._observe(source, followed)

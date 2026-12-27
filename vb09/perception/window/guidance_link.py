@@ -92,7 +92,9 @@ class Approach:
 
     def suspend(self):
         """已确认的视觉任务暂遇歧义。保留原目标作比较，禁止用预估推进。"""
-        if self.blind or (self.control.lock is None and (self.coarse is None or self.control.docked)):
+        # 到位精锁过期后只可用冻结窗位原地复核，不能退回粗引导。
+        ref = self.control.dock_reference if self.control.docked else self.coarse
+        if self.blind or (self.control.lock is None and ref is None):
             return False
         if not self.rechecking:
             self.control.suspend()
@@ -202,17 +204,19 @@ class Approach:
             self.invalid = True
             return self._reject("restart_after_pose_loss")
         self.last_time = t
-        if self.rechecking and self.control.lock is not None:
-            try:
-                self.control.guard_reference(pose)
-            except ValueError as exc:
-                return self._reject(str(exc))
-        elif self.rechecking and (self.coarse is None or t - self.coarse[0] > _LOCK_MAX_AGE_S + 1.e-9):
-            return self._reject("recheck_timeout")
+        docked = self.control.dock_reference is not None
+        if self.first_capture is not None and self.control.before_expiry(t, self.first_capture):
+            # 即将撤掉运动锁。跨锁周期的首票也失效，后续必须重新取得两张精解。
+            self.first_match = self.first_match_at = self.first_capture = None
+        if self.rechecking and not docked:
+            ref = self.control.lock if self.control.lock is not None else self.coarse
+            if ref is None or t - ref[0] > _LOCK_MAX_AGE_S + 1.e-9:
+                return self._reject("recheck_timeout")
         self.control.expire_lock(t)
-        if self.control.relocking:
+        if docked or self.control.relocking or self.rechecking and self.control.lock is not None:
+            # 到位后即使没有观测也用健康的当前位姿检查距离及刹停余量。
             try:
-                self.control.guard_reference(pose, relock=True)
+                self.control.guard_reference(pose, relock=self.control.relocking)
             except ValueError as exc:
                 return self._reject(str(exc))
         valid = []
@@ -266,7 +270,7 @@ class Approach:
                         or self.last_capture - self.first_capture > _VOTE_SPAN_S + 1.e-9):
                     self.first_match = self.first_match_at = self.first_capture = None
                 try:
-                    if self.control.lock is not None:
+                    if self.control.lock is not None or docked:
                         accepted = self.control.verify_reference(current, self.first_match)
                     elif measured_quad:
                         accepted = self._same_pane(current, self.first_match)
@@ -279,6 +283,10 @@ class Approach:
                 if self.first_match is None:
                     self.first_match, self.first_match_at, self.first_capture = accepted, t, self.last_capture
                     return self._reject("recheck_once", seq)
+                if docked and self.control.relocking:
+                    # 两张新精解同时用于确认身份和重锁。仍交给 _relock 完成时间、
+                    # 原窗、相互一致性和制动复核，不能用过期锁前的票代替。
+                    self.control.relock_vote = (self.first_match_at, self.first_match, self.first_capture)
                 if self.require_heading:
                     self.control.headings.append((self.first_match[2], self.first_match[1]))
                     self.require_heading = False

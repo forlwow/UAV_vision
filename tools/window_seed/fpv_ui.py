@@ -98,8 +98,9 @@ def _fmt(value, suffix=""):
 def _candidates(scene, state, scale):
     """单格实测轮廓优先，弱化框内局部和跨窗大框，序号不绑定跟踪号。"""
     panes = state.get("panes", [])
+    outlines = panes + state.get("blocked_grids", [])
     for index, box in enumerate(state["boxes"]):
-        if tentative_allowed(index, state["boxes"], panes):
+        if tentative_allowed(index, state["boxes"], outlines):
             _box(scene, np.rint(np.asarray(box)*scale).astype(int), _MUTED, True)
     for i, pane in enumerate(panes, 1):
         polygon = np.rint(np.asarray(pane["raw_quad"])*scale).astype(np.int32)

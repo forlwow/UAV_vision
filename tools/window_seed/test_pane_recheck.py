@@ -17,7 +17,7 @@ class PaneRecheckTest(unittest.TestCase):
         self.host.select(.2*self.i)
 
     def tick(self, via="yolo", *, key="", seq=None, stamp=None, raw=True, pose=None,
-             reason="fit", auxiliary=(), visible_conflict=False, **overrides):
+             reason="fit", auxiliary=(), visible_pane=True, visible_conflict=False, **overrides):
         self.i += 1
         t = self.i * .2
         sensor = dict(t=t, p=[0., 0., self.z], v=[0.]*3, dt=.2, pose_ok=True,
@@ -37,7 +37,8 @@ class PaneRecheckTest(unittest.TestCase):
         if self.host.stage not in ("HOLD", "MANUAL") and not self.host.valid_pose(sensor):
             return self.host.hold("invalid_pose")
         return self.host.update(sensor, frame if via is not None else None,
-                                auxiliary=auxiliary, visible_conflict=visible_conflict)
+                                auxiliary=auxiliary, visible_pane=visible_pane,
+                                visible_conflict=visible_conflict)
 
     def older(self, **overrides):
         """本拍收到的新结果前还有上拍实测。模块编号只作展示，不作为身份依据。"""
@@ -57,8 +58,8 @@ class PaneRecheckTest(unittest.TestCase):
         self.assertGreater(self.tick()["v"][2], 0.)
         self.assertEqual(self.host.stage, "APPROACH")
 
-    def dock(self):
-        self.start()
+    def dock(self, **settings):
+        self.start(**settings)
         self.z = 4.
         for _ in range(3):
             self.tick()
@@ -172,6 +173,28 @@ class PaneRecheckTest(unittest.TestCase):
             self.assertEqual(self.host.stage, state)
             if state == "HOLD":
                 self.stopped(self.tick(key="k"), "confirmation_expired")
+
+    def test_handoff_waits_for_current_and_delivered_evidence_together(self):
+        # 5 Hz 交接中，两次送达好包时，屏幕上的新图恰好有视差冲突。
+        # 只有确认后的第七拍同时通过两道检查。等待期间始终禁止运动。
+        for settings in ({}, {"confirm_timeout_s": 1.2}):
+            with self.subTest(settings=settings):
+                self.select(**settings)
+                self.tick()
+                self.tick()
+                self.stopped(self.tick(key="k"))
+                self.stopped(self.tick(None))
+                for attempt in range(2):
+                    self.stopped(self.tick(visible_pane=False, stamp=self.i*.2), "await_pane")
+                    if attempt == 0:
+                        self.stopped(self.tick(None))
+                    self.stopped(self.tick(reason="disparity_conflict", stamp=self.i*.2))
+                cmd = self.tick(stamp=self.i*.2)
+                if settings:
+                    self.stopped(cmd, "confirmation_expired")
+                else:
+                    self.assertEqual(self.host.stage, "APPROACH")
+                    self.assertGreater(cmd["v"][2], 0.)
 
     def test_auxiliary_exposure_only_updates_identity_at_capture_time(self):
         for threshold in (.75, 2.):

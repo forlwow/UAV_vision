@@ -74,6 +74,7 @@ class Association:
         self.stamp = sensors.get("t")
         self.world_quad = self.world_stamp = None
         self._last_supported = self._pending = self._hint = None
+        self._keyframes = []
         self._identity_hits = 0
         self._stereo_only = False
         self.z = 8.  # 只给初始像素投影使用，不能充当双目距离。
@@ -166,6 +167,12 @@ class Association:
         if uv is None or np.linalg.norm(uv - self.quad, axis=1).max() > 12.:
             return False
         self.world_quad, self.world_stamp = corners.copy(), stamp
+        # 只有检测框支持并通过本拍几何复核的精解才能替换关键帧。投影给出
+        # 关键帧上的光流起点，避免将逐拍跟边的亚像素偏差一直传给下一拍。
+        if (self.outline_image is not None and self._last_supported == stamp
+                and self._identity_hits >= 2 and self._pending is None):
+            key = stamp, self.world_quad, self.outline_image, np.float32(uv)
+            self._keyframes = [key] + self._keyframes[:1]
         if self.seed_z is None:
             self._seed_depth((corners.mean(0) - self.p) @ self.rot[:, 2])
         return True
@@ -350,6 +357,26 @@ class Association:
         if t - self.stamp <= .60 + 1.e-9:
             match = follow_pane((self.outline_image, np.float32(self.quad)), gray, left, right,
                                 projected, self.camera, cfg, allow_stereo_follow)
+        if match is None and allow_stereo_follow and via != "ambiguous" and self.without_quad <= 2:
+            # 只在未测得双目四边时换第二张关键帧。各自独立投影与测量，
+            # 不拼接不同初值的角点，不用另一张结果覆盖明确的同窗冲突。
+            for stamp, world, image, pixels in self._keyframes:
+                if not 0. < t - stamp <= min(1., cfg.lost_timeout) + 1.e-9:
+                    continue
+                guess = self._world_pixels(world, p, rot)
+                if guess is None:
+                    continue
+                match = follow_pane((image, pixels), gray, left, right, guess, self.camera, cfg, True)
+                if match is None:
+                    continue
+                depth = (world.mean(0) - p) @ rot[:, 2]
+                shift = np.linalg.norm(match["raw_quad"] - guess, axis=1).max()
+                if not (shift <= min(12., .08 * np.min(np.ptp(guess, axis=0)))
+                        and abs(match["stereo_depth_m"] - depth) <= max(.30, .15 * depth)
+                        and self._trusted(np.asarray(match["box"]), predicted, p, rot)):
+                    return "ambiguous", None, None
+                match["keyframe_age_s"] = t - stamp
+                break
         if (match is None and allow_stereo_follow and self._hint is not None and via != "ambiguous"
                 and self.seed is not None and self.seed_z is not None
                 and 0. < t - self._hint[0] <= .40 + 1.e-9):
@@ -401,7 +428,7 @@ class Association:
         return self._verify_pane(b, match, p, rot)
 
     def match(self, left, detections, sensors, *, local_pane=None, right=None, cfg=None,
-              allow_stereo_follow=False):
+              allow_stereo_follow=False, docked_until=None):
         import cv2
         self._pending = None
         self._stereo_only = False
@@ -409,13 +436,19 @@ class Association:
         if self.box is None:
             return out
         p, rot, origin = _pose(sensors)
-        if origin != self.origin or self.misses > 14:
+        t = sensors.get("t")
+        long_gap = self.misses > 14
+        # 到位后由控制层给定同窗复核截止时刻。超过通常的丢帧上限只保留
+        # 已确认的原窗检索范围，不能用旧图跟边、无框预测或暂选框重新绑定。
+        if origin != self.origin or long_gap and not (
+                allow_stereo_follow and self._last_supported is not None and self.quad is not None
+                and docked_until is not None and np.isfinite(docked_until)
+                and t is not None and self.stamp is not None and self.stamp < t <= docked_until + 1.e-9):
             self.box = self.prev = None
             return out
         if left.shape != (self.size[1], self.size[0], 3):
             raise ValueError("bad_image")
         gray = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
-        t = sensors.get("t")
         predicted = self._project(p, rot, t)
         self.update_depth = False
         cur = pane = None
@@ -423,13 +456,15 @@ class Association:
             out["via"], cur, pane = self._identify(detections, predicted, p, rot)
             followed = (self._follow(left, right, gray, detections, predicted, p, rot, t, out["via"], cfg,
                                      allow_stereo_follow)
-                        if right is not None and cfg is not None else None)
+                        if not long_gap and right is not None and cfg is not None else None)
             if followed is not None:
                 out["via"], cur, pane = followed
             elif local_pane is not None and out["via"] in ("lost", "tentative"):
                 local = local_pane(predicted.copy())
                 if local is not None:
                     out["via"], cur, pane = self._verify_local(local, detections, predicted, p, rot)
+            if long_gap and pane is None:
+                cur = None
             # 跟边失效后重新找线可能从内沿跳到外沿。近时的投影只用来
             # 拒绝突变，不能代替测量或把新边写回上一帧的跟踪参考。
             if (pane is not None and self.outline_image is not None and self.world_quad is not None
@@ -466,6 +501,8 @@ class Association:
                 out["temporary_seed"] = True
             if "disputed_index" in pane:
                 out["disputed_index"] = pane["disputed_index"]
+            if "keyframe_age_s" in pane:
+                out["keyframe_age_s"] = pane["keyframe_age_s"]
             if self.outline_image is not None:
                 self.outline_image = gray
             self.box, self.p, self.rot, self.stamp = cur.copy(), p, rot, t

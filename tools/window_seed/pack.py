@@ -6,8 +6,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
 
-def main():
-    out = ROOT / "rec_view/window_observation_kit.zip"
+def build(out):
     out.parent.mkdir(exist_ok=True)
     files = ["vb09/__init__.py", "vb09/perception/__init__.py",
              "vb09/perception/ring/__init__.py", "vb09/perception/ring/frame.py"]
@@ -15,7 +14,7 @@ def main():
                  for module in ("__init__", "config", "contract", "edges", "multiview", "locate", "plugin", "wire",
                                 "session", "tracker", "plan", "temporal", "stereo", "pose", "recovery",
                                 "guidance", "guidance_fit", "guidance_image", "guidance_boxes",
-                                "guidance_link", "guidance_blind"))
+                                "guidance_link", "guidance_blind", "pane_rim"))
     with ZipFile(out, "w", ZIP_DEFLATED) as z:
         for name in ("check.py", "pair.py", "provider.py", "handoff.py", "test_handoff.py",
                      "stage.py", "example_stage.py", "test_stage.py", "desk.py", "desk.html",
@@ -28,6 +27,11 @@ def main():
             z.write(HERE / name, "window_observation/" + name)
         for name in files:
             z.write(ROOT / name, "window_observation/" + name)
+
+
+def main():
+    out = ROOT / "rec_view/window_observation_kit.zip"
+    build(out)
     print(out)
 
 

@@ -8,6 +8,7 @@ from .guidance_boxes import _iou
 from .edges import refine_corners
 from .stereo import match_window, remeasure_sides
 from .plugin import _match
+from .pane_rim import RimReview
 from .temporal import CornerHistory, _link
 from .tracker import _check_quad
 
@@ -108,6 +109,7 @@ class GuidanceObserver:
     def __init__(self, camera, cfg=None):
         self.fit = GuidanceFit(camera, cfg)
         self.history = CornerHistory(self.fit.cfg)
+        self.rim = RimReview(self.fit.camera, self.fit.cfg)
         self.camera = self.fit.camera
         self._seed = None
 
@@ -137,7 +139,8 @@ class GuidanceObserver:
         return uv
 
     def observe(self, left, right, sensors, box, quad=None, *, locked=False, remeasure=False,
-                corner_source=None, right_quad=None, followed_edges=False, disputed_index=None):
+                corner_source=None, right_quad=None, followed_edges=False, disputed_index=None,
+                docked_plugin=False):
         """输入同格框和可选的实测四角。仅宿主明确确认本帧框身份后才允许局部重测。"""
         import cv2
         w, h, f, cx, cy, baseline = self.camera
@@ -195,7 +198,8 @@ class GuidanceObserver:
                         if len(conflicts) > 1:
                             raise ValueError("stereo_line_conflict")
                     ds = _line_disparities(left, right, uv, right_quad, ds, self.fit.cfg, conflicts=conflicts)
-                    revised = remeasure_sides(gray, other, uv, right_quad, ds, self.camera, self.fit.cfg)
+                    revised = remeasure_sides(gray, other, uv, right_quad, ds, self.camera, self.fit.cfg,
+                                              color_pair=(left, right), slant=obs["angle"])
                     if revised is not None:
                         detail["initial_disp"] = ds
                         ds = revised
@@ -211,15 +215,27 @@ class GuidanceObserver:
                 if quad is not None and z_quad is not None:
                     z = z_quad
                 previous = self.fit.views
-                # 仅交接后已跟踪的本帧四边实测，且左右目一致，才允许位姿残差复核。
+                # 到位后，插件同格实测四边且四角均有双目视差时，也可复核小幅共同平移。
+                # 只走严格重投影分支。没有独立右框，不能使用更宽的双目复核或外沿。
                 review = followed_edges and quad is not None and corner_source == "stereo_lines"
+                translation = (docked_plugin and quad is not None and corner_source in (None, "plugin")
+                               and disputed_index is None and stats["refined_edges"] == 4 and len(good) == 4)
                 try:
                     fit = self.fit.add(obs["t"], p, rot, uv, ds,
-                                       review_slant_deg=obs["angle"] if review else None,
+                                       require_all_disp_for_translation=translation,
+                                       review_slant_deg=obs["angle"] if review or translation else None,
                                        review_peer=right_quad if review and disputed_index is None else None)
                 finally:
-                    if review and self.fit.pose_review is not None:
+                    if (review or translation) and self.fit.pose_review is not None:
                         detail["pose_review"] = self.fit.pose_review
+                if review and disputed_index is None:
+                    try:
+                        rim = self.rim.add(left, right, gray, other, uv, right_quad, obs, p, rot,
+                                           fit, self.fit.views)
+                        if rim is not None:
+                            detail["pose_review"] = rim
+                    except (ValueError, np.linalg.LinAlgError):
+                        pass
                 world = fit.pop("corners_world_m", None)
                 if "center" in fit:
                     cam = rot.T @ (fit["center"] - p)
