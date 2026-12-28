@@ -5,7 +5,7 @@ X 右、Y 上、Z 初始水平前方，距离为米，时间为秒，偏航向�
 仅用于空旷场地与竖直立面，不负责检查沿途净空或处理其他目标。
 """
 from collections import deque
-from math import atan2, cos, degrees, radians, sin, sqrt
+from math import atan2, cos, degrees, radians, sin, sqrt, tan
 
 import numpy as np
 
@@ -35,6 +35,19 @@ def _vec(x, unit=False):
         length = np.linalg.norm(a)
         return a / length if length > 1.e-6 else None
     return a
+
+
+def _guard_plane(obs, p):
+    """粗引导另外保留自由解。它只能缩小安全余量，不能提供引导方向。"""
+    if "guard_plane" not in obs:
+        return None
+    value = obs["guard_plane"]
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError("invalid_guard_plane")
+    center, normal = _vec(value[0]), _vec(value[1], True)
+    if center is None or normal is None or _vec(p) is None:
+        raise ValueError("invalid_guard_plane")
+    return center - p, normal
 
 
 def _wrap(a):
@@ -81,11 +94,16 @@ class WindowGuidance:
         self.lock = None
         # 精锁只在有效期内可控。过期后保留最后一次可信窗位，只能否决或复核。
         self.identity = None
+        # 从首次精锁到到位，用不随每拍滤波移动的参考限制累计漂移。
+        # 仅作否决，重锁时也不能将其当成一个新观测。
+        self.approach_reference = None
         # 到位首次确认的世界坐标只作永久身份上界，不能被后续弱跟踪逐帧拖走。
         # identity 和 lock 是有新精解时可校正的近期参照及运动授权。
         self.dock_reference = None
         self.relock_vote = None
         self.probe = None
+        # 每次交接只允许一次远距补视角。缺帧、暂停、切回普通测距均不重置配额。
+        self.far_probe = None
         self._arrival = deque(maxlen=5)
         self.settled = 0
         self.docked = False
@@ -99,8 +117,8 @@ class WindowGuidance:
         return self.identity is not None and self.lock is None
 
     def before_expiry(self, t, capture):
-        """运动锁已自然过期时，过期前拍摄的在途包只可否决，不能重锁。"""
-        if self.dock_reference is None or self.identity is None:
+        """抵近和到位均按最后精锁计时。过期后，旧锁期内的曝光只可否决。"""
+        if self.identity is None:
             return False
         deadline = self.identity[0] + _LOCK_MAX_AGE_S + 1.e-9
         return t > deadline and capture <= deadline
@@ -110,6 +128,11 @@ class WindowGuidance:
         if self.hover is not None and self.lock is not None and not self.lock_valid(t):
             self.lock = None
             self.suspend()
+
+    @property
+    def arrival_votes(self):
+        """近期窗口内仍有效的到位票，包括刚收到空拍而本拍不能到位的情况。"""
+        return sum(self._arrival)
 
     def reset_arrival(self, gap=False):
         """空周期占一个位置。无效测量、转向和身份冲突清空累计证据。"""
@@ -147,6 +170,16 @@ class WindowGuidance:
             return None
         return med
 
+    def within_approach(self, center, normal):
+        """沿首次视线容许远距深度逐步纠正，垂直视线方向仍须在原格内。"""
+        if self.approach_reference is None or self.dock_reference is not None:
+            return True
+        first, axis, ray = self.approach_reference
+        diff = center - first
+        along = float(diff @ ray)
+        return (abs(along) <= self.cfg.max_jump_m and np.linalg.norm(diff - along * ray) <= .15
+                and axis @ normal >= cos(radians(3.)))
+
     def _check_fit(self, obs, t, p, measured_ray, optical, z, *, commit=True):
         """视差只用于首次锁定。悬停时允许同窗小视差的新拟合继续复核。"""
         center, normal = _vec(obs.get("center")), _vec(obs.get("normal"), True)
@@ -163,9 +196,12 @@ class WindowGuidance:
         sa = _number(obs.get("sigma_a"), np.inf)
         hits = _number(obs.get("hits"), 0)
         parallax = _number(obs.get("parallax"), 0.)
-        valid = (hits >= self.cfg.min_hits and 0. <= sd <= self.cfg.max_center_sigma_m
+        valid = (not obs.get("coarse_only") and not obs.get("identity_only")
+                 and hits >= self.cfg.min_hits and 0. <= sd <= self.cfg.max_center_sigma_m
                  and 0. <= sa <= self.cfg.max_normal_sigma_deg)
         new = valid and obs.get("precise") and parallax >= self.cfg.min_parallax_deg
+        if (valid or obs.get("identity_only")) and not self.within_approach(center, normal):
+            raise ValueError("lock_conflict")
         if self.dock_reference is not None and valid:
             # 近期复核仍为 15 cm、3°。到位时固定的原格额外约束整段累计漂移，
             # 允许一分钟内有界的里程计误差，禁止逐帧小步换到相邻格。
@@ -190,6 +226,8 @@ class WindowGuidance:
         if new and commit:
             self.lock = (t, center, normal)
             if self.hover is not None:
+                if self.approach_reference is None:
+                    self.approach_reference = center.copy(), normal.copy(), delta / np.linalg.norm(delta)
                 self.identity = self.lock
                 self.relock_vote = None
             self.probe = None
@@ -204,6 +242,62 @@ class WindowGuidance:
         closing = max(0., float(-v @ normal)) + np.linalg.norm(v) * sin(alpha)
         reserve = lower - self.safety - closing*dt - closing**2 / (2.*self.brake)
         return d, alpha, lower, reserve
+
+    def guard_free_fit(self, obs, guard):
+        """独立检查自由解。旧锁或粗方向的默认误差不能覆盖本次拟合的不确定度。"""
+        sd, sa = _number(obs.get("sigma_d")), _number(obs.get("sigma_a"))
+        if sd is None or sd < 0. or sa is None or not 0. <= sa <= 90.:
+            raise ValueError("invalid_guard_plane")
+        d, alpha, lower, reserve = self._clearance(*guard, np.asarray(obs["v"]), obs["dt"], sd, sa)
+        if d <= self.safety:
+            raise ValueError("safety_distance")
+        if reserve <= .05:
+            raise ValueError("braking_margin")
+        return alpha, lower
+
+    def _far_view(self, obs, fit, guard, across, yaw_error):
+        """远距弱解只能用来补一小段横向基线。两个平面都必须独立通过制动检查。"""
+        self.reset_arrival()
+        if (self.hover is None or self.identity is not None or self.lock is not None
+                or self.docked or self.relocking or self.approach_reference is not None
+                or fit is None or guard is None or obs.get("identity_only")
+                or _number(obs.get("hits"), 0) < max(5, self.cfg.min_hits)):
+            return self._stop("await_verification")
+        delta, normal, sd, sa, _ = fit
+        if not (0. <= sd <= .5 and 0. <= sa <= 10.):
+            return self._stop("await_verification")
+        p, t, dt = np.asarray(obs["p"]), obs["t"], obs["dt"]
+        speed = max(.30, float(np.linalg.norm(obs["v"])))
+        stop = speed * dt + speed**2 / (2. * self.brake)
+        for q, n in ((delta, normal), guard):
+            _, _, lower, reserve = self._clearance(q, n, np.asarray(obs["v"]), dt, sd, sa)
+            if reserve <= .05:
+                return self._stop("braking_margin")
+            if lower <= max(6., self.target + .85, self.safety + stop + .05):
+                return self._stop("await_verification")
+        consensus = obs.get("far_consensus") is True
+        if self.far_probe is None:
+            # 朝窗面正前方取景。近正视时任选一侧，后续不按每帧的噪声反向。
+            sign = -1. if normal @ across < -sin(radians(sa)) else 1.
+            length = np.linalg.norm(delta) * tan(radians(self.cfg.min_parallax_deg))
+            stroke = .30 if consensus else float(np.clip(1.25 * length, .12, .30))
+            self.far_probe = (t, p.copy(), sign * across, stroke, 0., consensus)
+        start, origin, axis, length, used, directed = self.far_probe
+        if (consensus or directed) and min(normal @ axis, guard[1] @ axis) <= sin(radians(sa)):
+            return self._stop("await_verification")
+        # 位移计和累计指令两者取大，静止录像或位姿漂移也不能无限走动。
+        remaining = length - max(used, float((p - origin) @ axis))
+        if t - start >= 1.6 or remaining <= .001 or abs(axis @ across) < .98:
+            return self._stop("await_verification")
+        rate = min(.30, remaining / dt)
+        self.far_probe = (start, origin, axis, length, used + rate * dt, directed or consensus)
+        velocity = across * (rate if axis @ across > 0. else -rate)
+        feed = -degrees(float(velocity @ across) / np.linalg.norm(delta))
+        cmd = dict(stage="probe", reason="far_baseline", v=velocity.tolist(),
+                   yaw_rate=float(np.clip(2.6 * yaw_error + feed, -20., 20.)), arrived=False)
+        if consensus:
+            cmd["far_consensus"] = True
+        return cmd
 
     def suspend(self):
         """只保留有期限的几何参照。清空到位、取景和悬停滤波历史。"""
@@ -232,14 +326,35 @@ class WindowGuidance:
         if reserve <= .05:
             raise ValueError("braking_margin")
 
-    def verify_reference(self, obs, previous):
+    def verify_reference(self, obs, previous, *, allow_identity=False):
         """先与冻结窗位复核，再比两帧原始精解。首帧不得移动或续期。"""
         p, z = np.asarray(obs["p"]), _number(obs.get("z"))
         fit = self._check_fit(obs, obs["t"], p, np.asarray(obs["box_ray"]),
                               np.asarray(obs["optical"]), z, commit=False)
-        if fit is None or not fit[-1] or z is None:
+        if fit is None or z is None or obs.get("coarse_only"):
             return None
         c, n = _vec(obs["center"]), _vec(obs["normal"], True)
+        if not fit[-1]:
+            # 仅可作原锁内的身份票。保留原来的中心、法向、锁时刻和到位门限。
+            if not (allow_identity and obs.get("identity_only") is True
+                    and obs.get("recheck_eligible") is True and not obs.get("precise")
+                    and self.hover is not None and not self.docked and self.lock_valid(obs["t"])
+                    and self.identity is not None and self.dock_reference is None
+                    and 0. <= fit[2] <= self.cfg.max_center_sigma_m
+                    and self.cfg.max_normal_sigma_deg < fit[3] <= self.cfg.recheck_sigma_deg
+                    and _number(obs.get("hits"), 0) >= self.cfg.min_hits
+                    and _number(obs.get("parallax"), 0.) >= self.cfg.min_parallax_deg):
+                return None
+            _, ref, axis = self.lock
+            if not _same_plane(ref, axis, c, n) or not _same_plane(*self.identity[1:], c, n):
+                raise ValueError("lock_conflict")
+            if abs((p - ref) @ axis - self.target) > .65:
+                return None
+            ray = _vec(obs["box_ray"], True)
+            optical = _vec(obs["optical"], True)
+            if (ray is None or optical is None or ray @ optical < .5
+                    or np.linalg.norm(p + ray * (z / (ray @ optical)) - ref) > .15):
+                return None
         if previous is not None and not _same_plane(*previous, c, n):
             raise ValueError("lock_conflict")
         if self._clearance(c - p, n, np.asarray(obs["v"]), obs["dt"], fit[2], fit[3])[-1] <= .05:
@@ -319,17 +434,34 @@ class WindowGuidance:
         if z is not None and not self.safety < z < 30.:
             return self._stop("short_range" if z <= self.safety else "invalid_range")
         try:
+            guard = _guard_plane(obs, p)
+            if guard is not None:
+                raw_alpha, raw_lower = self.guard_free_fit(obs, guard)
+                if z is None:
+                    return self._stop("missing_range")
+            if obs.get("far_guide"):
+                if obs.get("coarse_only") is not True or obs.get("precise") is not False or z is None:
+                    return self._stop("await_verification")
+                fit = self._check_fit(obs, t, p, measured_ray, optical, z, commit=False)
+                return self._far_view(obs, fit, guard, across, yaw_error)
             if self.relocking and not self._relock(obs):
                 return self._stop("await_relock")
             fit = self._check_fit(obs, t, p, measured_ray, optical, z)
         except ValueError as exc:
             return self._stop(str(exc))
+        if obs.get("identity_only"):
+            # 弱法向不能用作引导方向。只允许本拍用独立测距和原锁走已有的 maintain。
+            if not self.lock_valid(t) or self.docked or z is None:
+                return self._stop("recheck_fit")
+            fit = None
         no_plane = fit is None
-        side = self._direction(t, bearing, _number(obs.get("angle")))
+        # 复核专用测量不得写入随后沿用的侧角与粗测距历史。
+        side = None if obs.get("identity_only") else self._direction(t, bearing, _number(obs.get("angle")))
         if z is not None:
             # 校正相机俯仰和离轴视角，先转成局部世界点，降低滤波延迟。
             current = measured_ray * (z / (measured_ray @ optical))
-            self.ranges.append((t, p + current))
+            if not obs.get("identity_only"):
+                self.ranges.append((t, p + current))
         depths = [(q - p) @ ray for stamp, q in self.ranges if t - stamp <= .45]
         distance = float(np.median(depths)) if depths else None
         fine = False
@@ -371,6 +503,8 @@ class WindowGuidance:
                 maintain = True
         if not fine and not maintain and self.docked:
             return self._stop("await_verification")
+        if obs.get("identity_only") and not maintain:
+            return self._stop("recheck_fit")
         if fit is None and not maintain:
             if side is None and len(depths) < 2:
                 return self._stop("estimate_heading")
@@ -397,6 +531,8 @@ class WindowGuidance:
 
         forward, right = _axes(heading)
         d, alpha, lower, reserve = self._clearance(delta, normal, v, dt, sd, sa)
+        if guard is not None:
+            lower = min(lower, raw_lower)
         if reserve <= .05:
             # 缺少一致粗角时仍按 50° 不确定度停车。只有无锁、同格有实测深度、
             # 尚在目标距离以外且按当前速度能刹住时，可在原地等候重新测角。
@@ -455,22 +591,41 @@ class WindowGuidance:
                 stage, reason = "probe", "collect_views"
                 if self.probe is None:
                     stroke, rate = (.08, .08) if abs(err) <= .30 else (.24, .20)
-                    self.probe = (p.copy(), right.copy(), stroke, rate)
+                    axis = right.copy()
+                    if self.hover is not None and fit is not None and z is not None:
+                        # 只在首次精锁前，利用实际较弱的角度轴选短基线。
+                        pitch = _number(obs.get("sigma_pitch"), 0.)
+                        azimuth = _number(obs.get("sigma_yaw"), 0.)
+                        if (self.identity is None and pitch > 1.5 * max(azimuth, .5)
+                                and abs(up) <= .12 and abs(err) < .85):
+                            # 首次补视角通常发生在停靠点外 0.45–0.85 m，此时就应选轴。
+                            # 上下取景比常规横移更短，同一次动作不反复改轴。
+                            axis = np.array([0., -1. if up < -.03 else 1., 0.])
+                            stroke, rate = .08, .08
+                        elif self.identity is None and lateral < -.12:
+                            axis = -axis
+                    self.probe = (p.copy(), axis, stroke, rate)
                 origin, axis, stroke, rate = self.probe
-                # 贴近停靠点时只补够 0.75° 的短基线，不在缺测时无限走动。
-                cross = float(np.clip((stroke - (p - origin) @ axis) * 1.5, 0., rate))
+                move = float(np.clip((stroke - (p - origin) @ axis) * 1.5, 0., rate))
+                cross = move * float(axis @ right)
+                if axis[1]:
+                    up = axis[1] * move / 1.5
         desired = along * forward + cross * right
         desired[1] = np.clip(1.5 * up, -.6, .6)
         desired = _limit(desired, .20 if maintain else 1.3)
         # 新速度本身也必须留出一个周期和刹停的余量。
         worst = max(0., float(-desired @ normal)) + np.linalg.norm(desired) * sin(alpha)
+        if guard is not None:
+            raw_closing = max(0., float(-desired @ guard[1])) + np.linalg.norm(desired) * sin(raw_alpha)
+            worst = max(worst, raw_closing)
         max_close = self.brake * (sqrt(dt*dt + 2.*(lower - self.safety - .05)/self.brake) - dt)
         if self.docked and self.hover is not None:
             return self.hover.step(t, (err, lateral, up, turn), forward, right,
                                    max_close / (1. + sin(alpha)), self.settled >= 3)
         if worst > max_close:
             desired *= max_close / worst
-        velocity = _limit(v + _limit(desired - v, 2.5 * dt), 1.3)
+        # 低速复核同时限制最终指令，避免当前速度较高时由速度反馈重新突破上限。
+        velocity = _limit(v + _limit(desired - v, 2.5 * dt), .20 if maintain else 1.3)
         # 预补偿侧移造成的视线转动，机头先跟随目标，末段对齐窗面。
         feed = -degrees(float(velocity @ across) / max(1., distance))
         if (fine or maintain) and abs(lateral) < .18 and abs(err) < .35:

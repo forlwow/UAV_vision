@@ -1,11 +1,23 @@
 """单窗仿真交接。曝光和控制共用一个单调时钟及局部坐标系，不发送指令。"""
 import numpy as np
 
-from .guidance import WindowGuidance, _LOCK_MAX_AGE_S, _VOTE_SPAN_S, _number, _vec, _wrap, _yaw
+from .coarse_direction import FarConsensus
+from .guidance import WindowGuidance, _LOCK_MAX_AGE_S, _VOTE_SPAN_S, _guard_plane, _number, _vec, _wrap, _yaw
 
 
 def _stop(reason):
     return dict(stage="hold", reason=reason, v=[0., 0., 0.], yaw_rate=0., arrived=False)
+
+
+def _range_only(obs):
+    """交接用的单拍粗距没有拟合窗面，不可在抵近阶段充当普通观测。"""
+    return bool(obs.get("coarse_only") and obs.get("center") is None)
+
+
+def _far_support_valid(obs, now, timeout):
+    """传输时间也计入严格观测的年龄。支持帧不得晚于这次联合解的曝光。"""
+    stamp = _number(obs.get("far_strict_t"))
+    return stamp is not None and now - timeout - 1.e-9 <= stamp <= obs["t"]
 
 
 def _optical(pose):
@@ -85,15 +97,21 @@ class Approach:
         self.invalid = False
         self.turning = False
         self.rechecking = False
+        self.review_deadline = None
         self.first_match = self.first_match_at = self.first_capture = None
         # 仅用于确认中途短时丢失后看到的仍是原窗，禁止拿它代替精解或推进。
         self.coarse = None
+        # K 后首包只够侧移时，仍用 K 前实测点否决错格。它不授予复行资格。
+        self.confirmed_point = None
+        # 首次短侧移若来自被降级的严格包，停车后可对照 K 前原点复核。
+        # 只保留原点和首次曝光时间，不能拿它作测距、运动或身份续期。
+        self.confirmed_review = None
         self.require_heading = False
 
     def suspend(self):
         """已确认的视觉任务暂遇歧义。保留原目标作比较，禁止用预估推进。"""
         # 到位精锁过期后只可用冻结窗位原地复核，不能退回粗引导。
-        ref = self.control.dock_reference if self.control.docked else self.coarse
+        ref = self.control.dock_reference if self.control.docked else self.coarse or self.confirmed_review
         if self.blind or (self.control.lock is None and ref is None):
             return False
         if not self.rechecking:
@@ -110,7 +128,8 @@ class Approach:
     def matches_identity(self, obs):
         """独立双目中心只用于身份计时，禁止在此更新姿态、精锁或复核票。"""
         ref = self.control.identity if self.control.identity is not None else self.coarse
-        if (ref is None or obs.get("pose_ok") is not True or obs.get("reset")
+        point = self.confirmed_point if ref is None else ref[1]
+        if (point is None or obs.get("pose_ok") is not True or obs.get("reset")
                 or (obs.get("world_id"), obs.get("reset_id")) != self.origin):
             return False
         ray = _vec(obs.get("box_ray"), True)
@@ -119,17 +138,30 @@ class Approach:
         if (ray is None or axis is None or ray @ axis < .5 or p is None or z is None
                 or not self.control.safety < z < 30.):
             return False
-        diff = p + ray * (z / (ray @ axis)) - ref[1]
+        diff = p + ray * (z / (ray @ axis)) - point
         along = float(diff @ ray)
         return abs(along) <= max(.3, .1 * z) and np.linalg.norm(diff - along * ray) <= .15
 
+    def _review_expired(self, ref, t):
+        # 额外时限只供静止比对，精锁本身的有效期由 expire_lock 独立控制。
+        if ref is None:
+            return True
+        limit = ref[0] + _LOCK_MAX_AGE_S
+        if self.rechecking and self.review_deadline is not None:
+            limit = max(limit, min(self.review_deadline, ref[0] + 4.))
+        return t > limit + 1.e-9
+
     def _same_pane(self, obs, previous=None):
         """比较独立双目深度与世界系横向偏差。冻结点仅用于否决，不参与控制。"""
-        if obs.get("z") is None:
+        # 首次精锁前没有 verify_reference 兜底。粗引导既不能续期身份，
+        # 也不能为歧义后的复行投票，拒绝后由 _reject 清掉已有首票。
+        if obs.get("z") is None or obs.get("coarse_only"):
             return None
         lock = self.control.lock
         ref = lock if lock is not None else self.coarse
-        if ref is None or obs["t"] - ref[0] > _LOCK_MAX_AGE_S + 1.e-9:
+        if self.rechecking and ref is None:
+            ref = self.confirmed_review
+        if self._review_expired(ref, obs["t"]):
             return None
         p = np.asarray(obs["p"])
         ray = np.asarray(obs["box_ray"])
@@ -167,7 +199,12 @@ class Approach:
             return False
         if current["z"] <= self.control.safety:
             raise ValueError("short_range")
-        return self._same_pane(current) is not None
+        guard = _guard_plane(current, np.asarray(pose["p"]))
+        if guard is not None and -guard[0] @ guard[1] <= self.control.safety:
+            raise ValueError("safety_distance")
+        # 较新的粗测距也不能让旧锁期的辅助包续期。上述安全检查和同格否决仍生效。
+        return (self._same_pane(current) is not None
+                and not self.control.before_expiry(current["t"], current["capture_t"]))
 
     @property
     def blind(self):
@@ -209,8 +246,8 @@ class Approach:
             # 即将撤掉运动锁。跨锁周期的首票也失效，后续必须重新取得两张精解。
             self.first_match = self.first_match_at = self.first_capture = None
         if self.rechecking and not docked:
-            ref = self.control.lock if self.control.lock is not None else self.coarse
-            if ref is None or t - ref[0] > _LOCK_MAX_AGE_S + 1.e-9:
+            ref = self.control.identity or self.coarse or self.confirmed_review
+            if self._review_expired(ref, t):
                 return self._reject("recheck_timeout")
         self.control.expire_lock(t)
         if docked or self.control.relocking or self.rechecking and self.control.lock is not None:
@@ -235,6 +272,9 @@ class Approach:
         self.last_capture, seq, obs = max(valid, key=lambda v: v[0])
         try:
             current = compensate(obs, pose)
+            guard = _guard_plane(current, np.asarray(pose["p"]))
+            if guard is not None:
+                self.control.guard_free_fit(current, guard)
         except (TypeError, KeyError, ValueError) as exc:
             return self._reject(str(exc), seq)
         prior = self.coarse
@@ -246,10 +286,20 @@ class Approach:
             if (center is not None and normal is not None
                     and (np.asarray(pose["p"]) - center) @ normal <= self.control.safety):
                 return self._reject("safety_distance", seq)
+            if _range_only(obs):
+                return self._reject("await_verification", seq)
             turn = _wrap(_yaw(current["box_ray"]) - pose["yaw"])
             if abs(turn) > 50.:
                 return self._reject("outside_view", seq)
-            if (self.control.hover is not None and self.control.identity is None and prior is not None
+            # 机头取景会在控制器正式消费前返回，不能绕过首次精锁的累计偏移保护。
+            if (center is not None and normal is not None and not self.control.within_approach(center, normal)):
+                try:
+                    self.control.verify_reference(current, None)
+                except ValueError as exc:
+                    return self._reject(str(exc), seq)
+                return self._reject("await_verification", seq)
+            if (self.control.hover is not None and self.control.identity is None
+                    and (prior is not None or self.confirmed_point is not None)
                     and not self.rechecking and measured_quad and current.get("z") is not None
                     and (not self.matches_identity(obs) or not self.matches_identity(current))):
                 # 首次精锁前也不能把偏移的独立测距写成下一拍的粗窗位。
@@ -264,14 +314,28 @@ class Approach:
                 except ValueError as exc:
                     return self._reject(str(exc), seq)
                 return self._reject("await_stereo_range", seq)
+            if current.get("far_guide"):
+                # 只允许当前可见的整格在精锁前补基线。不可转成复核票、粗窗位或取景转向。
+                if (self.rechecking or self.require_heading or not measured_quad or docked
+                        or self.control.identity is not None or self.terminal is not None
+                        or not _far_support_valid(obs, t, self.control.cfg.lost_timeout)):
+                    return self._reject("await_verification", seq)
+                cmd = self.control.step(current)
+                if (cmd.get("far_consensus") and self.confirmed_point is not None and self.coarse is None
+                        and self.confirmed_review is None and obs["far_strict_t"] == self.last_capture):
+                    self.confirmed_review = self.last_capture, self.confirmed_point.copy()
+                return cmd, seq, False
+            if current.get("identity_only") and (not self.rechecking or docked or self.require_heading
+                                                  or self.control.lock is None):
+                return self._reject("await_verification", seq)
             if self.rechecking:
                 if self.first_match is not None and (
                         t - self.first_match_at > _VOTE_SPAN_S + 1.e-9
                         or self.last_capture - self.first_capture > _VOTE_SPAN_S + 1.e-9):
                     self.first_match = self.first_match_at = self.first_capture = None
                 try:
-                    if self.control.lock is not None or docked:
-                        accepted = self.control.verify_reference(current, self.first_match)
+                    if self.control.identity is not None or docked:
+                        accepted = self.control.verify_reference(current, self.first_match, allow_identity=True)
                     elif measured_quad:
                         accepted = self._same_pane(current, self.first_match)
                     else:
@@ -283,7 +347,7 @@ class Approach:
                 if self.first_match is None:
                     self.first_match, self.first_match_at, self.first_capture = accepted, t, self.last_capture
                     return self._reject("recheck_once", seq)
-                if docked and self.control.relocking:
+                if self.control.relocking:
                     # 两张新精解同时用于确认身份和重锁。仍交给 _relock 完成时间、
                     # 原窗、相互一致性和制动复核，不能用过期锁前的票代替。
                     self.control.relock_vote = (self.first_match_at, self.first_match, self.first_capture)
@@ -307,9 +371,10 @@ class Approach:
                             delta, -direction, np.asarray(pose["v"]), dt, .5, 50.)[-1] <= .05:
                         return self._reject("braking_margin", seq)
                 return self._reject("await_stereo_range", seq)
-            if measured_quad and current.get("z") is not None and not self.control.relocking:
+            if (measured_quad and current.get("z") is not None and not self.control.relocking
+                    and not current.get("identity_only")):
                 self.coarse = (self.last_capture, self._point(current))
-            self.turning = abs(turn) > (4. if self.turning else 10.)
+            self.turning = not current.get("identity_only") and abs(turn) > (4. if self.turning else 10.)
             if self.turning and not self.control.relocking:
                 self.control.reset_arrival()
                 return dict(_stop("center_selected_window"), stage="center",

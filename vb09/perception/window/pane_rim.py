@@ -1,7 +1,8 @@
-"""上方短格的同框外沿复核。只为已选内格补充法向，不能改变窗心和身份。"""
+"""选定单格的窗棂方向及短格的同框外沿复核。不能改变窗心和身份。"""
 import numpy as np
 
-from .guidance_fit import GuidanceFit, slant_gap_deg
+from .guidance_fit import GuidanceFit, _DOWN, _stereo_review, slant_gap_deg
+from .rim_edges import bar_candidates, measure_bars
 from .stereo import match_window
 from .tracker import _check_quad
 
@@ -53,6 +54,68 @@ def _rim(gray, quad, cfg):
     return out
 
 
+def _opposite_disparities(views, camera, cfg, edge, original, revised):
+    """仅看没有改向的对边。被复核的棂上，两目交点可能同时偏到倒角。"""
+    a, b = dict(left=(1, 2), right=(0, 3), top=(3, 2), bottom=(0, 1))[edge]
+    paired = [v for v in views if v.peer_dx is not None and np.isfinite(v.peer_dx[[a, b]]).all()]
+    if len(paired) < cfg.min_hits or paired[-1].stamp-paired[0].stamp + 1.e-9 < cfg.min_fit_span_s:
+        return False
+    measured = np.array([[v.disp[b]-v.disp[a], v.peer_dx[b]-v.peer_dx[a]] for v in paired])
+
+    def error(corners):
+        z = np.array([(corners[[a, b]]-v.origin) @ v.rotation[:, 2] for v in paired])
+        disp = camera[2]*camera[5]/z
+        return abs(measured - (disp[:, 1:]-disp[:, :1]))
+
+    gain = error(original)-error(revised)
+    # 真实倾斜、开扇等反证不能被重力抵消。横棂还要有独立的水平视差梯度支持。
+    if edge in ("top", "bottom"):
+        return np.min(np.mean(gain > 0., axis=0)) >= 2./3.
+    return np.max(np.mean(gain < 0., axis=0)) < 2./3.
+
+
+def _bar_review(views, camera, cfg, fit, slant, p, rot):
+    """原法向偏弱时按主要不确定方向复算。只给粗引导，原窗位仍可否决制动。"""
+    if (fit.get("coarse_only") or fit.get("precise") or fit["sigma_a"] <= cfg.max_normal_sigma_deg
+            or not views[-1].bar_edges or "sigma_pitch" not in fit):
+        return None
+    center, normal = np.asarray(fit["center"]), np.asarray(fit["normal"])
+    gap = slant_gap_deg((center-p) @ rot, normal @ rot, slant)
+    vertical = fit["sigma_pitch"] >= fit["sigma_yaw"]
+    pitch = abs(np.degrees(np.arcsin(np.clip(normal[1], -1., 1.))))
+    if ((p-center) @ normal <= cfg.safety_min_m or abs(normal[1]) > .35 or not gap <= 8.
+            or (vertical and pitch <= max(3., 2.*fit["sigma_pitch"])) or (not vertical and gap < 2.)):
+        return None
+    choices = list(bar_candidates(views, cfg, vertical=vertical))
+    if len(choices) != 1:
+        return None
+    revised, evidence = choices[0]
+    alt, review = _stereo_review(revised, camera, cfg, slant, views[-1].peer_dx, False)
+    direction = _DOWN @ alt["normal_world"]
+    angle = float(np.degrees(np.arccos(np.clip(direction @ normal, -1., 1.))))
+    new_gap = slant_gap_deg((center-p) @ rot, direction @ rot, slant)
+    if (angle > min(15., 5.*fit["sigma_a"]) or (p-center) @ direction <= cfg.safety_min_m
+            or np.linalg.norm(_DOWN @ alt["center_world_m"]-center) > min(cfg.max_center_sigma_m, cfg.max_anchor_shift_m)
+            or new_gap > 4. or (not vertical and new_gap > gap-1.)
+            or (vertical and abs(direction[1]) > .5*abs(normal[1]))
+            or not _opposite_disparities(views, camera, cfg, evidence["edge"],
+                                         np.asarray(fit["corners_world_m"]) @ _DOWN,
+                                         np.asarray(alt["corners_world_m"]))):
+        return None
+    review.update(evidence, mode="bar_direction", free_normal=normal.tolist(),
+                  free_angle_deg=angle, free_slant_gap_deg=gap, slant_gap_deg=new_gap,
+                  free_sigma_deg=fit["sigma_a"], candidate_sigma_deg=alt["normal_sigma_deg"])
+    # 历史、窗心、原始四角及视差都不动，不能用同一棂的相关样本增加精锁权重。
+    fit.update(normal=direction.tolist(), guard_plane=[center.tolist(), normal.tolist()],
+               coarse_only=True, precise=False, parallax=min(fit["parallax"], alt["parallax_deg"]),
+               sigma_d=max(fit["sigma_d"], alt["center_sigma_m"]),
+               sigma_a=max(fit["sigma_a"], alt["normal_sigma_deg"]),
+               sigma_yaw=max(fit["sigma_yaw"], alt["yaw_sigma_deg"]),
+               sigma_pitch=max(fit["sigma_pitch"], alt["pitch_sigma_deg"]))
+    fit.pop("recheck_eligible", None)
+    return review
+
+
 class RimReview:
     """原格和外沿的观测分开积累，两者都必须有本拍的双目实测。"""
 
@@ -61,9 +124,19 @@ class RimReview:
 
     def add(self, image, peer, gray, other, uv, right_uv, obs, p, rot, fit, views):
         cfg = self.fit.cfg
+        if (views and views[-1].stamp == obs["t"] and not fit.get("precise")
+                and obs.get("angle") is not None):
+            views[-1].bar_edges = measure_bars(views[-1], right_uv, gray, other, self.fit.camera, cfg)
         if (obs.get("angle") is None or "center" not in fit or len(views) < cfg.min_hits
+                or views[-1].stamp != obs["t"]
                 or views[-1].stamp - views[0].stamp + 1.e-9 < cfg.min_fit_span_s):
             return
+        try:
+            review = _bar_review(views, self.fit.camera, cfg, fit, obs["angle"], p, rot)
+        except (ValueError, np.linalg.LinAlgError):
+            review = None
+        if review is not None:
+            return review
         q = _rim(gray, uv, cfg)
         if q is None:
             return
@@ -89,7 +162,8 @@ class RimReview:
             return
         # 开扇可能离开固定外框。三维法向需与原格独立自由解一致，不能只检查左右斜角。
         agreement = np.dot(normal, fit["normal"])
-        if (views[-1].peer_y is None or agreement < np.cos(np.radians(min(3., cfg.max_anchor_angle_deg)))
+        if (fit.get("coarse_only") or views[-1].peer_y is None
+                or agreement < np.cos(np.radians(min(3., cfg.max_anchor_angle_deg)))
                 or not alt["precise"] or fit["sigma_a"] <= cfg.max_normal_sigma_deg
                 or fit["sigma_d"] > cfg.max_center_sigma_m or fit["parallax"] < cfg.min_parallax_deg):
             return
@@ -112,6 +186,7 @@ class RimReview:
                 or np.nanmax(np.abs(disparity - views[-1].disp)) > cfg.max_disp_residual_px):
             return
         fit.update(normal=normal.tolist(), sigma_a=alt["sigma_a"], precise=True,
+                   sigma_pitch=alt["sigma_pitch"], sigma_yaw=alt["sigma_yaw"],
                    corners_world_m=corrected.tolist(),
                    hits=min(fit["hits"], alt["hits"]), parallax=min(fit["parallax"], alt["parallax"]))
         return dict(mode="frame_rim", status="accepted", frames=alt["hits"],

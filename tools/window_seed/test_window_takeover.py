@@ -108,6 +108,59 @@ class TakeoverTest(unittest.TestCase):
         self.assertEqual(state["stage"], "APPROACH")
         self.assertGreater(state["command"]["v"][2], 0.)
 
+    def test_partial_preview_blocks_delayed_complete_pair(self):
+        self.start()
+        self.assertTrue(self.trial.mission.control.suspend())
+        first = self.step()
+        self.stopped(first)
+        self.assertTrue(first["evidence"]["first_vote"])
+        self.assertFalse(first["evidence"]["pair_confirmed"])
+        detect = self.trial._detect
+
+        def fragment(*args):
+            result, frame, eligible = detect(*args)
+            frame.update(partial_review=True, disp=[4.]*4,
+                         right_quad=(np.asarray(frame["raw_quad"]) - [4., 0.]).tolist())
+            return result, frame, eligible
+
+        with patch.object(self.trial, "_detect", side_effect=fragment):
+            waiting = self.step(delay=.8)
+        self.stopped(waiting)
+        self.assertIsNone(waiting["source_seq"])
+        self.assertEqual(self.trial.mission.control.first_match_at, first["t"])
+        self.assertFalse(waiting["evidence"]["first_vote"])
+        # 当前局部帧不应直接清空原票，也不应允许之前的完整包完成第二票。
+        self.stopped(self.step(delay=.2))
+        with patch.object(self.trial, "_detect", side_effect=fragment):
+            state = self.step(delay=.2)
+        self.stopped(state)
+        self.assertEqual(state["source_seq"], self.seq - 1)
+        info = state["evidence"]
+        self.assertTrue(info["preview_partial"] and info["rechecking"])
+        self.assertFalse(info["source_partial"] or info["pair_confirmed"] or info["motion_requested"])
+        self.assertFalse(info["lock_updated"] or info["arrival_votes"])
+
+    def test_coarse_motion_cannot_use_old_frame_after_disparity_conflict(self):
+        self.overrides.update(center=None, normal=None, precise=False)
+        self.ready()
+        self.stopped(self.step("K"))
+        self.stopped(self.step())
+        self.assertGreater(self.step()["command"]["v"][2], 0.)
+        self.assertIsNone(self.trial.mission.control.control.identity)
+        self.step(delay=.2)
+        detect = self.trial._detect
+
+        def inconsistent(*args):
+            result, frame, eligible = detect(*args)
+            frame.update(fit_reason="disparity_conflict")
+            return result, frame, eligible
+
+        with patch.object(self.trial, "_detect", side_effect=inconsistent):
+            state = self.step(delay=.2)
+        self.assertEqual(state["source_seq"], self.seq - 1)
+        self.stopped(state)
+        self.assertFalse(state["evidence"]["motion_requested"])
+
     def test_pending_current_ambiguity_vetoes_delayed_start(self):
         self.ready(delay=.2)
         self.stopped(self.step("k", delay=.2))

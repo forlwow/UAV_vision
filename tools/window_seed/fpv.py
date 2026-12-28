@@ -15,6 +15,7 @@ from vb09.perception.window.pane_follow import adjacent
 from vb09.perception.window.pane_lines import stereo_pane
 from vb09.perception.window.settings import WindowSettings
 from .inspection_worker import InspectionWorker, OperatorInterrupt
+from .track_hint import TrackHint
 from .trial_log import TrialLog
 
 
@@ -59,7 +60,7 @@ class WindowTrial:
         self.pending.clear()
         self.received = -1
         self._selection_pair = None
-        self.track = self.chosen = self.association = self.observer = self.snapshot = None
+        self.hint = self.chosen = self.association = self.observer = self.snapshot = None
         if self.mission.stage != "MANUAL":
             self.detector.reset(self.task, self.mission.attempt)
 
@@ -102,7 +103,7 @@ class WindowTrial:
             import cv2
             image = cv2.cvtColor(self._selection_pair[0], cv2.COLOR_BGR2GRAY)
         self.association.bind(box, sensors, raw_quad=quad, click_px=(x, y), outline_image=image)
-        self.track = choice["track"]
+        self.hint = TrackHint(self.settings.lost_timeout, choice["track"], self.t)
         self.observer = GuidanceObserver(self.camera, self.settings.geometry())
         self.mission.select(self.t)
         self.pending.clear()
@@ -114,7 +115,7 @@ class WindowTrial:
         self.log.event(seq, self.t, "select", xy=[x, y], candidate=self.chosen,
                        corner_source=choice.get("corner_source", "plugin" if quad is not None else None),
                        selection="tentative" if quad is None else "pane", raw_quad=quad,
-                       support_index=choice["index"], track=self.track,
+                       support_index=choice["index"], track=choice["track"],
                        attempt=self.mission.attempt, box=box, stage="OBSERVE")
         return True
 
@@ -123,13 +124,14 @@ class WindowTrial:
                     calib_id=self.log.calib, seq=self.seq, t_cap=self.t,
                     size=list(self.camera[:2]), view="left_rect", four_corners=True,
                     waypoint_id="offline", sector_index=0)
-        if self.track is not None:
-            meta["selected_track_id"] = self.track
+        hint = self.hint.request(self.association, sensors) if self.hint else {}
+        meta.update(hint)
         result = self.detector.detect(left, meta)
         pairs = [(b, s) for b, s in zip(result["boxes"], result["scores"])
                  if min(b[2]-b[0], b[3]-b[1]) >= self.settings.min_box_px and s >= self.settings.conf]
         frame = dict(seq=self.seq, t=self.t, boxes=[b for b, _ in pairs], scores=[s for _, s in pairs],
-                     via="search", box=None, raw_quad=None, track=None, obs=None, fit_reason="unselected")
+                     via="search", box=None, raw_quad=None, track=None, obs=None, fit_reason="unselected",
+                     plugin_hint=hint)
         # 检测窗、点击快照和后续关联共用过滤结果。原输出独立保留在检测日志。
         eligible = dict(boxes=frame["boxes"], scores=frame["scores"], items=result["items"],
                         min_box_px=self.settings.min_box_px, box_iou=self.settings.box_iou,
@@ -155,9 +157,24 @@ class WindowTrial:
             locked = guide is not None and guide.control.lock_valid(self.t)
             measured = item["via"] == "yolo" or (guiding and item["via"] == "stereo")
             checking = guide is not None and guide.rechecking
+            # 两目均能看到同一整格时才积累远距观测。首次精锁后禁止退回粗引导。
+            far_guide = (self.mission.stage in ("OBSERVE", "READY", "PENDING", "APPROACH")
+                         and not checking and (guide is None or guide.control.identity is None)
+                         and not locked and item["via"] == "yolo" and item["raw_quad"] is not None
+                         and not item.get("partial_review") and not item.get("weak_ambiguity")
+                         and not item.get("stereo_only"))
+            identity_review = bool(checking and locked and self.mission.stage == "APPROACH"
+                                   and not self.mission.brake_waiting and item["via"] == "yolo"
+                                   and not item.get("partial_review") and not item.get("weak_ambiguity")
+                                   and not item.get("stereo_only") and item.get("corner_source") == "stereo_lines")
+            fragments = item.get("weak_ambiguity_reason") == "continuous_row"
             obs, detail = self.observer.observe(left, right, sensors,
                                                 item["box"] if measured else None,
                                                 item["raw_quad"] if measured else None, locked=locked,
+                                                coarse_range=self.mission.stage in ("OBSERVE", "READY", "PENDING"),
+                                                far_guide=far_guide,
+                                                review_only=bool(fragments or item.get("partial_review")),
+                                                identity_review=identity_review,
                                                 docked_plugin=self.mission.stage == "DOCKED" and item["via"] == "yolo",
                                                 corner_source=item.get("corner_source"),
                                                 right_quad=item.get("right_quad"),
@@ -167,16 +184,26 @@ class WindowTrial:
             for key in ("R", "quality", "world_id", "reset_id", "reset", "pose_t"):
                 if key in sensors:
                     obs[key] = sensors[key]
+            # 复核放宽只对当时已锁定的原窗生效。到达控制端时会再查一次时效和几何。
+            if (identity_review and obs.get("recheck_eligible") and detail["fit_reason"] == "fit"
+                    and self.mission._stereo_measurement(dict(item, **detail))):
+                obs["identity_only"] = True
             # 跟边结果先交给双目几何复核。被拒的边不能刷新后续检测所用的编号和深度。
-            self.association.review(self.t, detail["fit_reason"])
-            if measured and detail["fit_reason"] in ("fit", "collect"):
-                if item["track"] is not None:
-                    self.track = item["track"]
+            limited = bool(fragments or item.get("partial_review") or obs.get("coarse_only")
+                           or identity_review and obs.get("recheck_eligible"))
+            # 同一张图可以同时有合格的独立单帧深度和受限的远距联合解。
+            # 前者仍按 collect 维护二维搜索基准，后者不更新插件提示、精锁或三维锚点。
+            strict_range = bool(far_guide and obs.get("far_guide") and detail.get("far_strict_range"))
+            reviewed = self.association.review(self.t, detail["fit_reason"], limited=limited and not strict_range)
+            if measured and (strict_range or not limited) and detail["fit_reason"] in ("fit", "collect"):
                 self.association.depth(obs.get("z"))
-                if not checking and not item.get("weak_ambiguity") and "corners_world_m" in detail:
+                if not limited and not checking and not item.get("weak_ambiguity") and "corners_world_m" in detail:
                     detail["anchor_updated"] = self.association.anchor(detail["corners_world_m"], self.t)
             frame.update(item)
             frame.update(detail, obs=obs)
+            if self.hint:
+                self.hint.update(frame, result["items"], self.camera[:2], reviewed and not limited,
+                                 guiding and self.mission._stereo_measurement(frame))
         return result, frame, eligible
 
     def _deliver(self, frame, delay):
@@ -208,6 +235,8 @@ class WindowTrial:
         self.seq, self.t = seq, t
         mission = self.mission
         before = mission.stage
+        previous_identity = mission.last_identity
+        was_rechecking = bool(mission.control and mission.control.rechecking)
         if mission.operator(keys, sensors, self._boxes):
             try:
                 self._reset()
@@ -236,7 +265,16 @@ class WindowTrial:
                 requests = tuple((q["seq"], q["t"]) for _, q in self.pending)
                 packet, rejected, auxiliary = self._deliver(frame, delay_s)
                 conflict = frame["via"] == "ambiguous" or frame["fit_reason"] in _CONFLICTS
-                visible = (not conflict and frame["raw_quad"] is not None
+                if frame.get("partial_review"):
+                    # 第一次局部轮廓立即刹停。等待第二票时，当前局部框不能放行迟到包。
+                    # 若本拍没有送达包且两目独立测全四边，只保留限时首票，不重置计时。
+                    conflict = (conflict or mission.control is None or not mission.control.rechecking
+                                or (mission.control.first_match is not None and packet is not None)
+                                or frame["fit_reason"] != "fit" or not mission._stereo_measurement(frame))
+                if frame.get("weak_ambiguity_reason") == "continuous_row":
+                    mission.prediction_after = mission.motion_after = t
+                visible = (frame.get("weak_ambiguity_reason") != "continuous_row"
+                           and not conflict and frame["raw_quad"] is not None
                            and frame["fit_reason"] in _VALID_FIT)
                 # 当前画面只能否决，不能给控制器提前送达新证据。危险图即使随后
                 # 因网络延迟被丢弃，也不能在下一个空拍恢复旧窗位的运动。
@@ -285,5 +323,45 @@ class WindowTrial:
                      source_seq=None if packet is None else packet["seq"],
                      source_via=None if packet is None else packet["via"],
                      age_ms=None if packet is None else round(1000.*(t-packet["t"]), 3))
+        state["evidence"] = self._evidence(frame, packet, cmd, control, tracking, t,
+                                           previous_identity, was_rechecking)
         self.log.frame(state, sensors, detection, 1000.*(perf_counter()-start), delay_s)
         return state
+
+    def _evidence(self, frame, packet, cmd, control, tracking, now, previous_identity, was_rechecking):
+        """观测质量、控制授权和到位票分别记录，避免把预览图当作已消费的证据。"""
+        mission = self.mission
+        delivered = packet or {}
+        obs = delivered.get("obs") or {}
+        measured = delivered.get("raw_quad") is not None
+        usable = measured and delivered.get("fit_reason") in _VALID_FIT
+        if not usable:
+            geometry = "rejected" if packet else "missing"
+        elif obs.get("coarse_only"):
+            geometry = "coarse_only"
+        elif obs.get("identity_only"):
+            geometry = "identity_only"
+        elif obs.get("precise"):
+            geometry = "precise"
+        else:
+            geometry = "fit" if obs.get("center") is not None else "range"
+        moving = bool(any(cmd["v"]) or cmd["yaw_rate"])
+        first_vote = bool(tracking and mission.control.first_match_at == now)
+        completed = bool(tracking and was_rechecking and not mission.control.rechecking)
+        return dict(review_budget_s=mission._evidence_timeout(),
+                    review_anchor_active=mission.review_wait.enabled,
+                    preview_partial=bool(frame.get("partial_review")),
+                    source_partial=bool(delivered.get("partial_review")),
+                    source_far_baseline=bool(obs.get("far_guide") or cmd.get("far_consensus")),
+                    source_consensus=bool(cmd.get("far_consensus")),
+                    source_strict_range=bool(delivered.get("far_strict_range")),
+                    source_edge_recovered=bool(delivered.get("edge_recovered")),
+                    source_geometry=geometry, source_reason=delivered.get("fit_reason"),
+                    identity_refreshed=bool(tracking and mission.last_identity is not None
+                                            and mission.last_identity != previous_identity),
+                    first_vote=first_vote, pair_confirmed=completed,
+                    lock_updated=bool(tracking and control.identity and control.identity[0] == now),
+                    rechecking=bool(tracking and mission.control.rechecking),
+                    brake_waiting=mission.brake_waiting, resume_limited=mission.resume_limited,
+                    motion_requested=moving, arrival_votes=control.arrival_votes if tracking else 0,
+                    arrived=mission.stage == "DOCKED")

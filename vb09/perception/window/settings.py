@@ -34,10 +34,18 @@ class WindowSettings:
     arrival_tol_m: float = _param(.02, "引导与保护", "首次到位误差", "最近五个控制周期至少三次通过复核，当前帧也须通过且垂距误差在此范围内才停车。调小可能延长抵近时间。", "m", .005, .05)
     brake_mps2: float = _param(1.45, "引导与保护", "制动减速度", "用于估算制动距离。设得越大，预留的减速距离越短。", "m/s²", .1, 2.5)
     max_age_s: float = _param(.45, "引导与保护", "观测有效期", "从采集时刻计时，过期结果不能用来推进。", "s", .01, .5)
-    confirm_timeout_s: float = _param(2., "引导与保护", "确认等待时限", "按 K 后原地等待新采集的同窗测量，超时需重新确认。单帧有效期和同窗丢失时限仍独立生效。", "s", .1, 2.)
+    confirm_timeout_s: float = _param(4., "引导与保护", "确认等待时限", "按 K 后原地等待新采集的同窗测量，超时需重新确认。不延长单帧有效期，仍需满足按距离设置的同窗复核时限。", "s", .1, 5.)
     safety_min_m: float = _param(WindowConfig.safety_min_m, "引导与保护", "视觉保护距离", "在此距离之外预留制动余量。必须小于停靠垂距。", "m", 3., 29.)
     position_min_m: float = _param(WindowConfig.position_min_m, "引导与保护", "观测下限", "低于此垂距不再拟合窗面。下调此值不改变保护距离。", "m", .01, 29.)
-    lost_timeout: float = _param(WindowConfig.lost_timeout, "引导与保护", "抵近丢失时限", "限制交接和抵近时同窗观测可中断的时长。也限制独立双目跟踪对最近一次有效检测的沿用。", "s", .01, 30.)
+    lost_timeout: float = _param(WindowConfig.lost_timeout, "引导与保护", "基础丢失时限", "控制同窗观测及跟踪历史的基础时限。稳定同格可额外停车等待，不延长单帧授权。", "s", .01, 30.)
+
+    far_review_s: float = _param(3., "刹停与复核", "远距同窗等待", "最近实测垂距 ≥7 m 时等待原窗。受位移、姿态和定位质量约束，超出基础时限只允许停车复核。设为 0 关闭额外等待。", "s", 0., 4.)
+    mid_review_s: float = _param(2., "刹停与复核", "中距同窗等待", "最近实测垂距 5 至 7 m 时的总等待时长。不会缩短基础时限，不允许旧图驱动。", "s", 0., 3.)
+    near_review_s: float = _param(1.5, "刹停与复核", "近距同窗等待", "最近实测垂距 <5 m 时的总等待时长。刹停、到位后采用各自专用时限。", "s", 0., 2.)
+    brake_recovery_s: float = _param(1.8, "刹停与复核", "近目标刹停等待", "接近目标且有可靠历史时，原地等待两次同窗复测。从上次有效观测计时，不延长运动锁。设为 0 关闭额外等待。", "s", 0., 2.)
+    resume_accel_mps2: float = _param(.8, "刹停与复核", "复行加速度", "抵近复核通过后，限制速度指令从零增加的速率。调小会延长恢复过程，停车和接管仍立即生效。", "m/s²", .1, 1.5)
+    resume_yaw_accel_dps2: float = _param(10., "刹停与复核", "复行偏航角加速度", "恢复抵近时限制转速增长，减少突然转向导致的画面跳动。", "°/s²", 1., 20.)
+    recheck_sigma_deg: float = _param(WindowConfig.recheck_sigma_deg, "刹停与复核", "原窗复核法向上限", "仅有有效精锁时，略弱的法向可辅助确认同一格。不能改写窗面或投到位票。设到常规法向门限或以下可关闭放宽。", "°", .01, 1.8)
 
     hover_depth_m: float = _param(.04, "到位悬停", "垂距死区", "估计垂距持续偏离停靠点超过此值才前后修正。减到一半时停止，不改变首次到位门限。", "m", .01, .10)
     hover_offset_m: float = _param(.04, "到位悬停", "左右和高度死区", "横向和高度分别判断，超出才修正，回到一半时停止。调小更容易跟随噪声。", "m", .01, .10)
@@ -46,7 +54,7 @@ class WindowSettings:
     hover_yaw_dps: float = _param(2., "到位悬停", "悬停转速上限", "只限制到位后的偏航修正，同时受转向速度上限约束。", "°/s", .1, 5.)
     hover_prediction_s: float = _param(.85, "到位悬停", "短时保持时限", "仅到位后，按可信窗位和最新位姿修正左右和高度。从最后可信实测的曝光计时，设为 0 禁用。歧义复核期间禁止移动。", "s", 0., 1.)
     hover_prediction_mps: float = _param(.06, "到位悬停", "短时保持限速", "短时缺图只沿窗面移动，仍受悬停修正限速约束，不向玻璃推进或转向。", "m/s", .01, .06)
-    hover_recovery_s: float = _param(3., "到位悬停", "同窗复核等待时限", "到位后同窗证据中断时，短时保持结束后以零速等待原窗复核。等待不延长运动授权，明确的安全冲突仍会停车。", "s", .1, 4.)
+    hover_recovery_s: float = _param(5., "到位悬停", "同窗复核等待时限", "到位后同窗证据中断时，短时保持结束后以零速等待原窗复核。等待不延长运动授权，明确的安全冲突仍会停车。", "s", .1, 5.)
 
     min_hits: int = _param(WindowConfig.min_hits, "多帧定窗", "最少视图数", "联合拟合所需的有效视图数，和巡逻命中数独立。", "帧", 2, 64)
     fit_frames: int = _param(WindowConfig.fit_frames, "多帧定窗", "拟合缓存", "最多保留的有效视图数。增大可在慢速横移时积累更多视差。", "帧", 2, 64)
@@ -55,6 +63,8 @@ class WindowSettings:
     max_center_sigma_m: float = _param(WindowConfig.max_center_sigma_m, "多帧定窗", "窗心不确定度", "允许的窗心位置标准差上限，调低会收紧精定位判定。", "m", .001, 10.)
     max_normal_sigma_deg: float = _param(WindowConfig.max_normal_sigma_deg, "多帧定窗", "法向不确定度", "允许的窗面朝向标准差上限，调低会延长等待时间。", "°", .01, 90.)
 
+    coarse_spread_m: float = _param(WindowConfig.coarse_spread_m, "双目匹配", "远距粗测距极差上限", "限制各角垂距的最大差值。放宽只供交接粗测距和首次精锁前的远距短侧移，设为 0.50 m 可关闭放宽和远距短侧移。精定位仍用原门限。", "m", .5, .75)
+    coarse_disp_px: float = _param(WindowConfig.coarse_disp_px, "双目匹配", "粗测距视差预算", "按实测深度平方和双目标定换算交接容差。调小会收紧远距复测，同时受极差上限约束。", "px", .01, .60)
     max_reprojection_px: float = _param(WindowConfig.max_reprojection_px, "双目匹配", "重投影残差", "三维角点投回图像后，允许与实测像素相差的上限。", "px", .01, 100.)
     max_disp_residual_px: float = _param(WindowConfig.max_disp_residual_px, "双目匹配", "视差残差", "限制双目实测视差与拟合预测视差的差值。", "px", .01, 20.)
     max_fb_px: float = _param(WindowConfig.max_fb_px, "双目匹配", "往返误差", "从左图匹配到右图再回到左图时，允许的像素偏移。", "px", .01, 100.)

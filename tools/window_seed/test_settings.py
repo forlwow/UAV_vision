@@ -20,8 +20,8 @@ class WindowSettingsTests(unittest.TestCase):
         self.assertEqual(data["target_m"], 4.)
         self.assertEqual(data["max_speed_mps"], .8)
         self.assertEqual(data["hover_speed_mps"], .10)
-        self.assertEqual(data["confirm_timeout_s"], 2.)
-        self.assertEqual(data["hover_recovery_s"], 3.)
+        self.assertEqual(data["confirm_timeout_s"], 4.)
+        self.assertEqual(data["hover_recovery_s"], 5.)
         self.assertEqual(data["hover_prediction_s"], .85)
         self.assertEqual(data["hover_prediction_mps"], .06)
         self.assertEqual(WindowSettings.from_dict({"confirm_timeout_s": 1.2}).confirm_timeout_s, 1.2)
@@ -30,7 +30,9 @@ class WindowSettingsTests(unittest.TestCase):
     def test_browser_round_trip(self):
         raw = {"weight": "C:/巡检组/model.pt", "mode": "observe", "fit_frames": 16,
                "min_parallax_deg": 1.1, "max_y_px": 1., "position_min_m": 1.8, "confirm_timeout_s": 1.05,
-               "hover_recovery_s": 2.5, "hover_prediction_s": 0., "hover_prediction_mps": .03}
+               "hover_recovery_s": 2.5, "hover_prediction_s": 0., "hover_prediction_mps": .03,
+               "brake_recovery_s": 0., "resume_accel_mps2": .6, "resume_yaw_accel_dps2": 8.,
+               "recheck_sigma_deg": 1.7, "coarse_spread_m": .67, "coarse_disp_px": .45}
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "window.json"
             path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8-sig")
@@ -42,11 +44,18 @@ class WindowSettingsTests(unittest.TestCase):
         self.assertEqual(applied.geometry().min_parallax_deg, 1.1)
         self.assertEqual(applied.geometry().position_min_m, 1.8)
         self.assertEqual(applied.geometry().safety_min_m, 3.)
+        self.assertEqual(applied.geometry().coarse_spread_m, .67)
+        self.assertEqual(applied.geometry().coarse_disp_px, .45)
+        self.assertEqual(applied.geometry().recheck_sigma_deg, 1.7)
 
     def test_refuses_invalid_settings(self):
         invalid = [
-            {"confirm_timeout_s": 0}, {"confirm_timeout_s": 2.1},
-            {"hover_recovery_s": .09}, {"hover_recovery_s": 4.1},
+            {"brake_recovery_s": -.1}, {"brake_recovery_s": 2.1},
+            {"resume_accel_mps2": 0.}, {"resume_yaw_accel_dps2": 21.},
+            {"recheck_sigma_deg": 1.81}, {"coarse_spread_m": .76}, {"coarse_disp_px": float("nan")},
+            {"confirm_timeout_s": 0}, {"confirm_timeout_s": 5.1},
+            {"hover_recovery_s": .09}, {"hover_recovery_s": 5.1},
+            {"far_review_s": 4.1}, {"near_review_s": 2.1}, {"mid_review_s": -1.},
             {"hover_prediction_s": -.01}, {"hover_prediction_s": 1.01},
             {"hover_prediction_mps": .061}, {"hover_prediction_mps": 0.},
             None, [], {"dry_run": False}, {"mode": "blind"}, {"mode": []}, {"weight": "bad\nfile"},

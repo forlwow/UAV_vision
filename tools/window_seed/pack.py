@@ -11,10 +11,10 @@ def build(out):
     files = ["vb09/__init__.py", "vb09/perception/__init__.py",
              "vb09/perception/ring/__init__.py", "vb09/perception/ring/frame.py"]
     files.extend("vb09/perception/window/%s.py" % module
-                 for module in ("__init__", "config", "contract", "edges", "multiview", "locate", "plugin", "wire",
+                 for module in ("__init__", "config", "contract", "edges", "edge_review", "multiview", "locate", "plugin", "wire",
                                 "session", "tracker", "plan", "temporal", "stereo", "pose", "recovery",
                                 "guidance", "guidance_fit", "guidance_image", "guidance_boxes",
-                                "guidance_link", "guidance_blind", "pane_rim"))
+                                "guidance_link", "guidance_blind", "pane_rim", "coarse_fit", "coarse_direction", "rim_edges"))
     with ZipFile(out, "w", ZIP_DEFLATED) as z:
         for name in ("check.py", "pair.py", "provider.py", "handoff.py", "test_handoff.py",
                      "stage.py", "example_stage.py", "test_stage.py", "desk.py", "desk.html",

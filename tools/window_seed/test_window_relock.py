@@ -14,7 +14,7 @@ class WindowRelockTest(unittest.TestCase):
         for _ in range(count):
             self.h.stopped(self.h.tick(reason="collect", center=None, normal=None, precise=False))
 
-    def stereo(self, *, lag=0., visible=True, **overrides):
+    def stereo(self, *, lag=0., visible=True, observation=None, **overrides):
         h = self.h
         h.i += 1
         t = h.i * .2
@@ -29,8 +29,99 @@ class WindowRelockTest(unittest.TestCase):
                      raw_quad=left.tolist(), right_quad=(left-[6, 0]).tolist(), disp=[6.]*4,
                      stereo_only=True, followed_edges=True, corner_source="stereo_lines")
         frame["t"] = obs["t"] = t - lag
+        obs.update(observation or {})
         frame.update(overrides)
         return h.host.update(pose, frame, visible_pane=visible)
+
+    def approach_gap(self, count):
+        h = self.h
+        h.start()
+        self.stereo(via="yolo", stereo_only=False)
+        for _ in range(count):
+            h.stopped(h.tick(None))
+        self.assertEqual(h.host.stage, "APPROACH")
+        self.assertTrue(h.host.control.rechecking)
+        return h.host.control
+
+    def test_approach_cannot_relock_from_images_captured_before_or_at_expiry(self):
+        h = self.h
+        for lag in (.41, .40):
+            with self.subTest(lag=lag):
+                link = self.approach_gap(9)
+                guide = link.control
+                old, seen = guide.identity, h.host.last_seen
+                packet = dict(via="yolo", stereo_only=False, lag=lag)
+                # 第 2.0 s 原锁仍有效。之后两张分别在 1.79/1.99 或 1.8/2.0 s 拍摄。
+                h.stopped(self.stereo(**packet), "recheck_once")
+                self.assertIs(guide.lock, old)
+                for _ in range(2):
+                    h.stopped(self.stereo(**packet))
+                    self.assertIsNone(guide.lock)
+                    self.assertIsNone(link.first_capture)
+                    self.assertIsNone(guide.relock_vote)
+                    self.assertIs(guide.identity, old)
+                    self.assertEqual((h.host.last_seen, h.host.last_identity), (seen, seen))
+                h.stopped(self.stereo(**packet), "recheck_once")
+                self.assertGreater(link.first_capture, old[0] + 2.)
+                self.assertIsNone(guide.lock)
+                cmd = self.stereo(**packet)
+                self.assertAlmostEqual(cmd["v"][2], .16)
+                self.assertTrue(guide.lock_valid(h.i*.2))
+                self.assertFalse(link.rechecking)
+
+    def test_approach_vote_expires_with_lock_and_two_fresh_fits_suffice(self):
+        h = self.h
+        link = self.approach_gap(9)
+        ref = link.control.approach_reference
+        old = link.control.lock
+        packet = dict(via="yolo", stereo_only=False)
+        h.stopped(self.stereo(**packet), "recheck_once")
+        self.assertAlmostEqual(link.first_capture, old[0] + 2.)
+        h.stopped(self.stereo(**packet), "recheck_once")
+        self.assertGreater(link.first_capture, old[0] + 2.)
+        self.assertIsNone(link.control.lock)
+        self.assertEqual(h.host.last_seen, old[0])
+        self.assertGreater(self.stereo(**packet)["v"][2], 0.)
+        self.assertIs(link.control.approach_reference, ref)
+        self.assertTrue(link.control.lock_valid(h.i*.2))
+        self.assertIsNone(link.control.relock_vote)
+
+    def test_approach_relock_rejects_weak_or_unconfirmed_second_fit(self):
+        h = self.h
+        for defect in (dict(visible=False), dict(right_quad=None),
+                       dict(observation=dict(precise=False, parallax=.01))):
+            with self.subTest(defect=defect):
+                link = self.approach_gap(10)
+                seen = h.host.last_seen
+                packet = dict(via="yolo", stereo_only=False)
+                h.stopped(self.stereo(**packet), "recheck_once")
+                h.stopped(self.stereo(**packet, **defect))
+                self.assertIsNone(link.first_capture)
+                self.assertIsNone(link.control.lock)
+                self.assertEqual(h.host.last_seen, seen)
+                h.stopped(self.stereo(**packet), "recheck_once")
+                self.assertGreater(self.stereo(**packet)["v"][2], 0.)
+
+    def test_approach_in_flight_conflict_after_expiry_still_stops(self):
+        self.approach_gap(10)
+        cmd = self.stereo(via="yolo", stereo_only=False, lag=.4,
+                          observation=dict(center=[.2, 0., 8.]))
+        self.h.stopped(cmd, "lock_conflict")
+        self.assertEqual(self.h.host.stage, "HOLD")
+
+    def test_approach_old_auxiliary_cannot_refresh_identity_via_newer_coarse_range(self):
+        h = self.h
+        h.start()
+        for _ in range(9):
+            h.tick(reason="collect", center=None, normal=None, precise=False)
+        seen = h.host.last_seen
+        h.stopped(h.tick(None))
+        previous = h.older()
+        h.stopped(h.tick(None))
+        self.assertTrue(h.host.control.control.relocking)
+        h.stopped(h.tick("lost", auxiliary=(previous,)))
+        self.assertEqual((h.host.last_seen, h.host.last_identity), (seen, seen))
+        self.assertIsNone(h.host.control.control.relock_vote)
 
     def test_rejected_range_cannot_prepare_handoff(self):
         h = self.h

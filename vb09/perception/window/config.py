@@ -47,6 +47,11 @@ class WindowConfig:
     preview_rate_mps: float = .05
     preview_max_age_s: float = .20
 
+    # 仅限动态交接时的粗测距，以及已有精锁的身份复核。常规定窗不使用这些上限。
+    coarse_spread_m: float = .75
+    coarse_disp_px: float = .55
+    recheck_sigma_deg: float = 1.8
+
     def __post_init__(self):
         if type(self.unverified_frames) is not int or self.unverified_frames < 1:
             raise ValueError("unverified_frames 必须为正整数")
@@ -57,6 +62,10 @@ class WindowConfig:
         for name, value in vars(self).items():
             if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
                 raise ValueError("%s 必须为有限正数" % name)
+        if not .50 <= self.coarse_spread_m <= .75 or self.coarse_disp_px > .60:
+            raise ValueError("交接粗测距上限应为 0.50–0.75 m，视差预算不超过 0.60 px")
+        if self.recheck_sigma_deg > 1.8:
+            raise ValueError("原窗复核法向不确定度不能超过 1.8°")
         if self.reacquire_min_ncc > 1.:
             raise ValueError("reacquire_min_ncc 不得超过 1")
         if self.position_min_m > self.safety_min_m:

@@ -526,13 +526,27 @@ class WindowSession:
                     q, details = self.history.measure(
                         left, original, t, locked=self.locator.position.anchor is not None,
                         identified=self.stable_id is not None and self.boundary == "frame_outer")
+                    # 仅连续复核：_reidentify 刚验过稳定编号、唯一候选和实体边界。
+                    # 暂存、缺测后重建及未提供稳定编号时，不可更新投影参考。
+                    details["verified_track"] = can_find and not rec.misses
             except ValueError as exc:
                 if can_find and str(exc) == "clipped":
                     return self._miss(left, seq, t, "clipped")
                 raise
             if self.localize_only:
+                from .edge_review import review_crossbar
                 from .stereo import match_window
-                disparities = match_window(left, right, q, self.cfg, self.camera)
+                conflicts = set()
+                disparities = match_window(left, right, q, self.cfg, self.camera, conflicts=conflicts)
+                if (not conflicts and self.stable_id is not None and self.boundary == "frame_outer"
+                        and details["refined_edges"] >= 3):
+                    # 纯定位世界系 Z 向上。将重力方向变换到校正左目。
+                    down = -T_WC[2, :3] @ self.locator.R1.T
+                    review = review_crossbar(left, right, original, q, disparities, down, self.camera, self.cfg)
+                    if review is not None:
+                        q, disparities, diagnostics = review
+                        details.update(refined_edges=4, edge_review=diagnostics)
+                        self.history.previous = self.history.previous[0], q.copy()
             else:
                 q, details = original, dict(refined_edges=0)
                 disparities = _match(left, right, q, self.cfg)

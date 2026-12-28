@@ -19,6 +19,8 @@ class View:
     disp: np.ndarray     # 未采用的视差为 NaN
     corners: np.ndarray  # 单帧解，只用来初始化
     peer_y: np.ndarray = None  # 仅保存独立右图贴边测得的行坐标
+    peer_dx: np.ndarray = None  # 通过视差互检的右目交点，仅用于判断竖边深度梯度
+    bar_edges: tuple = None  # 仅离线引导。与这次曝光绑定的同棂方向复测，不写回 uv、disp。
 
 
 def _skew(x):
@@ -92,7 +94,19 @@ def _linearize(model, rotations, origins, obs, camera, sigma, common=None, uprig
     return r, j, residual, points
 
 
-def _solve(views, camera, cfg, *, stereo_review=False, upright=False):
+def _direction_sigmas(normal, rotation_cov, vertical):
+    """把世界系小转角协方差传播到法向的方位角和仰角。天顶处方位无定义。"""
+    up = np.eye(3)[vertical]
+    pitch = np.cross(normal, up)
+    horizontal = np.linalg.norm(pitch)
+    if horizontal < 1.e-6:
+        return 180., 180.
+    pitch /= horizontal
+    yaw = np.cross(pitch, normal) / horizontal
+    return tuple(float(np.degrees(np.sqrt(max(0., axis @ rotation_cov @ axis)))) for axis in (yaw, pitch))
+
+
+def _solve(views, camera, cfg, *, stereo_review=False, upright=False, vertical=1, sigma_scale=None):
     origins = np.array([v.origin for v in views])
     rotations = np.array([v.rotation for v in views])
     obs = np.array([np.column_stack((v.uv, v.disp)) for v in views])
@@ -113,6 +127,12 @@ def _solve(views, camera, cfg, *, stereo_review=False, upright=False):
                     sigma[i, :, 1] *= np.sqrt(.75)
         noise = sigma[:, :, :2]
         common = 1. - noise / np.hypot(noise, 2. * jitter[:, None, None])
+    if sigma_scale is not None:
+        # 离线复核可降低部分曝光的权重。不能由此提高权重或跳过原始残差门限。
+        factor = np.asarray(sigma_scale, dtype=float)
+        if factor.shape != (len(views),) or not np.isfinite(factor).all() or np.min(factor) < 1.:
+            raise ValueError("invalid_sigma_scale")
+        sigma = sigma * factor[:, None, None]
     model = _initial(views)
     for _ in range(24):
         r, j, _, _ = _linearize(model, rotations, origins, obs, camera, sigma, common, upright)
@@ -138,6 +158,7 @@ def _solve(views, camera, cfg, *, stereo_review=False, upright=False):
     tilt_cov = axes[:, :2].T @ cov[3:6, 3:6] @ axes[:, :2]
     center_sigma = np.sqrt(np.linalg.eigvalsh(cov[:3, :3])[-1])
     angle_sigma = np.degrees(np.sqrt(np.linalg.eigvalsh(tilt_cov)[-1]))
+    yaw_sigma, pitch_sigma = _direction_sigmas(normal, cov[3:6, 3:6], vertical)
     pixel = np.linalg.norm(error[:, :, :2], axis=2)
     disp = np.abs(error[:, :, 2])
     if not np.isfinite([*center, *normal, *half, center_sigma, angle_sigma, parallax]).all():
@@ -157,7 +178,31 @@ def _solve(views, camera, cfg, *, stereo_review=False, upright=False):
                 frames=len(views), span_s=views[-1].stamp - views[0].stamp, parallax_deg=float(parallax),
                 projected_quad_px=(obs[-1, :, :2] + error[-1, :, :2]).tolist(),
                 reprojection_p95_px=reprojection_p95, disparity_p95_px=disparity_p95,
-                center_sigma_m=float(center_sigma), normal_sigma_deg=float(angle_sigma))
+                center_sigma_m=float(center_sigma), normal_sigma_deg=float(angle_sigma),
+                yaw_sigma_deg=yaw_sigma, pitch_sigma_deg=pitch_sigma)
+
+
+def _normal_check(views, camera, fit, cfg):
+    """比较同一水平边两端的视差差值。逐曝光等权，避免缺角或重复计票。"""
+    points = np.asarray(fit["corners_world_m"])
+    pairs = []
+    for v in views:
+        depths = (points - v.origin) @ v.rotation[:, 2]
+        model = camera[2] * camera[5] / depths
+        edges = [(v.disp[j] - v.disp[i], model[j] - model[i])
+                 for i, j in ((0, 1), (3, 2)) if np.isfinite(v.disp[[i, j]]).all()]
+        if edges:
+            pairs.append(np.mean(edges, axis=0))
+    if not pairs:
+        return dict(frames=0, opposed_frames=0, conflict=False)
+    measured, expected = np.asarray(pairs).T
+    opposed = int(np.count_nonzero(measured * expected < 0.))
+    # 连续反号且典型偏差超过两个角作差的噪声尺度才报警。没有报警不代表方向已验证。
+    conflict = (opposed == len(pairs) and opposed >= cfg.min_hits
+                and np.median(np.abs(measured - expected)) > np.sqrt(2.) * cfg.disparity_sigma_px)
+    return dict(frames=len(pairs), opposed_frames=opposed, conflict=bool(conflict),
+                measured_gradient_px=float(np.median(measured)),
+                predicted_gradient_px=float(np.median(expected)))
 
 
 class WindowPosition:
@@ -166,14 +211,81 @@ class WindowPosition:
     def __init__(self, cfg):
         self.cfg = cfg
         self.views = deque(maxlen=cfg.fit_frames)
-        self.anchor = None
+        self.reset()
 
     def reset(self):
         self.views.clear()
-        self.anchor = None
+        self.anchor = self._projection = None
+        self._previous_error = None
+        self._normal_conflict = False
+
+    @staticmethod
+    def _reference(fit, stamp):
+        keys = ("center_world_m", "normal_world", "corners_world_m", "width_m", "height_m")
+        return dict({k: deepcopy(fit[k]) for k in keys}, t_cap=stamp)
+
+    def _project(self, camera, view, reference, check):
+        _, _, f, cx, cy, baseline = camera
+        xyz = (np.asarray(reference["corners_world_m"]) - view.origin) @ view.rotation
+        distance = float((view.origin - reference["center_world_m"]) @ reference["normal_world"])
+        if np.min(xyz[:, 2]) <= 0 or distance < self.cfg.position_min_m - 1e-9:
+            check["failed"] = "distance"
+            raise ValueError("anchor_changed")
+        uv = xyz[:, :2] * (f / xyz[:, 2:]) + [cx, cy]
+        disparity = float(np.nanmax(np.abs(f * baseline / xyz[:, 2] - view.disp)))
+        return uv, disparity, distance
+
+    def _check_projection(self, camera, view, fit, measured, check):
+        """仅更新复核用的投影参考。首锚仍约束几何、视差和投影累计变化。"""
+        cfg = self.cfg
+        first = self._project(camera, view, self.anchor, check)
+        active = first if self._projection is self.anchor else self._project(camera, view, self._projection, check)
+        error = active[0] - view.uv
+        pixels = np.linalg.norm(error, axis=1)
+        initial = np.linalg.norm(first[0] - view.uv, axis=1)
+        disparity = max(active[1], first[1])
+        check.update(corner_errors_px=initial.tolist(), max_disp_error_px=disparity,
+                     projection_errors_px=pixels.tolist(), projection_t_cap=self._projection["t_cap"],
+                     projection_reanchored=False)
+        if disparity > cfg.max_disp_residual_px:
+            check["failed"] = "disparity"
+            raise ValueError("anchor_changed")
+        limit = cfg.max_reprojection_px
+        if (np.linalg.norm(first[0] - active[0], axis=1).max() > limit
+                or np.count_nonzero((initial > limit) | (pixels > limit)) > 1):
+            check["failed"] = "projection"
+            raise ValueError("anchor_changed")
+        if pixels.max() > limit:
+            # 只接受上一帧已有的同一个角缓慢越界。四边需重新实测，
+            # 超限角的视差不能缺失，重拟合仍须通过原始整帧门限。
+            i = int(pixels.argmax())
+            previous = self._previous_error
+            budget = min(cfg.corner_sigma_px, limit / 4.)
+            past = self.views[-1]
+            if (not measured or previous is None or not np.isfinite(view.disp[i])
+                    or view.stamp - past.stamp > cfg.unverified_s + 1e-9
+                    or np.linalg.norm(error[i] - previous[i]) > budget
+                    or np.linalg.norm(first[0] - fit["projected_quad_px"], axis=1).max() > limit):
+                check["failed"] = "projection"
+                raise ValueError("anchor_changed")
+            # 同一张图只加入联合拟合一次。新参考还须能解释上一张独立曝光。
+            uv, d, _ = self._project(camera, past, fit, check)
+            if np.linalg.norm(uv - past.uv, axis=1).max() > limit or d > cfg.max_disp_residual_px:
+                check["failed"] = "projection" if d <= cfg.max_disp_residual_px else "disparity"
+                raise ValueError("anchor_changed")
+            self._projection = self._reference(fit, view.stamp)
+            error = np.asarray(fit["projected_quad_px"]) - view.uv
+            check.update(projection_reanchored=True, new_projection_errors_px=np.linalg.norm(error, axis=1).tolist())
+        # 投影已更新，首锚超限角若缺证据，只维持跟踪，不为下一次更新背书。
+        check["projection_limited"] = bool(np.any(initial > limit) and
+                                           (not measured or not np.isfinite(view.disp[initial > limit]).all()))
+        self._previous_error = error if measured and not check["projection_limited"] else None
+        return min(first[2], active[2])
 
     def add(self, camera, candidate, rotation, origin, stamp, single):
         cfg = self.cfg
+        if not np.isfinite(stamp) or (self.views and not 0. < stamp - self.views[-1].stamp <= cfg.lost_timeout):
+            raise ValueError("stale")
         uv = np.asarray(candidate["quad"], float).copy()
         disp = np.full(4, np.nan)
         for i in single["inlier_indices"]:
@@ -181,10 +293,12 @@ class WindowPosition:
         corners = np.asarray(single["corners_rect_m"]) @ rotation.T + origin
         # 保留间隔足够的关键帧和当前帧。高帧率时，不能让固定长度队列永远凑不够时间跨度。
         spacing = cfg.min_fit_span_s / (cfg.min_hits - 1)
-        if len(self.views) > 1 and self.views[-1].stamp - self.views[-2].stamp + 1e-9 < spacing:
-            self.views.pop()
-        self.views.append(View(stamp, origin.copy(), rotation.copy(), uv, disp, corners))
-        fit = _solve(self.views, camera, cfg)
+        views = self.views.copy()
+        if len(views) > 1 and views[-1].stamp - views[-2].stamp + 1e-9 < spacing:
+            views.pop()
+        views.append(View(stamp, origin.copy(), rotation.copy(), uv, disp, corners))
+        # 纯定位的世界系 Z 向上。离线引导转换后用 Y 向下。
+        fit = _solve(views, camera, cfg, vertical=2)
         if fit["plane_distance_m"] < cfg.position_min_m - 1e-9:
             raise ValueError("below_position_min")
         if fit["frames"] < cfg.min_hits or fit["span_s"] + 1e-9 < cfg.min_fit_span_s:
@@ -208,28 +322,19 @@ class WindowPosition:
             if delta > cfg.max_anchor_shift_m or dot < np.cos(np.radians(cfg.max_anchor_angle_deg)):
                 check["failed"] = "pose"
                 raise ValueError("anchor_changed")
-            # 始终用本次左右目验证首个固定矩形。相机停下后不再需要重复制造视差。
-            _, _, f, cx, cy, baseline = camera
-            xyz = (np.asarray(a["corners_world_m"]) - origin) @ rotation
-            anchor_distance = float((origin - a["center_world_m"]) @ a["normal_world"])
-            nearest = min(nearest, anchor_distance)
-            if np.min(xyz[:, 2]) <= 0 or anchor_distance < cfg.position_min_m - 1e-9:
-                check["failed"] = "distance"
-                raise ValueError("anchor_changed")
-            projected = xyz[:, :2] * (f / xyz[:, 2:]) + [cx, cy]
-            pixels = np.linalg.norm(projected - uv, axis=1)
-            anchor_disp = np.nanmax(np.abs(f * baseline / xyz[:, 2] - disp))
-            check.update(corner_errors_px=pixels.tolist(), max_disp_error_px=float(anchor_disp))
-            if pixels.max() > cfg.max_reprojection_px or anchor_disp > cfg.max_disp_residual_px:
-                check["failed"] = "projection" if pixels.max() > cfg.max_reprojection_px else "disparity"
-                raise ValueError("anchor_changed")
+            measured = (reason == "ready" and candidate.get("verified_track") is True
+                        and candidate.get("refined_edges") == 4)
+            nearest = min(nearest, self._check_projection(camera, views[-1], fit, measured, check))
             if reason in ("ready", "low_parallax"):
                 reason = "reconfirmed"
         if reason == "ready" and self.anchor is None:
-            keys = ("center_world_m", "normal_world", "corners_world_m", "width_m", "height_m")
-            self.anchor = {k: deepcopy(fit[k]) for k in keys}
-            self.anchor["t_cap"] = stamp
+            self.anchor = self._reference(fit, stamp)
+            self._projection = self.anchor
+        self.views = views
         ready = reason in ("ready", "reconfirmed")
+        normal_check = _normal_check(views, camera, fit, cfg)
+        if ready and normal_check["conflict"]:
+            self._normal_conflict = True
         relative = _relative(self.anchor, rotation, origin, single) if ready else None
         # 右图的完整留白只在四角都有实测视差时报告。
         def margin(q):
@@ -237,6 +342,8 @@ class WindowPosition:
         right = uv.copy()
         right[:, 0] -= disp
         return dict(fit, ready=ready, reason=reason, t_cap=stamp, relative=relative,
+                    normal_check=normal_check, normal_conflict=self._normal_conflict,
+                    projection_limited=single.get("anchor_check", {}).get("projection_limited", False),
                     left_margin_px=margin(uv),
                     right_margin_px=margin(right) if np.isfinite(disp).all() else None,
                     min_distance_m=nearest, below_safety_min=nearest < cfg.safety_min_m - 1e-9,
@@ -273,6 +380,7 @@ class RelativePreview:
     def update(self, position, diagnostics):
         age = diagnostics.get("result_age_ms")
         if (not position or not position["ready"] or position["below_safety_min"]
+                or position.get("normal_conflict") or position.get("projection_limited")
                 or diagnostics.get("height_valid") is not True or diagnostics.get("odom_delta_m") is None
                 or age is None or not 0 <= age <= self.cfg.preview_max_age_s * 1000):
             self.reset()

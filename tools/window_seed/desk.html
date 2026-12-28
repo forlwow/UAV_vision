@@ -96,6 +96,8 @@ dd {text-align:right;margin:0;overflow-wrap:anywhere}
         <dt>缺测帧 / 间隔</dt><dd id="missed">—</dd>
         <dt>固定窗心 (m)</dt><dd id="anchorCenter">—</dd>
         <dt>固定单位法向</dt><dd id="anchorNormal">—</dd>
+        <dt>左右视差趋势</dt><dd id="normalCheck">—</dd>
+        <dt>四角投影复核</dt><dd id="projectionCheck">—</dd>
         <dt>宽 × 高 (m)</dt><dd id="dimensions">—</dd>
         <dt>联合帧数 / 跨度</dt><dd id="fitSpan">—</dd>
         <dt>视线夹角 / 首次门限</dt><dd id="parallax">—</dd>
@@ -328,7 +330,13 @@ dd {text-align:right;margin:0;overflow-wrap:anywhere}
     put('health',height+' / '+fmt(time?.odom_delta_m));
     put('preview',vec(fit?.preview_offset_world_m?.map(x => x*100)));
     put('anchorCenter',vec(fit?.anchor?.center_world_m));
-    put('anchorNormal',vec(fit?.anchor?.normal_world));
+    put('anchorNormal',fit?.normal_conflict ? '方向冲突，法向不可用' : vec(fit?.anchor?.normal_world));
+    const gradient = fit?.normal_check;
+    put('normalCheck',fit?.normal_conflict ? '实测与拟合持续反向，重新选窗复核' :
+      gradient?.frames ? gradient.opposed_frames+' / '+gradient.frames+' 帧反向' : null);
+    put('projectionCheck',!check ? null : check.failed ? '未通过' : check.projection_limited ?
+      '首锚超限角缺少证据，仅跟踪' : check.projection_reanchored ?
+      '已更新投影，原窗位不变' : '投影一致');
     put('dimensions',fit ? fit.width_m.toFixed(2)+' × '+fit.height_m.toFixed(2) : null);
     put('fitSpan',fit ? fit.frames+' 帧 / '+fit.span_s.toFixed(2)+' s' : null);
     const limits = state.limits;

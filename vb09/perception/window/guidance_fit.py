@@ -19,14 +19,17 @@ def slant_gap_deg(cam, normal, angle):
     return abs((a - angle + 180.) % 360. - 180.)
 
 
-def _short_upright(views, camera, cfg):
-    """短竖边矩形俯仰难估。左右竖边投影须与世界重力一致才尝试竖直候选。"""
+def _upright_edges(views, camera, cfg, peer, *, short_only=False):
+    """检查历史左图和当前两目竖边与重力的投影，竖直拟合仅应用于短窗。"""
     uv = np.array([v.uv for v in views])
     size = np.ptp(uv, axis=1)
-    if np.median(size[:, 1] / size[:, 0]) >= .8:
+    if short_only and np.median(size[:, 1] / size[:, 0]) >= .8:
         return False
     _, _, f, cx, cy, _ = camera
     down = np.array([v.rotation[1, :] for v in views])
+    # 校正双目的旋转相同。视差允许一个角离群，但不能据此忽略右目竖边的反证。
+    uv = np.concatenate((uv, np.asarray(peer, float)[None]))
+    down = np.concatenate((down, down[-1:]))
     sides = uv[:, [3, 2]] - uv[:, :2]
     mid = uv[:, :2] + .5 * sides - [cx, cy]
     along = f * down[:, None, :2] - mid * down[:, None, 2:]
@@ -35,7 +38,21 @@ def _short_upright(views, camera, cfg):
     if np.any(length < .2 * f) or np.min((along * sides).sum(axis=2)) <= 0.:
         return False
     off = np.abs(sides[:, :, 0] * along[:, :, 1] - sides[:, :, 1] * along[:, :, 0]) / length
-    return max(float(np.percentile(off, 95)), float(off[-1].max())) <= min(2.5, cfg.max_reprojection_px)
+    return max(float(np.percentile(off[:-1], 95)), float(off[-2:].max())) <= min(2.5, cfg.max_reprojection_px)
+
+
+def _identity_edges(current, peer, camera, cfg):
+    """只核对当前双目的实测边。不能把弱法向用于改写平面。"""
+    right = np.asarray(peer, float)
+    if right.shape != (4, 2) or not np.isfinite(right).all():
+        return False
+    dx, dy = (current.uv - right).T
+    # 身份核验要求左右两条竖边各有严格支持。其余角仍受宿主整帧双目互检，
+    # 不用角点交点与灰度匹配的差值替代多帧拟合自身的视差残差。
+    good = np.abs(current.disp - dx) <= min(.8, cfg.max_disp_residual_px)
+    return (np.max(abs(dy)) <= min(1., cfg.max_y_px) and np.min(dx) >= cfg.min_disp_px
+            and np.any(good[[0, 3]]) and np.any(good[[1, 2]])
+            and _upright_edges([current], camera, cfg, right))
 
 
 def _check_peer(last, peer, cfg):
@@ -51,7 +68,49 @@ def _check_peer(last, peer, cfg):
     # 同一个角既要通过实测视差互检，也要支持最终右目复核。
     agree = np.abs(last.disp - dx) <= min(.8, cfg.max_disp_residual_px)
     last.peer_y = np.where(agree, peer[:, 1], np.nan)
-    return np.where(agree, dx, np.nan)
+    last.peer_dx = np.where(agree, dx, np.nan)
+    return last.peer_dx
+
+
+def _gravity_guide(views, camera, cfg, slant, free, upright):
+    """弱俯仰时比较双目的上下角视差梯度。只为粗引导选择方向，绝不提高置信度。"""
+    last = views[-1]
+    normal = np.asarray(free["normal_world"])
+    center = np.asarray(free["center_world_m"])
+    if (free["normal_sigma_deg"] <= cfg.recheck_sigma_deg or abs(normal[1]) > .35
+            or slant_gap_deg((center-last.origin) @ last.rotation, normal @ last.rotation, slant) > 4.):
+        return False
+    # 只允许俯仰分量偏弱，不能由先验替换本来的水平方向。
+    a, b = (np.asarray(fit["normal_world"])[[0, 2]] for fit in (free, upright))
+    if a @ b < np.cos(np.radians(min(3., cfg.max_anchor_angle_deg))) * np.linalg.norm(a)*np.linalg.norm(b):
+        return False
+    paired = [v for v in views if v.peer_dx is not None]
+    # 少量上下角的亚像素误差足以让真正的倾斜窗看似竖直。这个额外的
+    # 粗引导分支至少需要 12 次配对观测，短历史仍保留原自由解。
+    if len(paired) < max(12, cfg.min_hits) or paired[-1].stamp - paired[0].stamp + 1.e-9 < cfg.min_fit_span_s:
+        return False
+    # 先按曝光位姿投影两种假设。相机仰俯时，真竖直的窗框上下角也会有视差差值。
+    def gradient(d):
+        return d[..., [3, 2]] - d[..., :2]
+
+    def predicted(fit):
+        xyz = np.asarray(fit["corners_world_m"])
+        z = np.array([(xyz - v.origin) @ v.rotation[:, 2] for v in paired])
+        return gradient(camera[2]*camera[5]/z)
+
+    measured = gradient(np.array([[v.disp, v.peer_dx] for v in paired]))
+    usable = np.isfinite(measured).all(axis=1)
+    if not usable.any(axis=1).all() or not usable.any(axis=0).all():
+        return False
+    # 两根竖边共用俯仰分量，逐拍先合并有符号残差，再由灰度和右目交点分别投票。
+    # 任一来源持续支持真倾斜时保留自由解。
+    def error(fit):
+        residual = measured - predicted(fit)[:, None]
+        return abs(np.nanmean(np.where(usable[:, None], residual, np.nan), axis=2))
+
+    gain = error(free) - error(upright)
+    # 一路无分辨力时，另一路偶然支持竖直不足以推翻自由解。
+    return np.min(np.mean(gain > 0., axis=0)) >= 2./3.
 
 
 def _stereo_review(views, camera, cfg, slant, dx, upright):
@@ -118,7 +177,7 @@ def _review_translation(views, camera, cfg, review, slant_deg):
                   correction_m=float(np.linalg.norm(delta, axis=1).max()))
     fit = _solve(corrected, camera, cfg)
     # 不能靠修正增大视差角、缩小不确定度或越过观测下限。
-    for key in ("center_sigma_m", "normal_sigma_deg"):
+    for key in ("center_sigma_m", "normal_sigma_deg", "yaw_sigma_deg", "pitch_sigma_deg"):
         fit[key] = max(raw[key], fit[key])
     fit["parallax_deg"] = min(raw["parallax_deg"], fit["parallax_deg"])
     actual = float((views[-1].origin - fit["center_world_m"]) @ fit["normal_world"])
@@ -208,7 +267,7 @@ class GuidanceFit:
         views = [v for v in views if stamp - v.stamp <= 3. * cfg.lost_timeout]
         while len(views) >= cfg.min_hits:
             peer_ok = review_slant_deg is not None and peer_dx is not None
-            upright = peer_ok and _short_upright(views, self.camera, cfg)
+            upright = peer_ok and _upright_edges(views, self.camera, cfg, review_peer, short_only=True)
             try:
                 try:
                     fit = _solve(views, self.camera, cfg)
@@ -225,7 +284,8 @@ class GuidanceFit:
                             views, self.camera, cfg, review_slant_deg, peer_dx, False)
                 # 短窗的投影竖边即使在窗面倾斜时仍可接近竖直。先求自由解，
                 # 竖直先验只能提高精度，不能把显著倾斜的窗面强行拉直。
-                if upright and fit["normal_sigma_deg"] > cfg.max_normal_sigma_deg:
+                if (upright and fit["normal_sigma_deg"] > cfg.max_normal_sigma_deg
+                        and fit["plane_distance_m"] > cfg.safety_min_m):
                     try:
                         alternate, review = _stereo_review(
                             views, self.camera, cfg, review_slant_deg, peer_dx, True)
@@ -233,9 +293,24 @@ class GuidanceFit:
                         pass
                     else:
                         alignment = np.dot(fit["normal_world"], alternate["normal_world"])
-                        if (alignment >= np.cos(np.radians(3.))
+                        shift = np.linalg.norm(np.subtract(fit["center_world_m"], alternate["center_world_m"]))
+                        if (shift <= min(cfg.max_center_sigma_m, cfg.max_anchor_shift_m)
                                 and alternate["normal_sigma_deg"] < fit["normal_sigma_deg"]):
-                            fit, self.pose_review = alternate, review
+                            angle = float(np.degrees(np.arccos(np.clip(alignment, -1., 1.))))
+                            review.update(free_angle_deg=angle, free_shift_m=float(shift))
+                            if angle <= min(3., cfg.max_anchor_angle_deg):
+                                fit, self.pose_review = alternate, review
+                            elif (angle <= min(15., 4. * fit["normal_sigma_deg"])
+                                  and _gravity_guide(views, self.camera, cfg, review_slant_deg, fit, alternate)):
+                                # 自由解未达到身份复核要求，不能借助软约束或外沿升级为精锁。
+                                review.update(mode="gravity_guide", free_normal=(_DOWN @ fit["normal_world"]).tolist(),
+                                              free_center=(_DOWN @ fit["center_world_m"]).tolist(),
+                                              free_sigma_deg=fit["normal_sigma_deg"])
+                                for key in ("normal_sigma_deg", "yaw_sigma_deg", "pitch_sigma_deg"):
+                                    alternate[key] = max(fit[key], alternate[key])
+                                alternate["center_sigma_m"] = max(fit["center_sigma_m"], alternate["center_sigma_m"])
+                                alternate["parallax_deg"] = min(fit["parallax_deg"], alternate["parallax_deg"])
+                                fit, self.pose_review = alternate, review
             except (ValueError, np.linalg.LinAlgError):
                 rejected = views.pop(self._worst_view(views))
                 if rejected is current:
@@ -246,14 +321,23 @@ class GuidanceFit:
                 raise ValueError("below_position_min")
             self.views = views
             sd, sa = fit["center_sigma_m"], fit["normal_sigma_deg"]
-            return dict(center=(_DOWN @ fit["center_world_m"]).tolist(),
-                        normal=(_DOWN @ fit["normal_world"]).tolist(),
-                        corners_world_m=(np.asarray(fit["corners_world_m"]) @ _DOWN).tolist(),
-                        hits=fit["frames"], parallax=fit["parallax_deg"],
-                        sigma_d=sd, sigma_a=sa,
-                        precise=(fit["span_s"] + 1.e-9 >= cfg.min_fit_span_s
-                                 and fit["parallax_deg"] >= cfg.min_parallax_deg
-                                 and sd <= cfg.max_center_sigma_m
-                                 and sa <= cfg.max_normal_sigma_deg))
+            supported = (fit["span_s"] + 1.e-9 >= cfg.min_fit_span_s
+                         and fit["parallax_deg"] >= cfg.min_parallax_deg
+                         and sd <= cfg.max_center_sigma_m)
+            out = dict(center=(_DOWN @ fit["center_world_m"]).tolist(),
+                       normal=(_DOWN @ fit["normal_world"]).tolist(),
+                       corners_world_m=(np.asarray(fit["corners_world_m"]) @ _DOWN).tolist(),
+                       hits=fit["frames"], parallax=fit["parallax_deg"],
+                       sigma_d=sd, sigma_a=sa, sigma_yaw=fit["yaw_sigma_deg"], sigma_pitch=fit["pitch_sigma_deg"],
+                       precise=supported and sa <= cfg.max_normal_sigma_deg)
+            if self.pose_review and self.pose_review.get("mode") == "gravity_guide":
+                out["coarse_only"] = True
+                # 仅额外否决。保留世界系平面，在控制端按最新位姿重新检查刹停余量。
+                out["guard_plane"] = [self.pose_review["free_center"], self.pose_review["free_normal"]]
+            if (supported and cfg.max_normal_sigma_deg < sa <= cfg.recheck_sigma_deg
+                    and _identity_edges(current, review_peer, self.camera, cfg)):
+                # 只能由控制端校验已有锁。不得用它首次定窗、更新法向或确认到位。
+                out["recheck_eligible"] = True
+            return out
         self.views = views
         return dict(hits=len(views), precise=False)

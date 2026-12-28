@@ -2,6 +2,7 @@
 import numpy as np
 
 from .plugin import _match
+from .pane_edges import measure_edges, review_rim
 from .tracker import _check_quad, _patches
 
 
@@ -89,7 +90,8 @@ def _track(old, q, gray, guess, cfg, allow_retry=False):
     return _corners(gray, retry) if retry is not None else None
 
 
-def follow_pane(previous, gray, left, right, projected, camera, cfg, allow_retry=False, diagnostics=None):
+def follow_pane(previous, gray, left, right, projected, camera, cfg, allow_retry=False, diagnostics=None,
+                edge_prior=None):
     """需有上一帧实测角、当前四边、右目对应及一致性验证，不使用预测点充数。"""
     import cv2
     old, q = previous
@@ -100,6 +102,9 @@ def follow_pane(previous, gray, left, right, projected, camera, cfg, allow_retry
         if uv is None:
             return None
         _check_quad(uv, gray.shape, cfg.min_edge_px)
+        if diagnostics is not None:
+            # 只保留当拍左图实测的四线交点。右图后续失败时可独立复核，不能直接交出。
+            diagnostics["tracked_quad"] = uv
         d = np.asarray(_match(left, right, uv, cfg), float)
         if np.isfinite(d).sum() < 3:
             return None
@@ -144,11 +149,54 @@ def follow_pane(previous, gray, left, right, projected, camera, cfg, allow_retry
                 return None
             found, disputed = fallback
             d[disputed] = np.nan
+        support, revised = measure_edges(gray, other, uv, found, d, cfg,
+                                         edge_prior if fallback is None else None)
+        if revised is not None:
+            _check_quad(revised, gray.shape, cfg.min_edge_px)
+            found = revised
     except (ValueError, np.linalg.LinAlgError):
         return None
+    return _measurement(uv, found, d, camera, support, revised is not None,
+                        disputed if fallback is not None else None)
+
+
+def _measurement(uv, found, d, camera, support, recovered, disputed):
     result = dict(box=np.r_[uv.min(0), uv.max(0)].tolist(), raw_quad=uv.tolist(),
                   right_quad=found.tolist(), track=None, corner_source="stereo_lines",
-                  stereo_depth_m=float(camera[2]*camera[-1]/np.nanmedian(d)), followed_edges=True)
-    if fallback is not None:
+                  stereo_depth_m=float(camera[2]*camera[-1]/np.nanmedian(d)), followed_edges=True,
+                  edge_confidence=abs(support).tolist(), edge_polarity=np.sign(support).tolist())
+    if recovered:
+        result["edge_recovered"] = True
+    if disputed is not None:
         result["disputed_index"] = disputed
     return result
+
+
+def recover_rim(gray, left, right, uv, reference, depth, prior, camera, cfg):
+    """到位后跟边失去右目互检时，沿同一圈实测左边复查，避免重新选中窗棂另一侧。"""
+    import cv2
+    from .stereo import match_window
+    # 长期精锁只作否决。小幅共同平移可来自曝光位姿误差，换一条边的形变不能被抵消。
+    shift = uv-reference
+    common = shift.mean(0)
+    if (not np.isfinite(prior).all() or np.min(abs(prior)) < .70
+            or np.linalg.norm(common) > min(9., .06*np.min(np.ptp(reference, axis=0)))
+            or np.max(np.linalg.norm(shift-common, axis=1)) > cfg.max_reprojection_px):
+        return None
+    conflicts = set()
+    d = np.asarray(match_window(left, right, uv, cfg, camera, conflicts=conflicts), float)
+    expected = camera[2]*camera[-1]/depth
+    if (len(conflicts) > 1 or np.isfinite(d).sum() < 3
+            or np.nanmax(abs(d-expected)) > cfg.max_disp_residual_px):
+        return None
+    other = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
+    # 只用当前图的视差给出搜索带。四条右边都要独立拟合，不能平移复制左角。
+    peer = _corners(other, uv-[np.nanmedian(d), 0.])
+    if peer is None:
+        return None
+    measured = review_rim(gray, other, uv, peer, d, expected, prior, cfg)
+    if measured is None:
+        return None
+    found, support = measured
+    _check_quad(found, gray.shape, cfg.min_edge_px)
+    return _measurement(uv, found, d, camera, support, True, next(iter(conflicts), None))

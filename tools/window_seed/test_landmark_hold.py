@@ -172,7 +172,8 @@ class LandmarkHoldTest(unittest.TestCase):
                              preview_ambiguous=preview and marked)
 
     def expired_lock(self, **changes):
-        h = self.setup_trial()
+        # 在旧档案的 3 秒边界注入两次独立曝光。
+        h = self.setup_trial(hover_recovery_s=3.)
         h.stopped(h.tick("ambiguous"))
         for _ in range(12):
             h.stopped(h.tick(None))

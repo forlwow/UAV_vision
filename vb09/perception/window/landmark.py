@@ -96,7 +96,8 @@ class WindowLandmark:
 
     @property
     def _horizon(self):
-        return self.settings.hover_recovery_s if self.fixed is not None else _LOCK_MAX_AGE_S
+        # 放宽原地等待不等于旧四角仍可信。三秒后只接受新实测重新建锁。
+        return min(3., self.settings.hover_recovery_s) if self.fixed is not None else _LOCK_MAX_AGE_S
 
     @property
     def corners_world(self):
@@ -158,6 +159,7 @@ class WindowLandmark:
                     or stamp is None or stamp <= self._weak_t or not 0. <= now - stamp <= self.settings.max_age_s + 1.e-9
                     or self.reference is not None and stamp <= self.reference[0]
                     or frame.get("via") != "yolo" or frame.get("weak_ambiguity") or frame.get("stereo_only")
+                    or frame.get("partial_review") or obs.get("identity_only") or obs.get("coarse_only")
                     or frame.get("fit_reason") != "fit" or frame.get("raw_quad") is None
                     or obs.get("seen") is not True or obs.get("pose_ok") is not True or obs.get("reset")
                     or (obs.get("world_id"), obs.get("reset_id")) != self._origin

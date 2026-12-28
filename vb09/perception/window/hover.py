@@ -25,6 +25,9 @@ def landmark_hold(landmark, pose, guidance):
     right = _axes(_yaw(-normal))[1]
     axes = np.array([right, np.cross(right, normal)])
     errors = axes @ delta
+    # 停靠目标与窗心同高。用法向倾角投影整个前向距离会在缺图时制造假高差。
+    # 只用世界竖直误差决定是否修高，速度仍投在玻璃切平面上。
+    errors[1] = delta[1]
     if np.max(abs(errors)) > .15 or np.max(abs(errors)) <= cfg.hover_offset_m:
         return None
     desired = np.where(abs(errors) > cfg.hover_offset_m, errors, 0.) @ axes

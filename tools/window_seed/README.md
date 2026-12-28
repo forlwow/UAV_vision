@@ -2,9 +2,13 @@
 
 ## 第一人称选窗和 4 m 抵近
 
-[连排窗验证结果](../../docs/validation/2026-12-27-window-tracking.md) · [选窗、双目补角与复核规则](APPROACH.md#单格关联和恢复)
+[按距离停车等图](APPROACH.md#按距离停车等图) · [最新九组验收](../../docs/validation/2026-12-28-window-adaptive.md) · [前轮大窗对照](../../docs/validation/2026-12-28-window-active.md) · [选窗、双目补角与复核规则](APPROACH.md#单格关联和恢复)
 
-只有检测窗口可以选窗。点击时优先使用巡检组单格四角，缺角时尝试左右图分别找边。无插件编号的当帧实测格会显示 `CV`，只点到检测框时提示“暂选”。两者都必须等就绪，再到终端按 K 确认。网页可分别调整确认等待时限、单帧有效期、身份丢失时限。延长确认等待不会允许过期包启动运动。
+以一格大窗为目标时，在第一人称窗口点玻璃内部，避开横档和上下分格线。选到上方气窗时按 C 重选。系统不会根据尺寸自行切到下方另一格。按 K 交接后若出现「远距短侧移补充视角」，这里只在收集视角，尚未精锁。导出的 `geometry.jsonl` 用 `source_seq` 回查实际消费的图像，`evidence.source_far_baseline` 标出远距粗解，`edge_confidence` 依次记录上、右、下、左四边的支持度。
+
+本轮使用[巡检组 glass_window](https://github.com/Van1145141919810/MiniCPM-V-Van/tree/e9c1da1778b4cc748018655c3409c1f577bc9218/glass_window)。把 `inspection.py`、`quad_extract.py` 和 `onnx_detect.py` 放在同一目录，插件入口指向该版本的 `inspection.py`。本轮对照设置 `GLASS_ENGINE=torch`、`GLASS_OVERLAP=1` 和 `GLASS_WEIGHT=/实际路径/yolo26_dsE1280.pt`，插件和权重独立存放。已在运行的插件进程需要重启才能切换版本。
+
+只有检测窗口可以选窗。点击时优先使用巡检组单格四角，缺角时尝试左右图分别找边。无插件编号的当帧实测格会显示 `CV`，只点到检测框时提示“暂选”。两者都必须等就绪，再到终端按 K 确认。网页可分别调整确认等待时限、单帧有效期、身份丢失时限。新档案按 K 后最多等 4 s，远、中、近距同格等待默认 3、2、1.5 s，到位复核默认 5 s。单帧仍须在 0.45 s 内到达。明确冲突可以提前停车，旧档案中已设置的时限按原值生效。
 
 从 **UAV_vision 仓库根目录** 运行本节命令。仅限本机，窗户入口强制使用 `--mode 1 --dry-run`。需要 NumPy、有桌面显示支持的 OpenCV、巡检组交付的可信 Python 插件及其本地依赖和权重。建议安装 Pillow 和微软雅黑或 Noto Sans CJK，没有中文字体时检测窗口使用英文。无需 ROS，未注册实飞目标。详见[交接流程](APPROACH.md#巡逻到-4-m-的离线流程)和[验收记录](../../docs/validation/2026-12-26-window-fpv.md)。
 
@@ -115,7 +119,14 @@ python run_session.py --dry-run --localize-only --manifest clip.json --window-st
 - 每次输入可保存一行完整状态。用 `task_id, attempt_id, track_key, capture_seq, t_cap` 关联任务、目标和采集帧。`seq` 是画面编号，选窗冻结期间可与采集帧不同。`geometry.position` 为当前联合解，`reason` 说明状态。只在 `stage=POSITIONED` 且 `position.ready=true` 时读取 `position.anchor`。单帧有解或 `geometry.consistent` 均不代表已定窗。
 - `position.anchor` 含首次固定的 `center_world_m, normal_world, corners_world_m, width_m, height_m, t_cap`。同名实时值在 `position` 下。`plane_distance_m` 是当前左目光心到窗面的垂距，`range_m` 是到窗心的直线距离。`parallax_deg` 衡量光心移动带来的视角变化，`reprojection_p95_px` 和 `disparity_p95_px` 说明像素拟合质量。
 - `candidates[0].polygon` 保留插件原始四角，`quad` 是实际送入几何模块的当帧四角。稳定编号的 `frame_outer` 如需复测，`corner_source=flow_edges` 表示双向光流引导，`feature_edges` 表示邻域角点引导。两者都要求当前图像独立测得四条边，记录最大修正 `corner_max_correction_px`。`temporal=true` 表示使用了帧间信息，另报 `flow_max_fb_px, flow_max_offset_px, flow_min_ncc`。其中光流引导的 offset 相对搜索初值，不能当成对原始检测的修正量。
-- 固定后，观察台显示角点来源、固定四角投回左图的误差和最大视差残差。日志顶层 `anchor_check` 的 `corner_errors_px` 顺序与输入一致，`max_disp_error_px` 只统计有效视差。`shift_m, angle_deg` 比较当前联合解和固定值。若本次固定值检查失败，`failed` 区分位置或朝向、距离、左图投影、双目视差四种原因。未执行到该项时没有对应误差。
+
+### 投影与法向复核
+
+- 当一条横档与另一条横档、竖框和视差走势不一致时，复核器会在左右图独立寻找实际横档，核对两端是否接到竖框。只有唯一、同一角偏移的解能替换原测量。`edge_review` 记录横档、角点索引和替换前的像素。它不能纠正整条边的两个角同时吸附到平行内档的情况。
+
+- 日志顶层 `anchor_check` 中的 `corner_errors_px` 和 `projection_errors_px` 分别比较首锚和当前投影参考，角序同输入。`shift_m, angle_deg` 始终相对首锚。`max_disp_error_px` 是两个参考的最大有效视差残差。`failed` 区分姿态、距离、投影和视差冲突。
+- 默认要求相对首锚位移不超过 12 cm、法向不超过 3°，两个参考的投影相差不超过 3 px，视差残差不超过 1 px。只有一个角缓慢超过投影门限，才考虑更新投影。要求原格稳定编号、四边实测、超限角有视差、相邻曝光误差向量变化不超过 0.75 px 且相隔不超过 0.30 s，联合解仍须通过原门限并解释上一拍。成功时 `projection_reanchored=true`，`new_projection_errors_px` 记录更新后残差。若只有首锚超限且该角后续缺少证据，标记 `position.projection_limited`，不出修正预览，也不能作为下次更新的前一拍证据。
+- `position.normal_check` 比较上下边的右端减左端视差，只用两端都有实测的边，每次曝光计一票。默认至少 5 次有效曝光、整个拟合窗口内有效票全部反向，且差值绝对值中位数超过两个角作差的噪声尺度时报警。已定位时一旦报警，`position.normal_conflict` 保持到本次定位重置，观察台停用该法向并清空修正预览。原始数值保留用于诊断。没有报警也不能证明方向正确，`POSITIONED` 只描述观测定位，不能单独授权移动。
 - `position.relative` 对照当帧独立双目与固定窗位在曝光时的预测。`predicted_center_rect_m, predicted_normal_rect` 属于校正左目系，`center_delta_world_m` 是实测减预测的世界系窗心差。`tangent_m` 为面内差的模，`plane_delta_m` 为实测垂距减预测垂距，`normal_delta_deg` 为两法向夹角。`left_margin_px, right_margin_px` 取各自四角到最近画边的最小留白。缺一角视差时右图留白未知。
 - `preview_offset_world_m` 是限幅限速后的相对修正试算。只记录到日志和观察台，始终不改写 `anchor` 或任何目标。需要连续通过复核、定高正常、两路里程计可比较、结果年龄合格且未低于安全距离。条件不满足时清空试算历史。
 
@@ -175,7 +186,16 @@ def observe(left_bgr, meta):
 
 - **必填 `polygon` 和 `boundary`**。按左上、右上、右下、左下给出同一格、同一圈实体框角。用校正左图原尺寸像素，可保留小数，以左上为原点，向右、向下为正。优先约定外框 `frame_outer`，若用单格玻璃边缘则全程用 `glass`。外框与玻璃可能有进深差。
 - **可靠性约定**。分开返回相邻窗格，斜视保留真实透视。遮挡、出画或角点不确定就略过该格，不用水平框顶点、邻窗或上一帧坐标补齐。编号可选，提供后当前任务内须稳定且每帧唯一。纯定位的短时缺测按上表处理。邻窗歧义或边界改变时必须重选。历史交接模式仍在缺测时停止。
-- 连续四角模式会传入 `meta["four_corners"]=True`。如果已选窗有编号，还会传入 `meta["selected_track_id"]`。选窗后每次处理一对同步双目，视觉线程等待这张左图的答复，实时输入默认最长 1 s，离线录像等待子进程默认最长 2 s。插件需核实内部检测服务返回的帧对应本次请求。不要在飞控线程执行推理。
+- 连续四角模式传入 `meta["four_corners"]=True`。每次处理一对同步双目，视觉线程等这张左图的答复，实时输入默认最长 1 s，离线录像等待子进程默认最长 2 s。插件需核实检测服务的返回帧。请勿在飞控线程执行推理。
+- `selected_track_id` 是可选的同窗检索提示，整数 0 也是有效编号。**离线 FPV** 还可以在 `meta` 中提供下表的区域和强度。旧版插件可以忽略新增字段。无需修改 `detect_boxes(left_bgr)`、`observe(left_bgr, meta)` 或返回格式。只给区域、只给编号或都不提供均合法。
+
+| 可选字段 | 单位和含义 |
+| --- | --- |
+| `projected_box` | 当前曝光校正左图原尺寸的像素 `[x1, y1, x2, y2]`，沿用半开区间 xyxy。仅用于限定同窗搜索范围。 |
+| `tracking_confidence` | 与区域一起出现。近期可信实测的时效权重 `1 − 年龄 / 有效期`，范围 0–1。有效期为 1 s 和 `lost_timeout` 中较短者。它不表示检测得分或正确概率。 |
+
+编号和区域分别到期。初选的假定深度不生成区域。局部框、纯双目短时跟踪、粗引导、身份专用复核和歧义帧不能更新提示。宿主会用投影和独立实测检查换号，插件仍须按本帧图像实测每一格。禁止将提示直接复制到四角、同窗复核或飞行指令。日志 `geometry.jsonl` 的 `plugin_hint` 为该拍请求，`hint_rebound` 记录新确认的编号。具体约定见 [Issue #46](https://github.com/forlwow/UAV_vision/issues/46#issuecomment-8141344501)。
+
 - 可选的 `start(context)` 在每次尝试开始时调用一次。context 含 `v=1, task_id, attempt_id`。在此初始化模型或复用常驻服务。可选的 `cancel()` 用于释放连接。卡死时进程会被终止，清理回调不保证执行。
 - 输入是本次的**校正左图**，H×W×3、uint8、BGR，无叠字。meta 包含上述任务标识、`seq, t_cap, view=left_rect, size=[W,H], calib_id, waypoint_id, sector_index`。采集时间用秒，朝向序号从 0 开始。模型缩放、裁剪和补边后请映射回输入像素。
 - 上游若使用 8098，只留一个客户端。现有控制台负责连接时，由它转交本次请求和结果，或先关闭旧连接再由插件独占。避免使用异步截图、旧缓存或按 1920×1080 原始图简单除二。原始镜头畸变和校正投影也会改变坐标。

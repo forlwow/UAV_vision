@@ -7,6 +7,11 @@
 | 需要了解 | 阅读入口 |
 | --- | --- |
 | 比赛要求、设备现状、用户偏好、已知问题和下一步 | [项目记忆](docs/PROJECT_MEMORY.md) |
+| 大窗粗引导、窗框跟踪与动态等待 | [九组录像、闭环与复审](docs/validation/2026-12-28-window-adaptive.md) · [按距离停车等图](tools/window_seed/APPROACH.md#按距离停车等图) |
+| 单格大窗、远处换视角与错窗审计 | [两套录像和九组闭环](docs/validation/2026-12-28-window-active.md) · [大窗和上方小窗分开处理](tools/window_seed/APPROACH.md#大窗和上方小窗分开处理) |
+| 原窗编号、横档和短窗复核 | [两段短片、九组回放和闭环验收](docs/validation/2026-12-28-window-coop.md) · [插件检索提示](tools/window_seed/README.md#巡检组提供一个-python-文件) |
+| 巡检组新版插件、投影更新与法向冲突 | [九组配对回放和 Unity 验收](docs/validation/2026-12-28-window-reanchor.md) · [原窗身份边界](tools/window_seed/APPROACH.md#保持原窗身份) |
+| 连排窗刹停、局部框、远距交接与弱法向复核 | [原九组双目回放](docs/validation/2026-12-28-window-repair.md) · [可调参数与证据权限](tools/window_seed/APPROACH.md#刹停与分级复核) |
 | 世界窗位、弱歧义、到位短时保持和错窗核验 | [九组复测与 J6 延长验证](docs/validation/2026-12-27-window-landmark.md) · [门限和日志](tools/window_seed/APPROACH.md#世界窗位与弱歧义) |
 | 单格初选、到位复核、关键帧与斜窗复测 | [两套参数和 3840×1080 输入验收](docs/validation/2026-12-27-window-recovery.md) · [恢复条件](tools/window_seed/APPROACH.md#单格关联和恢复) |
 | 宿主四角复测、双目跟踪、失锁等待和同窗复核 | [九组 4 m 闭环与一分钟验收](docs/validation/2026-12-27-window-tracking.md) · [状态和时限](tools/window_seed/APPROACH.md#单格关联和恢复) |

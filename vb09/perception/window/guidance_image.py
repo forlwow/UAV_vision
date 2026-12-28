@@ -1,12 +1,15 @@
 """离线单窗引导的图像入口。只消费调用方已选中并关联到同一格窗的左框和四角。"""
+from copy import copy
 from math import atan2, degrees
 
 import numpy as np
 
+from .coarse_fit import FarGuide
 from .guidance_fit import GuidanceFit, slant_gap_deg
 from .guidance_boxes import _iou
 from .edges import refine_corners
-from .stereo import match_window, remeasure_sides
+from .edge_review import review_crossbar
+from .stereo import coarse_range_measurement, match_window, remeasure_sides
 from .plugin import _match
 from .pane_rim import RimReview
 from .temporal import CornerHistory, _link
@@ -108,6 +111,7 @@ class GuidanceObserver:
 
     def __init__(self, camera, cfg=None):
         self.fit = GuidanceFit(camera, cfg)
+        self.far = FarGuide(self.fit.camera, self.fit.cfg)
         self.history = CornerHistory(self.fit.cfg)
         self.rim = RimReview(self.fit.camera, self.fit.cfg)
         self.camera = self.fit.camera
@@ -140,8 +144,54 @@ class GuidanceObserver:
 
     def observe(self, left, right, sensors, box, quad=None, *, locked=False, remeasure=False,
                 corner_source=None, right_quad=None, followed_edges=False, disputed_index=None,
-                docked_plugin=False):
+                docked_plugin=False, coarse_range=False, review_only=False, identity_review=False,
+                far_guide=False):
         """输入同格框和可选的实测四角。仅宿主明确确认本帧框身份后才允许局部重测。"""
+        trial = self
+        if review_only or identity_review:
+            # 历史图、旧 View 及种子仅供读取。拟合在新列表上进行，不复制整幅图。
+            trial = copy(self)
+            trial.history = copy(self.history)
+            trial.fit = copy(self.fit)
+            trial.rim = copy(self.rim)
+            trial.rim.fit = copy(self.rim.fit)
+        far_guide = far_guide and trial is self and not locked and not docked_plugin
+        obs, detail = trial._observe(left, right, sensors, box, quad, locked, remeasure, corner_source,
+                                     right_quad, followed_edges, disputed_index, docked_plugin, coarse_range,
+                                     far_guide)
+        if trial is not self:
+            if review_only or obs.get("recheck_eligible"):
+                # 局部框和仅供复核身份的弱解不写回精解，即使本拍拟合出的四角完整。
+                detail.pop("corners_world_m", None)
+            else:
+                self.history, self.fit, self.rim, self._seed = trial.history, trial.fit, trial.rim, trial._seed
+        return obs, detail
+
+    def _far_plane(self, obs, detail, p, rot, uv, peer, ds, z, *, weak):
+        """只填补主拟合仍在积累的时段。当拍独立深度与拟合射线始终分开。"""
+        far = self.far.add(dict(obs, z=z), p, rot, uv, peer, ds,
+                           weak=weak, emit="center" not in obs)
+        if far is None:
+            # 主解已存在。单帧几何只供送达后在弱视差否决推进时复核侧移方向。
+            if not weak and "center" in obs and not obs.get("precise") and not obs.get("coarse_only"):
+                support = self.far.direction_support(obs["t"])
+                if support is not None:
+                    detail["far_support"] = support
+            return False
+        delta = far["center"] - p
+        cam = delta @ rot
+        normal = np.asarray(far["normal"]) @ rot
+        obs.update(far, z=z, ray=(delta / np.linalg.norm(delta)).tolist())
+        detail.update(fit_reason="fit", far_guide=True, coarse_only=True, center_cam=cam.tolist(),
+                      normal_cam=normal.tolist(), slant_gap_deg=slant_gap_deg(cam, normal, obs["angle"]),
+                      far_weak_frames=sum(flag for _, flag in self.far.samples))
+        if not weak:
+            # 主链本拍已经通过严格单帧，但尚在积累。仅保留原独立深度供二维关联。
+            detail["far_strict_range"] = True
+        return True
+
+    def _observe(self, left, right, sensors, box, quad, locked, remeasure, corner_source, right_quad,
+                 followed_edges, disputed_index, docked_plugin, coarse_range, far_guide):
         import cv2
         w, h, f, cx, cy, baseline = self.camera
         obs = {k: sensors.get(k) for k in ("t", "dt", "pose_ok", "p", "v", "yaw")}
@@ -170,6 +220,7 @@ class GuidanceObserver:
                    box_ray=(ray / np.linalg.norm(ray)).tolist(), optical=rot[:, 2].tolist())
         if quad is not None or remeasure:
             previous_history = self.history.previous, self.history.stamp
+            coarse_candidates = None
             try:
                 if quad is None:
                     uv = self._remeasure(left, gray, box, p, rot, obs["t"])
@@ -198,13 +249,27 @@ class GuidanceObserver:
                         if len(conflicts) > 1:
                             raise ValueError("stereo_line_conflict")
                     ds = _line_disparities(left, right, uv, right_quad, ds, self.fit.cfg, conflicts=conflicts)
+                    if ((coarse_range or far_guide) and not locked and not docked_plugin
+                            and not conflicts and quad is not None):
+                        coarse_candidates = [ds]
                     revised = remeasure_sides(gray, other, uv, right_quad, ds, self.camera, self.fit.cfg,
-                                              color_pair=(left, right), slant=obs["angle"])
+                                              color_pair=(left, right), slant=obs["angle"],
+                                              coarse_candidates=coarse_candidates)
                     if revised is not None:
                         detail["initial_disp"] = ds
                         ds = revised
                 else:
-                    ds = match_window(left, right, uv, self.fit.cfg, self.camera)
+                    conflicts = set()
+                    ds = match_window(left, right, uv, self.fit.cfg, self.camera, conflicts=conflicts)
+                    # 独立双目跟边已在上面核验，不用插件的错边修复替换它。
+                    # 引导的局部世界系 Y 向上，与纯定位记录的 Z 向上不同。
+                    if (quad is not None and not conflicts and disputed_index is None
+                            and corner_source in (None, "plugin") and stats["refined_edges"] >= 3):
+                        review = review_crossbar(left, right, quad, uv, ds, -rot[1], self.camera, self.fit.cfg)
+                        if review is not None:
+                            uv, ds, detail["edge_review"] = review
+                            stats["refined_edges"] = 4
+                            self.history.previous = gray, uv.copy()
                 good = [d for d in ds if d is not None and d > 0]
                 if quad is None and len(good) < 3:
                     raise ValueError("few_matches")
@@ -225,6 +290,27 @@ class GuidanceObserver:
                                        require_all_disp_for_translation=translation,
                                        review_slant_deg=obs["angle"] if review or translation else None,
                                        review_peer=right_quad if review and disputed_index is None else None)
+                except ValueError as exc:
+                    if str(exc) != "disparity_conflict" or coarse_candidates is None:
+                        raise
+                    # 只在严格单帧测距失败时尝试。保留精解缓冲、图像参考和外沿复核历史。
+                    coarse = coarse_range_measurement(uv, right_quad, coarse_candidates, self.camera,
+                                                      self.fit.cfg, obs["angle"], images=(gray, other),
+                                                      far_pair=(left, right) if far_guide and not coarse_range else None)
+                    if coarse is None:
+                        raise
+                    self.history.previous, self.history.stamp = previous_history
+                    guided = far_guide and self._far_plane(obs, detail, p, rot, uv, right_quad,
+                                                           coarse["disp"], coarse["z"], weak=True)
+                    if not guided:
+                        if not coarse_range:
+                            raise
+                        obs.update(z=coarse["z"], ray=obs["box_ray"], coarse_only=True)
+                        detail.update(fit_reason="collect", coarse_only=True)
+                    detail.update(disp=coarse["disp"],
+                                  coarse_source=coarse["source"],
+                                  coarse_spread_m=coarse["spread_m"], coarse_limit_m=coarse["limit_m"])
+                    return obs, detail
                 finally:
                     if (review or translation) and self.fit.pose_review is not None:
                         detail["pose_review"] = self.fit.pose_review
@@ -234,6 +320,7 @@ class GuidanceObserver:
                                            fit, self.fit.views)
                         if rim is not None:
                             detail["pose_review"] = rim
+                            fit.pop("recheck_eligible", None)
                     except (ValueError, np.linalg.LinAlgError):
                         pass
                 world = fit.pop("corners_world_m", None)
@@ -261,6 +348,9 @@ class GuidanceObserver:
                 if "center" in fit:
                     ray = fit["center"] - p
                     detail.update(fit_reason="fit", center_cam=cam.tolist(), normal_cam=normal.tolist())
+                if (far_guide and coarse_candidates is not None and z_quad is not None
+                        and self._far_plane(obs, detail, p, rot, uv, right_quad, ds, z_quad, weak=False)):
+                    return obs, detail
             except (ValueError, np.linalg.LinAlgError) as exc:
                 detail["fit_reason"] = str(exc)
                 # 角点和多帧几何冲突时保留上次可信跟踪图，粗测距仅可使用独立条带。

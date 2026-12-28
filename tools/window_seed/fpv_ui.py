@@ -45,6 +45,7 @@ _REASONS = dict(target_timeout="目标超时", invalid_pose="位姿失效", ambi
                 await_confirmation_frame="等待确认后的新图", bad_stereo_size="双目缺帧或格式错误",
                 current_fit="使用当前窗面", recent_fit="参考近期窗面", coarse_range="粗测距引导",
                 signed_side="侧移减小斜视角", collect_views="积累多角度观测", recheck_fit="复核窗面",
+                far_baseline="远距短侧移补充视角",
                 center_selected_window="调整目标到画面中心", estimate_heading="估计窗面朝向",
                 await_fresh_frame="等待新图，暂停推进", operator_takeover="已撤销模拟引导",
                 lock_conflict="窗面复核冲突", plugin_unavailable="检测插件不可用")
@@ -166,10 +167,22 @@ def render(left, state):
         _label(foot, (16+i*190, 20), cn + "  " + val + ("°" if deg else ""),
                en + "  " + val + (" deg" if deg else ""), size=16)
     age = "--" if state["age_ms"] is None else "%.0f ms" % state["age_ms"]
-    _label(foot, (16, 51), _REASONS.get(reason, reason), reason, color, 16)
+    evidence = state.get("evidence", {})
+    notification = _REASONS.get(reason, reason)
+    if evidence.get("brake_waiting"):
+        notification, reason = "刹停等待原窗复核", "Braked / rechecking"
+    elif evidence.get("resume_limited"):
+        notification, reason = "复核通过，限速恢复", "Resuming slowly"
+    _label(foot, (16, 51), notification, reason, color, 16)
     status = " | ".join((state["via"], state["fit_reason"], age))
     source = "实测四角" if state.get("raw_quad") is not None else "单框"
-    if state.get("corner_source") == "tracked_edges":
+    if evidence.get("preview_partial"):
+        source = "局部框复测"
+    elif obs.get("coarse_only"):
+        source = "仅粗测距"
+    elif obs.get("identity_only"):
+        source = "仅核对原窗"
+    elif state.get("corner_source") == "tracked_edges":
         source = "四边重测"
     elif state.get("corner_source") == "stereo_lines":
         source = "双目找边"

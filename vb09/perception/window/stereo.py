@@ -1,4 +1,5 @@
 """同一窗格的极线匹配。单帧、无历史，只看当前左右图及外部给定的四角。"""
+from dataclasses import replace
 import math
 
 import numpy as np
@@ -94,7 +95,8 @@ def _strip_measurements(gray, peer, color_pair, q, dx, ds, z, limit, cfg):
     return values
 
 
-def remeasure_sides(gray, peer, quad, right_quad, ds, camera, cfg, *, color_pair=None, slant=None):
+def remeasure_sides(gray, peer, quad, right_quad, ds, camera, cfg, *, color_pair=None, slant=None,
+                    coarse_candidates=None):
     """斜视时大块可能跨到隔壁窗。只在原三角以上测量的尺度不一致时复测窄条。"""
     from .locate import estimate
     try:
@@ -125,7 +127,9 @@ def remeasure_sides(gray, peer, quad, right_quad, ds, camera, cfg, *, color_pair
     try:
         estimate(dict(quad=q, disp=new), camera, cfg)
         return new
-    except ValueError:
+    except ValueError as exc:
+        if coarse_candidates is not None and str(exc) == "disparity_conflict":
+            coarse_candidates.append(new)
         if color_pair is None or slant is None:
             return None
     # 长竖边可把小片的纵向支持扩至半边。横档透视与本次左图矩形须独立同意，
@@ -135,11 +139,140 @@ def remeasure_sides(gray, peer, quad, right_quad, ds, camera, cfg, *, color_pair
     new = _strip_measurements(gray, peer, color_pair, q, dx, ds, z, limit, cfg)
     try:
         state = estimate(dict(quad=q, disp=new), camera, cfg)
-    except ValueError:
+    except ValueError as exc:
+        if coarse_candidates is not None and str(exc) == "disparity_conflict":
+            coarse_candidates.append(new)
         return None
     from .guidance_fit import slant_gap_deg
     gap = slant_gap_deg(state["center_rect_m"], state["normal_rect"], slant)
     return new if gap <= 8. else None
+
+
+def _signed_edges(gray, a, b, rows):
+    """在同一条竖边附近找单一梯度峰。两条相近的强边不能择优拼接。"""
+    x = a[0] + (rows - a[1]) * (b[0] - a[0]) / (b[1] - a[1])
+    u = np.rint(x).astype(int)
+    if np.min(u) < 4 or np.max(u) + 4 >= gray.shape[1]:
+        return None
+    strip = gray[rows[:, None], u[:, None] + np.arange(-4, 5)].astype(float)
+    grad = strip[:, 2:] - strip[:, :-2]
+    mag = np.abs(grad)
+    i = np.arange(len(rows))
+    j = 1 + mag[:, 1:-1].argmax(axis=1)
+    l, m, r = mag[i, j-1], mag[i, j], mag[i, j+1]
+    alt = np.max(np.where(abs(np.arange(7) - j[:, None]) > 1, mag, 0.), axis=1)
+    xp = u + j - 3. + .5 * (r-l) / np.maximum(2*m-l-r, 1.e-6)
+    ok = ((m >= 8.) & (m >= l) & (m >= r) & ((m > l) | (m > r))
+          & (alt < .8*m) & (abs(xp - x) <= 2.))
+    return xp, np.where(ok, np.sign(grad[i, j]), 0.)
+
+
+def _paired_measurements(gray, peer, q, right, ds, cfg, *, strip_limit=None):
+    """同一行、同一极性的内/外沿独立复测。不可补回缺测或争议角。"""
+    rays = np.column_stack((q, np.ones(4)))
+    z = np.linalg.solve(np.vstack((rays.T * [1, -1, 1, -1], np.ones(4))), [0., 0., 0., 4.])
+    values = [None] * 4
+    for i, j in enumerate((3, 2, 1, 0)):
+        if ds[i] is None or min(abs(q[j, 1] - q[i, 1]), abs(right[j, 1] - right[i, 1])) < 32.:
+            continue
+        rows = np.unique(np.rint(q[i, 1] + np.linspace(.09, .42, 12) * (q[j, 1]-q[i, 1])).astype(int))
+        left_edge = _signed_edges(gray, q[i], q[j], rows)
+        right_edge = _signed_edges(peer, right[i], right[j], rows)
+        if left_edge is None or right_edge is None:
+            continue
+        x, sign = left_edge
+        xr, other = right_edge
+        same = (sign == other) & (sign != 0)
+        if abs(sign[same].sum()) < .67 * len(rows):
+            continue
+        t = (rows - q[i, 1]) / (q[j, 1] - q[i, 1])
+        votes = ((x-xr) / (1. + t * (z[i]/z[j] - 1.)))[same]
+        d = float(np.median(votes))
+        mad = np.median(abs(votes - d))
+        if strip_limit is not None:
+            # 饱和度受暗部噪声影响大，须由至少两种大小的同行图块独立双向验证。
+            if mad > min(.3, cfg.disparity_sigma_px):
+                continue
+            patches = [_edge_disparity(gray, peer, q[i], q[j], z[i]/z[j], rx, ry, strip_limit,
+                                       cfg, span=(.09, .44)) for rx, ry in ((5, 6), (7, 10), (10, 9))]
+            patches = np.asarray([value for value in patches if value is not None])
+            if len(patches) < 2:
+                continue
+            center = float(np.median(patches))
+            if (np.count_nonzero(abs(patches - center) <= cfg.disparity_sigma_px) < 2
+                    or abs(center - d) > min(.5, cfg.max_disp_residual_px)):
+                continue
+            d = .5 * (d + center)
+        elif mad > .2:
+            continue
+        tolerance = .8 if strip_limit is not None else .75
+        if (abs(d - ds[i]) <= cfg.max_disp_residual_px
+                and abs(d - (q[i, 0] - right[i, 0])) <= min(tolerance, cfg.max_disp_residual_px)):
+            values[i] = d
+    return values
+
+
+def coarse_range_measurement(quad, right_quad, candidates, camera, cfg, slant, *, images=None, far_pair=None):
+    """严格角点、窄条及色差复测均未通过时，只返回单帧粗深度，绝不输出平面。"""
+    from .guidance_fit import slant_gap_deg
+    from .locate import estimate
+
+    if not candidates or slant is None or cfg.coarse_spread_m <= cfg.max_spread_m:
+        return None
+    q = np.asarray(quad, float)
+    right = np.asarray(right_quad, float)
+    dx, dy = (q - right).T
+    if not np.isfinite(dy).all() or np.max(abs(dy)) > min(1., cfg.max_y_px):
+        return None
+    _, _, f, cx, cy, baseline = camera
+    fb = f * baseline
+
+    def measurements():
+        for candidate in candidates:
+            yield candidate, "disparity"
+        if images is not None:
+            yield _paired_measurements(*images, q, right, candidates[0], cfg), "signed_edges"
+        # 只在抵近中缺一个视差、且两条长竖边都可见时复测原三角。不能拼角，
+        # 不能从明确冲突的两对视差中另挑一组，也不改变交接或严格测量。
+        if (far_pair is not None and sum(d is not None for d in candidates[0]) == 3
+                and min(np.min(abs(a[[3, 2], 1] - a[:2, 1])) for a in (q, right)) >= 64.):
+            import cv2
+            saturation = [cv2.GaussianBlur(cv2.cvtColor(im, cv2.COLOR_BGR2HSV)[:, :, 1],
+                                           (3, 11), .6, sigmaY=2.5) for im in far_pair]
+            limit = min(saturation[0].shape[1], math.ceil(2 * fb / cfg.position_min_m) + 3)
+            yield _paired_measurements(*saturation, q, right, candidates[0], cfg,
+                                       strip_limit=limit), "saturation_edges"
+
+    for ds, source in measurements():
+        d = np.asarray(ds, float)
+        valid = np.isfinite(d) & (d >= cfg.min_disp_px) & (d <= q[:, 0])
+        if valid.sum() < 3:
+            continue
+        # Z=fB/d。用本次实际视差估计相同亚像素误差对应的深度变化，近距不放宽。
+        z = fb / np.median(d[valid])
+        limit = float(min(cfg.coarse_spread_m, cfg.coarse_disp_px * z * z / fb))
+        if limit <= cfg.max_spread_m:
+            continue
+        try:
+            state = estimate(dict(quad=q, disp=ds), camera, replace(cfg, max_spread_m=limit))
+        except ValueError:
+            continue
+        use = state["inlier_indices"]
+        # 按每个有效角复核独立右目交点。四角分为相互冲突的两对时不允许取中间值。
+        if not np.all(abs(dx[use] - d[use]) <= min(.8, cfg.max_disp_residual_px)):
+            continue
+        if valid.all():
+            rays = np.column_stack(((q - [cx, cy]) / f, np.ones(4)))
+            distances = np.sort(-(rays @ state["normal_rect"]) * fb / d)
+            lo, gap, hi = np.diff(distances)
+            if gap > cfg.max_spread_m or gap > max(.5 * cfg.max_spread_m, 2. * max(lo, hi)):
+                continue
+        if (state["plane_distance_m"] < cfg.position_min_m
+                or not slant_gap_deg(state["center_rect_m"], state["normal_rect"], slant) <= 8.):
+            continue
+        return dict(z=float(fb / np.median(d[use])), disp=ds, source=source,
+                    spread_m=state["spread_m"], limit_m=limit)
+    return None
 
 
 def match_window(left, right, quad, cfg, camera, *, conflicts=None):
