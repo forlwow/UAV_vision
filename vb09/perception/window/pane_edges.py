@@ -2,13 +2,14 @@
 import numpy as np
 
 
-def _strips(gray, quad, t):
+def _strips(gray, quad, t, *, nearest=False):
     import cv2
     edge = np.roll(quad, -1, axis=0) - quad
     normal = np.column_stack((-edge[:, 1], edge[:, 0])) / np.linalg.norm(edge, axis=1)[:, None]
     mid = quad[:, None] + edge[:, None] * t[None, :, None]
     xy = mid[:, :, None] + normal[:, None, None] * np.arange(-5, 6)[None, None, :, None]
-    samples = cv2.remap(gray, np.float32(xy.reshape(-1, 11, 2)), None, cv2.INTER_LINEAR)
+    interp = cv2.INTER_NEAREST if nearest else cv2.INTER_LINEAR
+    samples = cv2.remap(gray, np.float32(xy.reshape(-1, 11, 2)), None, interp)
     return samples.reshape(4, len(t), 11).astype(float), normal
 
 

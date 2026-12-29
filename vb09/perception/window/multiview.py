@@ -19,8 +19,11 @@ class View:
     disp: np.ndarray     # 未采用的视差为 NaN
     corners: np.ndarray  # 单帧解，只用来初始化
     peer_y: np.ndarray = None  # 仅保存独立右图贴边测得的行坐标
-    peer_dx: np.ndarray = None  # 通过视差互检的右目交点，仅用于判断竖边深度梯度
+    peer_dx: np.ndarray = None  # 通过视差互检的右目交点，仅用于梯度和共偏复核
     bar_edges: tuple = None  # 仅离线引导。与这次曝光绑定的同棂方向复测，不写回 uv、disp。
+    veto_dx: np.ndarray = None  # 仅保留极线有效的原始交点以否决同向偏差，禁止用于拟合。
+    rejected_disp: np.ndarray = None  # 单帧几何剔除的有效视差，仅供复核，绝不进优化。
+    segment_disp: np.ndarray = None  # 未入拟合的独立分段复测，仅用于核对视差分歧。
 
 
 def _skew(x):

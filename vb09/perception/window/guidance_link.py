@@ -2,7 +2,8 @@
 import numpy as np
 
 from .coarse_direction import FarConsensus
-from .guidance import WindowGuidance, _LOCK_MAX_AGE_S, _VOTE_SPAN_S, _guard_plane, _number, _vec, _wrap, _yaw
+from .guidance import (WindowGuidance, _LOCK_MAX_AGE_S, _VOTE_SPAN_S, _fit_conflict, _guard_plane,
+                       _number, _valid_history, _vec, _wrap, _yaw)
 
 
 def _stop(reason):
@@ -140,7 +141,28 @@ class Approach:
             return False
         diff = p + ray * (z / (ray @ axis)) - point
         along = float(diff @ ray)
-        return abs(along) <= max(.3, .1 * z) and np.linalg.norm(diff - along * ray) <= .15
+        if np.linalg.norm(diff - along * ray) > .15:
+            return False
+        if abs(along) <= max(.3, .1 * z):
+            return True
+        # 先侧移补基线时，前后两次粗距可能落在 K 前同格测量的两侧。
+        # 不以其中一个深度极值替代原选窗点。仅允许新的完整多帧结果独立
+        # 对上该点，原始距离仍用于制动和控制，不能据此续精锁或复行。
+        stamp = _number(obs.get("capture_t", obs.get("t")))
+        center = _vec(obs.get("center"))
+        evidence = obs.get("fit_evidence")
+        if (self.confirmed_point is None or self.coarse is None or self.rechecking
+                or self.control.identity is not None or self.control.lock is not None or self.control.relocking or z < 7.
+                or obs.get("coarse_only") or obs.get("identity_only") or obs.get("far_guide")
+                or center is None or np.linalg.norm(center - self.confirmed_point) > .15
+                or stamp is None or not 0. < stamp - self.coarse[0] <= self.control.cfg.lost_timeout
+                or not _valid_history(evidence, stamp, self.control.cfg)):
+            return False
+        for offset in (point - self.confirmed_point, point + diff - self.confirmed_point):
+            depth = float(offset @ ray)
+            if abs(depth) > .1 * z or np.linalg.norm(offset - depth * ray) > .15:
+                return False
+        return True
 
     def _review_expired(self, ref, t):
         # 额外时限只供静止比对，精锁本身的有效期由 expire_lock 独立控制。
@@ -286,6 +308,8 @@ class Approach:
             if (center is not None and normal is not None
                     and (np.asarray(pose["p"]) - center) @ normal <= self.control.safety):
                 return self._reject("safety_distance", seq)
+            if _fit_conflict(obs, self.control.cfg):
+                return self._reject("stereo_bias", seq)
             if _range_only(obs):
                 return self._reject("await_verification", seq)
             turn = _wrap(_yaw(current["box_ray"]) - pose["yaw"])

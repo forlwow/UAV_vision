@@ -293,4 +293,12 @@ def stereo_pane(left, right, camera, eligible, *, click_px=None, projected_box=N
     support = np.asarray(eligible["boxes"][best["index"]])
     if ref is None and not _initial_identity(best, boxes, support, xy, groups):
         return None
+    if ref is None:
+        from .pane_hypotheses import nearby_rims
+        # 候选也须通过初选身份检查。只输出待复测的左图种子，不授予它身份或深度。
+        eligible_rims = [results[0]] + [
+            row for row in results[1:] if _initial_identity(row[2], boxes, support, xy, groups)]
+        alternatives = nearby_rims(left, right, eligible_rims, boxes, xy, f)
+        if alternatives:
+            best["boundary_candidates"] = [q.tolist() for q in alternatives]
     return best

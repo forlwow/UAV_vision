@@ -13,7 +13,8 @@ def build(out):
     files.extend("vb09/perception/window/%s.py" % module
                  for module in ("__init__", "config", "contract", "edges", "edge_review", "multiview", "locate", "plugin", "wire",
                                 "session", "tracker", "plan", "temporal", "stereo", "pose", "recovery",
-                                "guidance", "guidance_fit", "guidance_image", "guidance_boxes",
+                                "guidance", "guidance_fit", "fit_evidence", "guidance_image", "edge_alignment",
+                                "guidance_boxes",
                                 "guidance_link", "guidance_blind", "pane_rim", "coarse_fit", "coarse_direction", "rim_edges"))
     with ZipFile(out, "w", ZIP_DEFLATED) as z:
         for name in ("check.py", "pair.py", "provider.py", "handoff.py", "test_handoff.py",

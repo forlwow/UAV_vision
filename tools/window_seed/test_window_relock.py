@@ -222,7 +222,7 @@ class WindowRelockTest(unittest.TestCase):
 
     def test_late_batch_can_only_stop_and_ask_for_two_new_precise_fits(self):
         h = self.h
-        for variant in ("valid", "once", "no_pair", "stale", "wrong", "missing", "late", "duplicate", "conflict"):
+        for variant in ("valid", "once", "no_pair", "stale", "wrong", "missing", "late", "duplicate", "conflict", "bias", "history"):
             h.dock(hover_recovery_s=1.)
             ctl = h.host.control.control
             ref = ctl.identity
@@ -247,6 +247,10 @@ class WindowRelockTest(unittest.TestCase):
                 second["obs"]["t"] = second["t"] = t-.1
             elif variant == "duplicate":
                 first["seq"] = second["seq"]
+            elif variant == "bias":
+                first["obs"]["fit_evidence"] = dict(conflict=True)
+            elif variant == "history":
+                first["obs"]["fit_evidence"] = dict(conflict=False, new_view=False, stamps=[first["t"]]*5)
             elif variant == "wrong":
                 first["obs"]["z"] = 4.24
             elif variant == "conflict":

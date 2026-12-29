@@ -2,7 +2,7 @@
 import numpy as np
 
 from .plugin import _match
-from .pane_edges import measure_edges, review_rim
+from .pane_edges import _strips, _support, measure_edges, review_rim
 from .tracker import _check_quad, _patches
 
 
@@ -18,7 +18,7 @@ def adjacent(box, boxes):
     return False
 
 
-def _corners(gray, rough):
+def _corners(gray, rough, *, color=None):
     """在四边附近找一致的梯度峰。按边分别拟合，交点不可由投影替代。"""
     import cv2
     start = rough.astype(float)
@@ -30,6 +30,11 @@ def _corners(gray, rough):
     coords = xy[:, :, None] + normal[:, None, None] * np.arange(-6, 7)[None, None, :, None]
     strip = cv2.remap(gray, np.float32(coords.reshape(-1, 13, 2)), None,
                       cv2.INTER_LINEAR).astype(float).reshape(4, len(t), -1)
+    if color is not None:
+        # 反光会把竖框的最强亮度峰推向室内。复查时独立测量有符号色差峰，
+        # 只重采两条窄带，保留原亮度图中的横档。
+        bands = cv2.remap(color, np.float32(coords[1::2].reshape(-1, 13, 2)), None, cv2.INTER_LINEAR)
+        strip[1::2] = 2.*(bands[..., 0].astype(float) - bands[..., 2]).reshape(2, len(t), -1)
     grad = strip[:, :, 2:] - strip[:, :, :-2]
     strengths = np.abs(grad)
     # 拟合四根线。用靠近前一帧同一条边的梯度峰，避免内外沿间反复跳动。
@@ -170,6 +175,43 @@ def _measurement(uv, found, d, camera, support, recovered, disputed):
     if disputed is not None:
         result["disputed_index"] = disputed
     return result
+
+
+def recover_chroma(gray, left, right, uv, projected, camera, cfg):
+    """已跟住同格但左右交点与 LK 不一致。只在原边附近用色差重测同一整格。"""
+    import cv2
+    q = _corners(gray, uv, color=left)
+    if q is None or np.max(np.linalg.norm(q-uv, axis=1)) > min(4., .05*np.min(np.ptp(uv, axis=0))):
+        return None
+    movement = q-projected
+    if (np.max(np.linalg.norm(movement, axis=1)) > 8.
+            or np.max(np.linalg.norm(movement-movement.mean(0), axis=1)) > cfg.max_reprojection_px):
+        return None
+    _check_quad(q, gray.shape, cfg.min_edge_px)
+    d = np.asarray(_match(left, right, q, cfg), float)
+    if np.isfinite(d).sum() < 3 or np.nanmax(d) - np.nanmin(d) > max(2., .25*np.nanmedian(d)):
+        return None
+    other = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
+    peer = _corners(other, q - [np.nanmedian(d), 0.], color=right)
+    if peer is None:
+        return None
+    _check_quad(peer, gray.shape, cfg.min_edge_px)
+    dx, dy = (q-peer).T
+    if (np.min(dx) < cfg.min_disp_px or np.max(abs(dy)) > min(1., cfg.max_y_px)
+            or np.ptp(dx) > max(2., .25*np.nanmedian(d))
+            or np.nanmax(abs(d-dx)) > 1.5*cfg.max_disp_residual_px):
+        return None
+    support, _ = measure_edges(gray, other, q, peer, d, cfg)
+    if np.min(abs(support[::2])) < .70:
+        return None
+    # 亮度相同的反射棱仍可能在两眼呈相反的色差。对两条竖边的
+    # 同一高度独立核对有符号梯度，不以横档或光流一致代替。
+    t = np.linspace(.08, .92, 56)
+    samples = [_strips(2.*(im[..., 0].astype(np.float32) - im[..., 2]), corners, t)[0]
+               for im, corners in ((left, q), (right, peer))]
+    if np.min(abs(_support(np.asarray(samples))[1::2])) < .50:
+        return None
+    return _measurement(q, peer, d, camera, support, True, None)
 
 
 def recover_rim(gray, left, right, uv, reference, depth, prior, camera, cfg):

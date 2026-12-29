@@ -5,6 +5,7 @@ from math import atan2, degrees
 import numpy as np
 
 from .config import WindowConfig
+from .fit_evidence import fit_evidence
 from .locate import estimate
 from .multiview import View, _solve
 
@@ -62,7 +63,13 @@ def _check_peer(last, peer, cfg):
     if peer.shape != (4, 2) or not np.isfinite(peer).all():
         return None
     dx, dy = (last.uv - peer).T
-    if (np.max(np.abs(dy)) > min(1., cfg.max_y_px) or np.min(dx) < cfg.min_disp_px
+    if np.max(np.abs(dy)) > cfg.max_y_px or np.min(dx) < cfg.min_disp_px:
+        return None
+    # 不能先按“已经接近左侧视差”筛除最强反证。只进入跨帧否决，
+    # 真正用于姿态拟合的 peer_dx、peer_y 仍须满足更严的逐角互检。
+    if np.count_nonzero(np.isfinite(last.disp)) >= 3:
+        last.veto_dx = dx.copy()
+    if (np.max(np.abs(dy)) > 1.
             or np.sum(np.abs(last.disp - dx) <= min(.8, cfg.max_disp_residual_px)) < 3):
         return None
     # 同一个角既要通过实测视差互检，也要支持最终右目复核。
@@ -227,7 +234,7 @@ class GuidanceFit:
         return int(np.argmax(scores))
 
     def add(self, stamp, p, rotation, quad, disp, *, review_slant_deg=None, review_peer=None,
-            require_all_disp_for_translation=False):
+            require_all_disp_for_translation=False, review_segments=None):
         """p 是校正左目光心，rotation 将相机右下前转至局部右上前。"""
         self.pose_review = None
         cfg = self.cfg
@@ -253,6 +260,15 @@ class GuidanceFit:
             review_slant_deg = None
         corners = np.asarray(single["corners_rect_m"]) @ rot.T + origin
         current = View(stamp, origin, rot, uv, ds, corners)
+        if not np.isfinite(ds).all():
+            raw = np.asarray(disp, dtype=float)
+            rejected = ~np.isfinite(ds) & (raw >= cfg.min_disp_px) & (raw <= uv[:, 0])
+            current.rejected_disp = np.where(rejected, raw, np.nan)
+        if review_segments is not None:
+            segments = np.asarray(review_segments, dtype=float)
+            if segments.shape == (4,):
+                good = (segments >= cfg.min_disp_px) & (segments <= uv[:, 0])
+                current.segment_disp = np.where(good, segments, np.nan)
         peer_dx = _check_peer(current, review_peer, cfg)
         if self.views and stamp - self.views[-1].stamp > cfg.lost_timeout:
             self.views = []
@@ -330,6 +346,13 @@ class GuidanceFit:
                        hits=fit["frames"], parallax=fit["parallax_deg"],
                        sigma_d=sd, sigma_a=sa, sigma_yaw=fit["yaw_sigma_deg"], sigma_pitch=fit["pitch_sigma_deg"],
                        precise=supported and sa <= cfg.max_normal_sigma_deg)
+            evidence = fit_evidence(views, fit, self.camera, cfg)
+            out["fit_evidence"] = evidence
+            if evidence["conflict"]:
+                # 保留目标及诊断，不能用重叠的历史为当前精锁背书。
+                out.update(precise=False, coarse_only=True)
+                out.pop("corners_world_m")
+                return out
             if self.pose_review and self.pose_review.get("mode") == "gravity_guide":
                 out["coarse_only"] = True
                 # 仅额外否决。保留世界系平面，在控制端按最新位姿重新检查刹停余量。

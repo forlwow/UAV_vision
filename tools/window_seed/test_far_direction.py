@@ -19,6 +19,15 @@ from vb09.perception.window.settings import WindowSettings
 _READY = np.array([0., 0., 8.5])
 
 
+def _new_exposure(source, i):
+    """平移合成序列的整段曝光时间，不能只改包头冒充新图。"""
+    obs = dict(source, t=pose(i)["t"])
+    record = source["fit_evidence"]
+    stamps = [pose(j)["t"] for j in range(i+1-len(record["stamps"]), i+1)]
+    obs["fit_evidence"] = dict(record, stamps=stamps)
+    return obs
+
+
 def exposure_pair(sign=1):
     """静止拍摄 15° 斜窗，真实投影和拟合，替代图像匹配。最后一张作为弱预览。"""
     observer = guidance_image.GuidanceObserver(_CAM)
@@ -127,7 +136,7 @@ class FarDirectionTest(unittest.TestCase):
             self.assertTrue(link.suspend())
             self.assertEqual(link.step(pose(9))[0]["v"], [0.]*3)
             for i in (10, 11):
-                fresh = dict(self.src["obs"], t=pose(i)["t"])
+                fresh = _new_exposure(self.src["obs"], i)
                 cmd = link.step(pose(i), [(i, fresh)], measured_quad=True)[0]
                 self.assertEqual(link.rechecking, i == 10)
                 if i == 10:
@@ -142,10 +151,10 @@ class FarDirectionTest(unittest.TestCase):
         downgrade = self.convert()
         distance = 0.
         for i in range(8, 19):
-            obs = dict(downgrade, t=pose(i-1)["t"], far_strict_t=pose(i-1)["t"])
+            obs = dict(_new_exposure(downgrade, i-1), far_strict_t=pose(i-1)["t"])
             if i == 9:
                 # 同一基线中途出现相反方向，即使两套平面都很远也必须停车。
-                obs = dict(self.left[1]["obs"], t=pose(i-1)["t"], far_strict_t=pose(i-1)["t"])
+                obs = dict(_new_exposure(self.left[1]["obs"], i-1), far_strict_t=pose(i-1)["t"])
             cmd, _, _ = link.step(pose(i), [(i-1, obs)], measured_quad=True)
             if i == 9 or i >= 14:
                 self.assertFalse(any(cmd["v"]) or cmd["yaw_rate"])

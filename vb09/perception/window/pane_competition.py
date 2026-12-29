@@ -311,7 +311,7 @@ def _background_cut(gray, right, q, side, transform):
             and corr[best] - corr[abs(shifts-shifts[best]) >= 1.5].max() >= .03)
 
 
-def partial_outline(detections, ref, gray, right, match):
+def partial_outline(detections, ref, gray, right, match, *, inner_margin=None):
     """仅允许一个三边贴齐、单边截短的实测轮廓。返回独立框序号与截断处的背景反证。"""
     import cv2
     boxes, scores = np.asarray(detections["boxes"], float), detections["scores"]
@@ -331,8 +331,16 @@ def partial_outline(detections, ref, gray, right, match):
         x, y = cv2.perspectiveTransform(q[None], rectify)[0].T
         inward = np.array((x[[0, 3]], y[[0, 1]], 1.-x[[1, 2]], 1.-y[[3, 2]]))
         side = int(inward.mean(1).argmax())
+        skew = np.ptp(inward[side])
+        crossed = skew > .10 or np.max(abs(np.delete(inward, side, axis=0))) > .12
+        if crossed:
+            # 仅当本次缺一条横边，且额外内缩恰好落在点选时另一条双目实测竖沿时，
+            # 才按已知的双层框检查。另一端竖边及对面的横档必须吻合得更紧。
+            if (inner_margin is None or side not in (1, 3) or skew > .15
+                    or np.max(abs(inward[inner_margin[0]] - inner_margin[1])) > .06
+                    or np.max(abs(np.delete(inward, [inner_margin[0], side], axis=0))) > .08):
+                return None
         if (candidate is not None or not .20 < inward[side].min() <= inward[side].max() <= .45
-                or np.ptp(inward[side]) > .10 or np.max(abs(np.delete(inward, side, axis=0))) > .12
                 or not .55 <= (b[2:]-b[:2])[side % 2] / extent[side % 2] < .80
                 or _mullion(gray, q, side, extent)):
             return None
@@ -356,12 +364,14 @@ def partial_outline(detections, ref, gray, right, match):
         ratio = (box[2:] - box[:2]) / extent
         if scores[j] >= .10 or (.67 <= ratio.min() and ratio.max() <= 1.48):
             return None
-    background = (min(_iou(boxes[index], np.asarray(match["box"])), _iou(boxes[index], ref)) >= .80
-                  and not _mullion(gray, q, side, extent, 9.)
-                  and not _mullion(right, peer, side, extent, 9.)
-                  and _background_cut(gray, right, q, side, transform)
-                  and not _divider(gray, match["raw_quad"], horizontal_bar=True)
-                  and not _divider(right, match["right_quad"], horizontal_bar=True))
+    full = (min(_iou(boxes[index], np.asarray(match["box"])), _iou(boxes[index], ref)) >= .80
+            and not _mullion(gray, q, side, extent, 9.)
+            and not _mullion(right, peer, side, extent, 9.)
+            and not _divider(gray, match["raw_quad"], horizontal_bar=True)
+            and not _divider(right, match["right_quad"], horizontal_bar=True))
+    if crossed and not full:
+        return None
+    background = full and _background_cut(gray, right, q, side, transform)
     return index, background
 
 

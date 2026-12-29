@@ -37,6 +37,25 @@ def _vec(x, unit=False):
     return a
 
 
+def _fit_conflict(obs, cfg, *, compensated=False):
+    """带历史的观测在授权前检查共偏、时间和唯一性。兼容旧版无历史包。"""
+    if "fit_evidence" not in obs:
+        return False
+    stamp = obs.get("capture_t", obs.get("t")) if compensated else obs.get("t")
+    return not _valid_history(obs["fit_evidence"], _number(stamp), cfg)
+
+
+def _valid_history(evidence, stamp, cfg):
+    """运动前的身份比对和锁后信用使用同一组单调、去重且以本次曝光结尾的证据。"""
+    if (not isinstance(evidence, dict) or evidence.get("conflict") is not False
+            or type(evidence.get("new_view")) is not bool):
+        return False
+    stamps = evidence.get("stamps")
+    return (isinstance(stamps, list) and cfg.min_hits <= len(stamps) <= cfg.fit_frames
+            and all(_number(t) is not None for t in stamps) and stamps[-1] == stamp
+            and all(a < b for a, b in zip(stamps, stamps[1:])))
+
+
 def _guard_plane(obs, p):
     """粗引导另外保留自由解。它只能缩小安全余量，不能提供引导方向。"""
     if "guard_plane" not in obs:
@@ -86,7 +105,7 @@ class WindowGuidance:
         if not 0. < arrival_tol_m <= .05:
             raise ValueError("invalid_arrival_tolerance")
         self.arrival_tol = arrival_tol_m
-        self.last_t = None
+        self.last_t = self.last_capture = None
         self.last_seen = None
         self.start = None
         self.headings = deque(maxlen=5)
@@ -439,6 +458,15 @@ class WindowGuidance:
                 raw_alpha, raw_lower = self.guard_free_fit(obs, guard)
                 if z is None:
                     return self._stop("missing_range")
+            capture = _number(obs.get("capture_t", t))
+            if (capture is None or capture > t or
+                    self.last_capture is not None and capture <= self.last_capture):
+                self.relock_vote = None
+                return self._stop("invalid_exposure")
+            self.last_capture = capture
+            if _fit_conflict(obs, self.cfg, compensated=True):
+                self.relock_vote = None
+                return self._stop("stereo_bias")
             if obs.get("far_guide"):
                 if obs.get("coarse_only") is not True or obs.get("precise") is not False or z is None:
                     return self._stop("await_verification")

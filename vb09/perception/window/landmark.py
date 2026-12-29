@@ -3,7 +3,7 @@ from math import acos, cos, degrees, exp, isfinite, radians
 
 import numpy as np
 
-from .guidance import _LOCK_MAX_AGE_S, _number, _same_plane, _vec, _wrap
+from .guidance import _LOCK_MAX_AGE_S, _number, _same_plane, _valid_history, _vec, _wrap
 from .guidance_boxes import _pane_quad
 from .pose import _rotation_step
 
@@ -148,6 +148,18 @@ class WindowLandmark:
             raise ValueError("changed_extent")
         return world.copy(), size[:2]
 
+    def _fresh_fraction(self, obs, stamp):
+        """独立新视角至多一票。原地滚动解只计入尚未消费的新曝光比例。"""
+        if "fit_evidence" not in obs:
+            return 1.  # 兼容未携带滚动拟合历史的观测。
+        evidence = obs["fit_evidence"]
+        if not _valid_history(evidence, stamp, self.cfg):
+            raise ValueError("invalid_fit_evidence")
+        stamps = evidence["stamps"]
+        if self.reference is None or evidence["new_view"]:
+            return 1.
+        return sum(t > self.reference[0] for t in stamps) / len(stamps)
+
     def accept(self, frame, identity, *, docked=False, dock_reference=None):
         """仅在本拍控制器已提交精锁时调用。identity 时间为控制时刻，记忆年龄按曝光算。"""
         if not self.valid or self._pose is None:
@@ -172,6 +184,7 @@ class WindowLandmark:
             if (sd is None or not 0. <= sd <= self.cfg.max_center_sigma_m
                     or sa is None or not 0. <= sa <= self.cfg.max_normal_sigma_deg):
                 return False
+            fresh = self._fresh_fraction(obs, stamp)
             when, c, n = _plane(identity)
             _, raw, normal = _plane((stamp, obs["center"], obs["normal"]))
             if when != now or not _same_plane(c, n, raw, normal):
@@ -213,7 +226,7 @@ class WindowLandmark:
         weight = min(1., gap * (self.cfg.min_hits - 1) / self.cfg.min_fit_span_s)
         if gap > self._horizon:
             self._credit = 0.
-        self._credit = min(1., self._credit + weight / self.cfg.min_hits)
+        self._credit = min(1., self._credit + fresh * weight / self.cfg.min_hits)
         self.fixed, self.reference = fixed, (stamp, c, n)
         self.accepted += 1
         self._last_seq = seq

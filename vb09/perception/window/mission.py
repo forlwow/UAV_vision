@@ -4,7 +4,7 @@ from math import cos, radians
 
 import numpy as np
 
-from .guidance import _VOTE_SPAN_S, _guard_plane, _limit, _number, _same_plane, _vec, _wrap, _yaw
+from .guidance import _VOTE_SPAN_S, _fit_conflict, _guard_plane, _limit, _number, _same_plane, _vec, _wrap, _yaw
 from .guidance_boxes import _iou
 from .guidance_link import Approach, FarConsensus, _far_support_valid, _range_only, _stop, compensate
 from .hover import WindowHover, landmark_hold
@@ -12,7 +12,7 @@ from .landmark import WindowLandmark
 from .review_wait import ReviewWait
 
 
-_CONFLICTS = ("slant_conflict", "stereo_line_conflict")
+_CONFLICTS = ("slant_conflict", "stereo_line_conflict", "stereo_bias")
 # 左右边线有歧义时冻结身份。下列冲突只否决本次运动，不能当作新的平面。
 _REJECT_FIT = ("current_view_conflict", "disparity_conflict")
 _VALID_FIT = ("fit", "collect")
@@ -634,9 +634,16 @@ class WindowMission:
         self.review_wait.check(pose)
         if not self.landmark.valid:
             self.review_wait.enabled = False
+        # 同批较早的曝光也可能进入迟到双帧或复行检查。统一在分流前标记反证。
+        if auxiliary:
+            auxiliary = tuple(dict(item, fit_reason="stereo_bias")
+                              if _fit_conflict(item.get("obs") or {}, self.cfg) else item for item in auxiliary)
         gap = frame is None and not auxiliary
         previous = self.last_packet
         if self._fresh(frame, t):
+            # 非 FPV 回放也可直接给观测包。不能让旧的 fit 标记覆盖新的共偏反证。
+            if _fit_conflict(frame.get("obs") or {}, self.cfg):
+                frame = dict(frame, fit_reason="stereo_bias")
             self.veto_prediction(frame)
             if frame.get("weak_ambiguity") or frame.get("via") == "ambiguous":
                 self.landmark.weaken(frame["seq"], frame["t"])
@@ -763,12 +770,23 @@ class WindowMission:
                     and via != "ambiguous" and not conflict):
                 self.reason = "await_pane"
                 return _stop(self.reason)
-            if measured_quad and frame.get("fit_reason") == "slant_conflict" and self._matches_ready(obs):
-                # 同一格的瞬时斜角不自洽只允许原地等候，绝不拿冲突帧的距离交接。
+            # 视差存在反证时，仅凭同格、同世界系、原始双目测量保留等待资格。
+            # 单个远距深度可以波动，横向越界、跨格或缺少右图佐证都不允许延时。
+            paired = (measured_quad and via == "yolo" and not frame.get("weak_ambiguity")
+                      and not frame.get("partial_review") and not obs.get("identity_only")
+                      and not obs.get("far_guide") and self._stereo_measurement(frame))
+            if (paired and frame.get("fit_reason") == "disparity_conflict" and self._matches_ready(obs)):
+                self.last_identity = self.last_seen = max(self.last_seen, frame["t"])
+                self.reason = "await_stereo_range"
+                return _stop(self.reason)
+            if (measured_quad and frame.get("fit_reason") in ("slant_conflict", "stereo_bias")
+                    and self._matches_ready(obs, strict=not (paired and frame.get("fit_reason") == "stereo_bias"))):
+                # 同一格的瞬时斜角冲突或视差偏差只允许原地等候，绝不拿冲突帧的距离交接。
                 # 清除旧证据，K 的截止时间不变。多格歧义和左右边线冲突仍直接退出。
                 self.conflict_at = max(self.conflict_at or frame["t"], frame["t"])
                 self.ranges.clear()
-                self.last_identity = self.last_seen = max(self.last_seen, frame["t"])
+                if frame.get("fit_reason") != "stereo_bias" or paired:
+                    self.last_identity = self.last_seen = max(self.last_seen, frame["t"])
                 self.reason = "await_pane"
                 return _stop(self.reason)
             if measured and not conflict and (not measured_quad or z is None

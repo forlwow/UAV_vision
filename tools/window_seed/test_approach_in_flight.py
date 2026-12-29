@@ -55,7 +55,7 @@ class ApproachInFlightTest(unittest.TestCase):
     def test_second_and_auxiliary_both_need_independent_matching_stereo(self):
         for key in ("latest", "auxiliary"):
             for defect in ("short_range", "center", "normal", "right", "disparity",
-                           "vertical", "pose_reset", "wrong_seq", "weak"):
+                           "vertical", "pose_reset", "wrong_seq", "weak", "bias", "history"):
                 with self.subTest(key=key, defect=defect):
                     self.prepare()
                     h = self.h
@@ -80,6 +80,10 @@ class ApproachInFlightTest(unittest.TestCase):
                         item["obs"]["reset"] = True
                     elif defect == "wrong_seq":
                         item["seq"] = self.first["seq"]
+                    elif defect == "bias":
+                        item["obs"]["fit_evidence"] = dict(conflict=True)
+                    elif defect == "history":
+                        item["obs"]["fit_evidence"] = dict(conflict=False, new_view=False, stamps=[item["t"]]*5)
                     elif defect == "weak":
                         item["obs"]["sigma_a"] = 3.
                     h.stopped(self.step(latest, auxiliary=(second,)))

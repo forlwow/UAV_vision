@@ -10,8 +10,8 @@ import numpy as np
 from vb09.perception.window.association import Association
 from vb09.perception.window.guidance_boxes import pane_candidates, pick_pane, spans_grid
 from vb09.perception.window.guidance_image import GuidanceObserver
+from vb09.perception.window.guidance import _fit_conflict
 from vb09.perception.window.mission import WindowMission, _CONFLICTS, _VALID_FIT, plane_distance
-from vb09.perception.window.pane_follow import adjacent
 from vb09.perception.window.pane_lines import stereo_pane
 from vb09.perception.window.settings import WindowSettings
 from .inspection_worker import InspectionWorker, OperatorInterrupt
@@ -99,10 +99,12 @@ class WindowTrial:
         quad, box = choice["raw_quad"], choice["box"]
         self.association = Association(self.camera)
         image = None
-        if quad is not None and (choice.get("corner_source") == "stereo_lines" or adjacent(box, eligible["boxes"])):
+        # 独窗的插件角也可能在内外沿跳变，保留点击图供下一拍双目复测。
+        if quad is not None:
             import cv2
             image = cv2.cvtColor(self._selection_pair[0], cv2.COLOR_BGR2GRAY)
-        self.association.bind(box, sensors, raw_quad=quad, click_px=(x, y), outline_image=image)
+        self.association.bind(box, sensors, raw_quad=quad, click_px=(x, y), outline_image=image,
+                              boundary_candidates=choice.get("boundary_candidates", ()))
         self.hint = TrackHint(self.settings.lost_timeout, choice["track"], self.t)
         self.observer = GuidanceObserver(self.camera, self.settings.geometry())
         self.mission.select(self.t)
@@ -261,6 +263,8 @@ class WindowTrial:
         else:
             try:
                 detection, frame, eligible = self._detect(left, sensors, right)
+                if _fit_conflict(frame.get("obs") or {}, mission.cfg):
+                    frame["fit_reason"] = "stereo_bias"
                 # 只传已提交的曝光编号和时刻。不可提前查看送达时间或在途识别结果。
                 requests = tuple((q["seq"], q["t"]) for _, q in self.pending)
                 packet, rejected, auxiliary = self._deliver(frame, delay_s)

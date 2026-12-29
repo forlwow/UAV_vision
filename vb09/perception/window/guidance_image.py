@@ -8,6 +8,7 @@ from .coarse_fit import FarGuide
 from .guidance_fit import GuidanceFit, slant_gap_deg
 from .guidance_boxes import _iou
 from .edges import refine_corners
+from .edge_alignment import measure_segments, review_segments
 from .edge_review import review_crossbar
 from .stereo import coarse_range_measurement, match_window, remeasure_sides
 from .plugin import _match
@@ -19,7 +20,7 @@ from .tracker import _check_quad
 _MAX_SLANT_GAP_DEG = 8.  # 上下边的透视方向与拟合法向不符时，舍弃本次平面。
 
 
-def _slant(gray, box, f, cx):
+def _slant(gray, box, f, cx, support=None):
     """由上下两条线的斜率差估计斜视方向，只作取景依据。"""
     import cv2
     x, y = (box[:2] + box[2:]) * .5
@@ -43,7 +44,9 @@ def _slant(gray, box, f, cx):
             choices[int(v > y)].append((score, float(v), float(slope)))
     if not all(choices):
         return None
-    (_, vt, st), (_, vb, sb) = [max(group, key=lambda e: e[0]) for group in choices]
+    (qt, vt, st), (qb, vb, sb) = [max(group, key=lambda e: e[0]) for group in choices]
+    if support is not None:
+        support.update(rows=np.array([vt, vb]), quality=min(qt, qb))
     slope = (sb - st) / (vb - vt)
     # 竖直窗框在像素列 u 上的投影高度 h(u) 与平面逆深度成正比。
     # slope = h'(x)/h(x)，恢复光轴处的高度 h(cx) 时须减去偏心项。
@@ -81,7 +84,7 @@ def _stereo_band(left, right, box, fb):
     return (depth if 2. < depth < 20. else None), n
 
 
-def _line_disparities(left, right, quad, right_quad, ds, cfg, *, conflicts=()):
+def _line_disparities(left, right, quad, right_quad, ds, cfg, *, conflicts=(), allow_missing=False):
     """复核实测右目交点。局部 NCC 不足时才补测，显式分歧不许被近似值覆盖。"""
     peer = np.asarray(right_quad, dtype=float)
     try:
@@ -100,10 +103,13 @@ def _line_disparities(left, right, quad, right_quad, ds, cfg, *, conflicts=()):
     for i, (d, a, x) in enumerate(zip(ds, lk, dx)):
         if i not in conflicts and d is None and a is not None and abs(a-x) <= 1.6:
             valid[i] = (a+x)*.5
-    ds = valid
-    if sum(d is not None for d in ds) < 3:
+    if sum(d is not None for d in valid) < 3:
+        # 仅缺测时转交分段复测。若右目交点否决了已有测量，不得换算法重试。
+        if (allow_missing and not conflicts and
+                all(v is not None or (d is None and a is None) for v, d, a in zip(valid, ds, lk))):
+            return None
         raise ValueError("stereo_line_conflict")
-    return ds
+    return valid
 
 
 class GuidanceObserver:
@@ -216,7 +222,8 @@ class GuidanceObserver:
         ray = rot @ np.r_[xy / f, 1.]
         z, count = _stereo_band(gray, other, box, f*baseline)
         band_z = z
-        obs.update(seen=True, angle=_slant(gray, box, f, cx), n=count,
+        support = {}
+        obs.update(seen=True, angle=_slant(gray, box, f, cx, support), n=count,
                    box_ray=(ray / np.linalg.norm(ray)).tolist(), optical=rot[:, 2].tolist())
         if quad is not None or remeasure:
             previous_history = self.history.previous, self.history.stamp
@@ -236,9 +243,18 @@ class GuidanceObserver:
                 else:
                     uv, stats = self.history.measure(left, np.asarray(quad, np.float32), obs["t"],
                                                      locked=locked, identified=True)
+                conflicts = set()
+                ds = match_window(left, right, uv, self.fit.cfg, self.camera, conflicts=conflicts)
+                independent = None
+                if (quad is not None and not conflicts and disputed_index is None and stats["refined_edges"] >= 3
+                        and (corner_source != "stereo_lines" or right_quad is not None)):
+                    samples = measure_segments(left, right, uv, self.camera, self.fit.cfg)
+                    if np.isfinite(samples).any():
+                        independent = samples
+                        detail["segment_disp"] = [float(d) if np.isfinite(d) else None for d in samples]
+                supplement = (independent is not None and not locked and not docked_plugin
+                              and sum(d is not None for d in ds) < 3)
                 if corner_source == "stereo_lines":
-                    conflicts = set()
-                    ds = match_window(left, right, uv, self.fit.cfg, self.camera, conflicts=conflicts)
                     if disputed_index is not None:
                         if type(disputed_index) is not int or disputed_index not in range(4):
                             raise ValueError("stereo_line_conflict")
@@ -248,7 +264,33 @@ class GuidanceObserver:
                         detail["disputed_corners"] = sorted(conflicts)
                         if len(conflicts) > 1:
                             raise ValueError("stereo_line_conflict")
-                    ds = _line_disparities(left, right, uv, right_quad, ds, self.fit.cfg, conflicts=conflicts)
+                    # 先按原顺序用右目交点和双向光流补足三角。分段只能救缺测，
+                    # 不能抢先替换已通过复核的量测，或给自己的结果重复计票。
+                    checked = _line_disparities(left, right, uv, right_quad, ds, self.fit.cfg,
+                                                conflicts=conflicts, allow_missing=supplement)
+                    if checked is not None:
+                        ds, supplement = checked, False
+                if supplement:
+                    segments = review_segments(left, right, uv, ds, independent, self.camera, self.fit.cfg,
+                                               peer=right_quad if corner_source == "stereo_lines" else None)
+                    if segments is not None:
+                        ds, independent = segments, None
+                        detail["segment_used"] = True
+                    elif corner_source == "stereo_lines":
+                        raise ValueError("stereo_line_conflict")
+                if corner_source == "stereo_lines":
+                    if followed_edges and not locked and not conflicts and support.get("quality", 1.) < .85:
+                        # 横档只剩短段时右眼可能保留更长的同一条边。先按行核实，再比较支持长度；
+                        # 不拿已有平面的法向反选，也不放宽最终的方向门限。
+                        other_box = np.r_[np.min(right_quad, axis=0), np.max(right_quad, axis=0)]
+                        peer_support = {}
+                        angle = _slant(other, other_box, f, cx, peer_support)
+                        if (angle is not None and peer_support["quality"] >= .90
+                                and peer_support["quality"] > support["quality"] + .10
+                                and np.max(abs(peer_support["rows"]-support["rows"])) <= min(1.5, self.fit.cfg.max_y_px)):
+                            dx = .5 * (other_box[0] + other_box[2]) - cx
+                            detail["left_slant_deg"] = obs["angle"]
+                            obs["angle"] = angle + degrees(atan2(dx, f) - atan2(xy[0], f))
                     if ((coarse_range or far_guide) and not locked and not docked_plugin
                             and not conflicts and quad is not None):
                         coarse_candidates = [ds]
@@ -258,9 +300,8 @@ class GuidanceObserver:
                     if revised is not None:
                         detail["initial_disp"] = ds
                         ds = revised
+                        independent = None  # 两种窄条算法采样区重叠，不能相互解除共偏反证。
                 else:
-                    conflicts = set()
-                    ds = match_window(left, right, uv, self.fit.cfg, self.camera, conflicts=conflicts)
                     # 独立双目跟边已在上面核验，不用插件的错边修复替换它。
                     # 引导的局部世界系 Y 向上，与纯定位记录的 Z 向上不同。
                     if (quad is not None and not conflicts and disputed_index is None
@@ -268,6 +309,7 @@ class GuidanceObserver:
                         review = review_crossbar(left, right, quad, uv, ds, -rot[1], self.camera, self.fit.cfg)
                         if review is not None:
                             uv, ds, detail["edge_review"] = review
+                            independent = None  # 换了边，原短段不再与当前四角对应。
                             stats["refined_edges"] = 4
                             self.history.previous = gray, uv.copy()
                 good = [d for d in ds if d is not None and d > 0]
@@ -288,6 +330,7 @@ class GuidanceObserver:
                 try:
                     fit = self.fit.add(obs["t"], p, rot, uv, ds,
                                        require_all_disp_for_translation=translation,
+                                       review_segments=independent,
                                        review_slant_deg=obs["angle"] if review or translation else None,
                                        review_peer=right_quad if review and disputed_index is None else None)
                 except ValueError as exc:
@@ -314,6 +357,15 @@ class GuidanceObserver:
                 finally:
                     if (review or translation) and self.fit.pose_review is not None:
                         detail["pose_review"] = self.fit.pose_review
+                if fit.get("fit_evidence", {}).get("conflict"):
+                    # 只返回诊断，不能经外沿、远距或下一帧的世界种子把冲突解复用为精锁。
+                    self.history.previous, self.history.stamp = previous_history
+                    fit.pop("corners_world_m", None)
+                    fit.pop("recheck_eligible", None)
+                    obs.update(fit)
+                    obs.update(precise=False, coarse_only=True, z=z, ray=obs["box_ray"])
+                    detail.update(fit_reason="stereo_bias", fit_evidence=fit["fit_evidence"])
+                    return obs, detail
                 if review and disputed_index is None:
                     try:
                         rim = self.rim.add(left, right, gray, other, uv, right_quad, obs, p, rot,

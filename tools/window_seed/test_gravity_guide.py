@@ -128,7 +128,12 @@ class GravityGuideTest(unittest.TestCase):
         self.assertTrue(guide["coarse_only"])
 
         def send(i, estimate):
-            pose = dict(t=.2*i, dt=.2, p=[0., 0., 0.], yaw=0., v=[0.]*3, R=_ROT.tolist(), pose_ok=True)
+            # 新的合成观测必须携带与包头对应的整段视图历史。
+            pose = dict(t=.2*(12+i), dt=.2, p=[0., 0., 0.], yaw=0., v=[0.]*3, R=_ROT.tolist(), pose_ok=True)
+            if "fit_evidence" in estimate:
+                record = estimate["fit_evidence"]
+                stamps = [.2*j for j in range(13+i-len(record["stamps"]), 13+i)]
+                estimate = dict(estimate, fit_evidence=dict(record, stamps=stamps))
             obs = dict(pose, **estimate, seen=True, z=4., optical=[0., 0., 1.],
                        box_ray=[0., 0., 1.], ray=[0., 0., 1.])
             return link.step(pose, [(i, obs)], measured_quad=True)[0]
