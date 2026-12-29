@@ -58,7 +58,7 @@ D7、D8 和 D5 的 6.8 m 对照均为代码复审后重新运行 Unity 的结果
 在主仓库可独立复核控制器和网页。这里的单元测试使用模拟观测，与上表的 Unity 样本分开。
 
 ```bash
-python3 -B -m unittest tools.window_seed.test_window_takeover tools.window_seed.test_guidance tools.window_seed.test_settings
+python3 -B -m unittest tools.window_seed.tests.mission.test_window_takeover tools.window_seed.tests.kit.test_guidance tools.window_seed.tests.host.test_settings
 node tools/dev/window_page_check.js --dry-run /tmp/window-hover
 ```
 

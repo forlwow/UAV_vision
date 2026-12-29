@@ -50,10 +50,14 @@ E 仍有三组未过。J2 左斜大窗在 7.779 m 因重复单角反证和视差
 
 额外运行历史基线 `tools/baseline/run_all.py --quick` 时，`judge_replay.py` 的 `sig_hva[2]` 出现浮点末位差异。在同一 Python 3.11 环境分别复跑 `3c726b82` 和 E，两份差异日志逐字节一致。未更新历史基准值。
 
-在仓库根目录可用第一条命令核查 E 版。后两条命令比较本机归档的两轮增量，需要本机归档分支。
+[模块与测试目录拆分](2026-12-29-window-refactor.md)后，118 项清单保留原路径。在仓库根目录导出 `9024d081` 到临时目录核查，可避免覆盖当前工作树。后两条命令比较两轮增量，需要本机归档分支。
 
 ```bash
-sha256sum --check --quiet docs/validation/2026-12-29-window-e.sha256
+root="$PWD"
+snapshot="$(mktemp -d)"
+git archive 9024d081 -- tools/window_seed vb09/perception/window | tar -x -C "$snapshot"
+(cd "$snapshot" && sha256sum --check --quiet "$root/docs/validation/2026-12-29-window-e.sha256")
+
 git diff --stat 9024d081 0fabdef0 -- 'tools/window_seed/*.py' 'vb09/perception/window/*.py'
 git diff --stat 0fabdef0 10f58972 -- 'tools/window_seed/*.py' 'vb09/perception/window/*.py'
 ```

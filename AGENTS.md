@@ -7,22 +7,8 @@
 | 需要了解 | 阅读入口 |
 | --- | --- |
 | 比赛要求、设备现状、用户偏好、已知问题和下一步 | [项目记忆](docs/PROJECT_MEMORY.md) |
-| 单窗当前使用早期 E 版 | [恢复核验与实验代码索引](docs/validation/2026-12-29-window-restore-e.md) · [E 参数](docs/validation/2026-12-29-window-e.json) · [源码清单](docs/validation/2026-12-29-window-e.sha256) |
-| 单窗历史实验，三角测距、粗窗位与等图控制 | [九组新旧对照与复审](docs/validation/2026-12-29-window-continuity.md) · [J2/J4 逐拍来源](docs/validation/2026-12-29-window-focus.csv) · [分阶段对照参数，仅归档版可用](docs/validation/2026-12-29-window-baseline.json) |
-| 单窗历史实验，分阶段抵近与交接 | [九组离线验收](docs/validation/2026-12-29-window-transition.md) · [新旧飞行表现](docs/validation/2026-12-29-window-transition.md#新旧代码的飞行表现) · [左下角与三角定位](docs/validation/2026-12-29-window-transition.md#左下角缺测与三角定位) · [等图与世界窗位](docs/validation/2026-12-29-window-transition.md#等图时能否沿世界窗位继续移动) · [分阶段引导设计](docs/WINDOW_GUIDANCE_TRANSITIONS.md) · [九组远距方向数据](docs/validation/2026-12-29-window-direction.csv) |
-| 单窗退步归因与两处局部回退 | [新旧插件交叉验证与 J5、J6 恢复](docs/validation/2026-12-29-window-rollback.md) · [五批数据](docs/validation/2026-12-29-window-rollback.csv) |
-| 单格窗边界、分段双目与重复偏差复核 | [九组闭环与 J2、J4 复盘](docs/validation/2026-12-29-window-boundary.md) · [分组数据](docs/validation/2026-12-29-window-boundary.csv) |
-| 大窗粗引导、窗框跟踪与动态等待 | [九组录像、闭环与复审](docs/validation/2026-12-28-window-adaptive.md) · [按距离停车等图](tools/window_seed/APPROACH.md#按距离停车等图) |
-| 单格大窗、远处换视角与错窗审计 | [两套录像和九组闭环](docs/validation/2026-12-28-window-active.md) · [大窗和上方小窗分开处理](tools/window_seed/APPROACH.md#大窗和上方小窗分开处理) |
-| 原窗编号、横档和短窗复核 | [两段短片、九组回放和闭环验收](docs/validation/2026-12-28-window-coop.md) · [插件检索提示](tools/window_seed/README.md#巡检组提供一个-python-文件) |
-| 巡检组新版插件、投影更新与法向冲突 | [九组配对回放和 Unity 验收](docs/validation/2026-12-28-window-reanchor.md) · [原窗身份边界](tools/window_seed/APPROACH.md#保持原窗身份) |
-| 连排窗刹停、局部框、远距交接与弱法向复核 | [原九组双目回放](docs/validation/2026-12-28-window-repair.md) · [可调参数与证据权限](tools/window_seed/APPROACH.md#刹停与分级复核) |
-| 世界窗位、弱歧义、到位短时保持和错窗核验 | [九组复测与 J6 延长验证](docs/validation/2026-12-27-window-landmark.md) · [门限和日志](tools/window_seed/APPROACH.md#世界窗位与弱歧义) |
-| 单格初选、到位复核、关键帧与斜窗复测 | [两套参数和 3840×1080 输入验收](docs/validation/2026-12-27-window-recovery.md) · [恢复条件](tools/window_seed/APPROACH.md#单格关联和恢复) |
-| 宿主四角复测、双目跟踪、失锁等待和同窗复核 | [九组 4 m 闭环与一分钟验收](docs/validation/2026-12-27-window-tracking.md) · [状态和时限](tools/window_seed/APPROACH.md#单格关联和恢复) |
-| 单格选窗、连排合框、歧义恢复与复杂场景 | [选窗和复核规则](tools/window_seed/APPROACH.md#单格关联和恢复) · [双目补角与九组闭环复测](docs/validation/2026-12-27-window-panes-v2.md) · [初版验收](docs/validation/2026-12-27-window-panes.md) |
-| 4 m 窗户抵近限速、到位死区、漂移和网络延迟 | [一分钟悬停与接管验收](docs/validation/2026-12-26-window-hold.md) · [悬停参数和失效处理](tools/window_seed/APPROACH.md#到位后的视觉悬停) |
-| 窗户巡检（仅离线，纯观测下限 2 m，视觉安全距离 3 m） | [地面站 4 m 联调](tools/window_seed/README.md#第一人称选窗和-4-m-抵近) · [真实插件与 Unity 验收](docs/validation/2026-12-26-window-fpv.md) · [网页接入与插件边界](tools/window_seed/APPROACH.md#网页接入与插件边界) · [边缘选窗、延迟、近距跟踪与盲段验收](docs/validation/2026-12-26-window-near.md) · [近距回放参数](tools/window_seed/README.md#近距盲段回放) · [选窗后离线引导与验收](docs/validation/2026-12-26-window-guidance.md) · [开发 PR #47](https://github.com/forlwow/UAV_vision/pull/47) · [方案 C 恢复、曝光配对和复测](docs/validation/2026-12-26-window-stability.md) · [方案 C 和验收](tools/window_seed/APPROACH.md#方案-c-开发计划) · [运行和四角接口](tools/window_seed/README.md) · [连续复核与斜视匹配](docs/validation/2026-12-25-window-recheck.md) · [首版定位](docs/validation/2026-12-25-window-position.md) |
+| 单窗 E 版，限离线 | [代码入口](README.md#单窗定位与抵近) · [巡检组接口与 4 m 联调](tools/window_seed/README.md#第一人称选窗和-4-m-抵近) · [当前参数](docs/validation/2026-12-29-window-e.json) |
+| 单窗实验与验收 | [分组测试](tools/window_seed/tests/README.md) · [拆分后九组回放](docs/validation/2026-12-29-window-refactor.md) · [原 E 版核验和源码清单](docs/validation/2026-12-29-window-restore-e.md) · [历次结论与逐组数据](docs/WINDOW_HISTORY.md) · [下一轮联调](tools/window_seed/APPROACH.md#下一轮联调) |
 | 双 PowerShell、SSH 操作提示和地面红点小屏显示 | [操作与验证](docs/validation/2026-12-16-console.md) · [终端测试](tools/terminal_output_check.py) · [图传显示测试](tools/detection_hud_test.py) |
 | 巡逻暂停续飞、V 重设 A 与移交后从头巡逻 | [操作与验证](docs/validation/2026-12-16-patrol-anchor.md) · [伪终端仿真](tools/patrol_reanchor_sim.py) |
 | 停靠后跟随移动红点、遮挡和三维位置误差 | [跟随设置与仿真](docs/validation/2026-12-16-dock-follow.md) |

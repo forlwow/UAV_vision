@@ -10,15 +10,32 @@ OWL2 / VB09 自主视觉识别与飞行控制代码（PX4 v1.12.3 + ROS Noetic +
 
 ---
 
-## 单窗定位（独立离线观测）
+## 单窗定位与抵近
 
-从同一格窗的左目四角、同步右图和采集位姿，估计窗心、法向和宽高。默认观测下限 2 m、安全距离 3 m、首次定窗视差角 0.75°。可用 `--window-params tools/window_seed/window_params.json` 载入[自定义参数](tools/window_seed/window_params.json)。以下命令运行 4.5 m 合成演示，不连接飞机。去掉 `--auto-demo` 可在本机观察台选窗。
+**单窗 E 版仅支持离线测试。** 用 `git worktree list` 找到 `feat/window-localization` 所在目录，再从该目录运行。巡检组插件独立加载，飞行比赛仍走红点或圆环流程。
+
+| 任务 | 入口与配置 |
+| --- | --- |
+| 验证 4 m 抵近 | [检测窗点选与终端 K 交接](tools/window_seed/README.md#第一人称选窗和-4-m-抵近) · [E 版参数](docs/validation/2026-12-29-window-e.json) · [巡检插件接口](tools/window_seed/README.md#巡检组提供一个-python-文件) |
+| 查看定位结果 | [纯定位观察台](tools/window_seed/README.md#先跑纯定位)使用 [window_params.json](tools/window_seed/window_params.json)，默认观测下限 2 m、安全距离 3 m、首次定窗最小视差角 0.75° |
+| 测试与回放 | [分组运行测试](tools/window_seed/tests/README.md) · [拆分后九组逐帧核对](docs/validation/2026-12-29-window-refactor.md) |
+| 对照实验 | [E 版源码与核验](docs/validation/2026-12-29-window-restore-e.md) · [九组结果与失败原因](docs/validation/2026-12-29-window-rollback.md) · [历史实验索引](docs/WINDOW_HISTORY.md) |
+
+在仓库根目录运行 4.5 m 合成定位演示。去掉 `--auto-demo` 可在本机观察台选窗。纯定位不发运动指令。
 
 ```bash
 python tools/window_seed/run_session.py --dry-run --localize-only --auto-demo
 ```
 
-[方案 C 开发计划与验收](tools/window_seed/APPROACH.md#方案-c-开发计划) · [巡检组插件和录像格式](tools/window_seed/README.md) · [室外回放结果和限制](docs/validation/2026-12-25-window-recheck.md)
+排查时从首次异常所在环节开始，按同一帧的 `seq` 和复核所用的 `source_seq` 对照[日志说明](tools/window_seed/README.md)。
+
+| 环节 | 代码 |
+| --- | --- |
+| 插件输出与选窗 | [插件进程](tools/window_seed/inspection_worker.py) · [第一人称联调](tools/window_seed/fpv.py) |
+| 同一窗格与边界 | [关联入口](vb09/perception/window/association.py) · [投影与参考更新](vb09/perception/window/association_reference.py) · [连排窗判断](vb09/perception/window/association_rows.py) · [边线跟踪](vb09/perception/window/pane_follow.py) · [多候选](vb09/perception/window/pane_hypotheses.py) |
+| 双目测距与法向 | [图像测量](vb09/perception/window/guidance_image.py) · [边线视差](vb09/perception/window/edge_alignment.py) · [拟合复核](vb09/perception/window/fit_evidence.py) |
+| 交接、停车与恢复 | [阶段调度](vb09/perception/window/mission.py) · [任务状态与观测证据](vb09/perception/window/mission_state.py) · [复核时限与投票](vb09/perception/window/mission_review.py) |
+| 运动与悬停 | [世界窗位](vb09/perception/window/landmark.py) · [引导](vb09/perception/window/guidance.py) · [配置](vb09/perception/window/settings.py) |
 
 ## TFmini Plus 下视测距台架测试（Windows）
 
