@@ -7,6 +7,11 @@
 | 需要了解 | 阅读入口 |
 | --- | --- |
 | 比赛要求、设备现状、用户偏好、已知问题和下一步 | [项目记忆](docs/PROJECT_MEMORY.md) |
+| 单窗当前使用早期 E 版 | [恢复核验与实验代码索引](docs/validation/2026-12-29-window-restore-e.md) · [E 参数](docs/validation/2026-12-29-window-e.json) · [源码清单](docs/validation/2026-12-29-window-e.sha256) |
+| 单窗历史实验，三角测距、粗窗位与等图控制 | [九组新旧对照与复审](docs/validation/2026-12-29-window-continuity.md) · [J2/J4 逐拍来源](docs/validation/2026-12-29-window-focus.csv) · [分阶段对照参数，仅归档版可用](docs/validation/2026-12-29-window-baseline.json) |
+| 单窗历史实验，分阶段抵近与交接 | [九组离线验收](docs/validation/2026-12-29-window-transition.md) · [新旧飞行表现](docs/validation/2026-12-29-window-transition.md#新旧代码的飞行表现) · [左下角与三角定位](docs/validation/2026-12-29-window-transition.md#左下角缺测与三角定位) · [等图与世界窗位](docs/validation/2026-12-29-window-transition.md#等图时能否沿世界窗位继续移动) · [分阶段引导设计](docs/WINDOW_GUIDANCE_TRANSITIONS.md) · [九组远距方向数据](docs/validation/2026-12-29-window-direction.csv) |
+| 单窗退步归因与两处局部回退 | [新旧插件交叉验证与 J5、J6 恢复](docs/validation/2026-12-29-window-rollback.md) · [五批数据](docs/validation/2026-12-29-window-rollback.csv) |
+| 单格窗边界、分段双目与重复偏差复核 | [九组闭环与 J2、J4 复盘](docs/validation/2026-12-29-window-boundary.md) · [分组数据](docs/validation/2026-12-29-window-boundary.csv) |
 | 大窗粗引导、窗框跟踪与动态等待 | [九组录像、闭环与复审](docs/validation/2026-12-28-window-adaptive.md) · [按距离停车等图](tools/window_seed/APPROACH.md#按距离停车等图) |
 | 单格大窗、远处换视角与错窗审计 | [两套录像和九组闭环](docs/validation/2026-12-28-window-active.md) · [大窗和上方小窗分开处理](tools/window_seed/APPROACH.md#大窗和上方小窗分开处理) |
 | 原窗编号、横档和短窗复核 | [两段短片、九组回放和闭环验收](docs/validation/2026-12-28-window-coop.md) · [插件检索提示](tools/window_seed/README.md#巡检组提供一个-python-文件) |

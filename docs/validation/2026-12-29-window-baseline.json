@@ -1,0 +1,10 @@
+{
+  "target_m": 4.0,
+  "max_speed_mps": 0.8,
+  "handoff_min_m": 7.0,
+  "handoff_max_m": 10.0,
+  "transition_s": 0.8,
+  "transition_wait_s": 6.0,
+  "coarse_anchor_s": 0.0,
+  "approach_prediction_s": 0.0
+}

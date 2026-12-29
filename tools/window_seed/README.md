@@ -2,17 +2,19 @@
 
 ## 第一人称选窗和 4 m 抵近
 
-[按距离停车等图](APPROACH.md#按距离停车等图) · [最新九组验收](../../docs/validation/2026-12-28-window-adaptive.md) · [前轮大窗对照](../../docs/validation/2026-12-28-window-active.md) · [选窗、双目补角与复核规则](APPROACH.md#单格关联和恢复)
+[按距离停车等图](APPROACH.md#按距离停车等图) · [当前 E 版与实验对照](../../docs/validation/2026-12-29-window-restore-e.md) · [前轮大窗对照](../../docs/validation/2026-12-28-window-active.md) · [选窗、双目补角与复核规则](APPROACH.md#单格关联和恢复)
 
 以一格大窗为目标时，在第一人称窗口点玻璃内部，避开横档和上下分格线。选到上方气窗时按 C 重选。系统不会根据尺寸自行切到下方另一格。按 K 交接后若出现「远距短侧移补充视角」，这里只在收集视角，尚未精锁。导出的 `geometry.jsonl` 用 `source_seq` 回查实际消费的图像，`evidence.source_far_baseline` 标出远距粗解，`edge_confidence` 依次记录上、右、下、左四边的支持度。
 
-本轮使用[巡检组 glass_window](https://github.com/Van1145141919810/MiniCPM-V-Van/tree/e9c1da1778b4cc748018655c3409c1f577bc9218/glass_window)。把 `inspection.py`、`quad_extract.py` 和 `onnx_detect.py` 放在同一目录，插件入口指向该版本的 `inspection.py`。本轮对照设置 `GLASS_ENGINE=torch`、`GLASS_OVERLAP=1` 和 `GLASS_WEIGHT=/实际路径/yolo26_dsE1280.pt`，插件和权重独立存放。已在运行的插件进程需要重启才能切换版本。
+本轮使用[巡检组 glass_window](https://github.com/Van1145141919810/MiniCPM-V-Van/tree/77f363e1d1e9048197b2bcf697ab5f600fe9844b/glass_window)。把 `inspection.py`、`quad_extract.py` 和 `onnx_detect.py` 放在同一目录，插件入口指向该版本的 `inspection.py`。本轮对照设置 `GLASS_ENGINE=torch`、`GLASS_OVERLAP=1` 和 `GLASS_WEIGHT=/实际路径/yolo26_dsE1280.pt`，插件和权重独立存放。已在运行的插件进程需要重启才能切换版本。
 
 只有检测窗口可以选窗。点击时优先使用巡检组单格四角，缺角时尝试左右图分别找边。无插件编号的当帧实测格会显示 `CV`，只点到检测框时提示“暂选”。两者都必须等就绪，再到终端按 K 确认。网页可分别调整确认等待时限、单帧有效期、身份丢失时限。新档案按 K 后最多等 4 s，远、中、近距同格等待默认 3、2、1.5 s，到位复核默认 5 s。单帧仍须在 0.45 s 内到达。明确冲突可以提前停车，旧档案中已设置的时限按原值生效。
 
 从 **UAV_vision 仓库根目录** 运行本节命令。仅限本机，窗户入口强制使用 `--mode 1 --dry-run`。需要 NumPy、有桌面显示支持的 OpenCV、巡检组交付的可信 Python 插件及其本地依赖和权重。建议安装 Pillow 和微软雅黑或 Noto Sans CJK，没有中文字体时检测窗口使用英文。无需 ROS，未注册实飞目标。详见[交接流程](APPROACH.md#巡逻到-4-m-的离线流程)和[验收记录](../../docs/validation/2026-12-26-window-fpv.md)。
 
 **配置可以提前完成。** 在本机打开模拟监控，浏览器进入「起飞配置 → 目标 → 窗户」。预检通过后导出 `window.json`。不传档案时用同一套默认参数。导出后可关掉浏览器，观测过程中只用检测窗口和控制终端。
+
+**当前为早期 E 版。** 用[封存的 E 版参数](../../docs/validation/2026-12-29-window-e.json)或从当前网页重新导出。分阶段和短时续行实验的档案含有 E 版不支持的字段，直接导入会报错。抵近期间等图停车，`hover_prediction_s` 只在到位后用于短时沿窗面保持。详见[原九组成绩](../../docs/validation/2026-12-29-window-rollback.md)。
 
 速度上限默认和最大均为 **0.8 m/s**。老档案若为 1.2 m/s，先在 JSON 里将 `max_speed_mps` 改为 0.8 或更低再导入，或从网页恢复默认值后重新导出。悬停参数位于折叠的「到位悬停」中，旧档案缺省项使用新默认值。
 
