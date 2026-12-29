@@ -17,15 +17,17 @@ def build(out):
                                 "guidance_boxes",
                                 "guidance_link", "guidance_blind", "pane_rim", "coarse_fit", "coarse_direction", "rim_edges"))
     with ZipFile(out, "w", ZIP_DEFLATED) as z:
-        for name in ("check.py", "pair.py", "provider.py", "handoff.py", "test_handoff.py",
-                     "stage.py", "example_stage.py", "test_stage.py", "desk.py", "desk.html",
-                     "test_desk.py", "run_session.py", "test_session.py", "test_position.py", "test_temporal.py",
-                     "test_stereo.py", "test_supplement.py", "test_reacquire.py", "test_pose.py",
-                     "test_plugin_corners.py", "guidance_replay.py", "test_guidance.py", "test_guidance_image.py",
-                     "test_guidance_boxes.py", "near_replay.py", "test_guidance_blind.py", "test_guidance_link.py",
-                     "window_plan.json", "window_params.json",
-                     "window_plan_near.json", "APPROACH.md", "README.md"):
+        for name in ("check.py", "pair.py", "provider.py", "handoff.py", "stage.py", "example_stage.py",
+                     "desk.py", "desk.html", "run_session.py", "guidance_replay.py", "near_replay.py",
+                     "window_plan.json", "window_params.json", "window_plan_near.json", "APPROACH.md", "README.md"):
             z.write(HERE / name, "window_observation/" + name)
+        # 仓库分组存放，交付包仍可在根目录运行 unittest discover。
+        for name in ("test_handoff.py", "test_stage.py", "test_desk.py", "test_session.py",
+                     "test_position.py", "test_temporal.py", "test_stereo.py", "test_supplement.py",
+                     "test_reacquire.py", "test_pose.py", "test_plugin_corners.py", "test_guidance.py",
+                     "test_guidance_image.py", "test_guidance_boxes.py", "test_guidance_blind.py",
+                     "test_guidance_link.py"):
+            z.write(HERE / "tests" / "kit" / name, "window_observation/" + name)
         for name in files:
             z.write(ROOT / name, "window_observation/" + name)
 
