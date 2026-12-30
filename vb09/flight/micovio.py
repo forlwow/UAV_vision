@@ -305,10 +305,7 @@ class Monitor:
     def _fusion(self, console):
         text = self._read(console, "listener estimator_status_flags")
         _topic(text, "estimator_status_flags", 2.)
-        data = bench.fields(text)
-        bench.require(data.get("cs_ev_pos") == data.get("cs_ev_yaw") == "True"
-                      and data.get("reject_hor_pos") == data.get("reject_yaw") == "False",
-                      "视觉位置或航向未融合，或估计器拒绝观测")
+        bench.check_fusion(bench.fields(text))
 
     def _prepare(self, console):
         self._ground()
@@ -316,6 +313,7 @@ class Monitor:
         version = self._read(console, "ver all")
         bench.require(bench.FIRMWARE in version and "PX4_FMU_V4" in version, "未核对的 PX4 固件")
         bench.require(not self.stop.is_set(), "预检已取消")
+        bench.check_profile(console)
         lp = bench.param(console, "MAV_ODOM_LP")[0]
         bench.require(lp in (0, 1), "未知 MAV_ODOM_LP")
         previous = 0
@@ -325,8 +323,7 @@ class Monitor:
             self._fusion(console)
             local = self._read(console, "listener vehicle_local_position")
             _topic(local, "vehicle_local_position", .5)
-            data = bench.fields(local)
-            bench.require(data.get("xy_valid") == data.get("v_xy_valid") == "True", "PX4 水平定位无效")
+            bench.check_local(bench.fields(local))
             visual = read_visual(self._read(console, "listener vehicle_visual_odometry"))
             bench.require(visual[0] > previous, "视觉采样时间停滞")
             previous = visual[0]

@@ -6,6 +6,7 @@
 
 | 需要了解 | 阅读入口 |
 | --- | --- |
+| MicoVIO 视觉主高与机载入口 | [已保存参数、单源自启、双端部署与预检](docs/validation/2026-12-30-micovio-z.md) |
 | 比赛要求、设备现状、用户偏好、已知问题和下一步 | [项目记忆](docs/PROJECT_MEMORY.md) |
 | 定位源与双终端 | [VINS / MicoVIO 接口](vb09/flight/localization.py) · [方案 B 飞前控制台检查与飞行定位保护](docs/validation/2026-12-30-window-live.md#2-定位源与边界) · [网页与双终端](docs/validation/2026-12-30-window-live.md#3-网页与两个笔记本终端) |
 | 单窗 4 m 实验 | [实时链路、MicoVIO、接管和现场检查](docs/validation/2026-12-30-window-live.md) · [代码入口](README.md#单窗定位与抵近) · [巡检组接口与 4 m 联调](tools/window_seed/README.md#第一人称选窗和-4-m-抵近) · [当前参数](docs/validation/2026-12-29-window-e.json) |

@@ -16,10 +16,16 @@ import micovio as m
 
 FLAGS = """cs_ev_pos: True
 cs_ev_yaw: True
+cs_ev_hgt: True
+cs_baro_hgt: False
+cs_rng_hgt: False
+cs_gps_hgt: False
+cs_ev_vel: False
+reject_ver_pos: False
 reject_hor_pos: False
 reject_yaw: False"""
 VISUAL = "x: 0\ny: 0\nz: -0.08\nvx: 0\nvy: 0\nvz: 0"
-LOCAL = "xy_valid: True\nv_xy_valid: True"
+LOCAL = "xy_valid: True\nv_xy_valid: True\nz_valid: True\nv_z_valid: True\nz: -0.06\nvz: 0"
 
 
 def options(**kw):
@@ -42,7 +48,7 @@ class Bench(m.Aircraft):
         self.ros = SimpleNamespace(get_param=lambda *a: "udp", ROSException=OSError)
         self.nodes = {m.CONTROL, *m.PLANNER, "/stereo_cam", "/captain", "/sys_monitor"}
         self.runtime = 921600
-        self.saved = 57600
+        self.saved = 921600
         self.actions = []
         self.t = 100
         self.freeze = False
@@ -59,6 +65,9 @@ class Bench(m.Aircraft):
 
     def close(self):
         self.opened = False
+
+    def ground(self):
+        pass
 
     def idle(self):
         pass
@@ -80,7 +89,7 @@ class Bench(m.Aircraft):
             return "725/1546 parameters used."
         if cmd.startswith("param show "):
             key = cmd.split()[-1]
-            v = {m.BAUD: self.saved, "MAV_1_CONFIG": 101, "MAV_1_FORWARD": 0,
+            v = {**m.VISION_PROFILE, m.BAUD: self.saved, "MAV_1_CONFIG": 101, "MAV_1_FORWARD": 0,
                  "EKF2_EV_POS_X": 0, "EKF2_EV_POS_Y": 0, "EKF2_EV_POS_Z": 0}[key]
             return "x %s %s [691,1236] : %d\n" % ("+" if v == 921600 else " ", key, v)
         if cmd == "param set SER_TEL1_BAUD 921600":
@@ -136,6 +145,58 @@ class Startup(unittest.TestCase):
         self.kill.assert_not_called()
         self.assertFalse(self.air.actions)
 
+    def test_only_drag_bit_may_differ(self):
+        for mask, marker in [(24, "x +"), (24, "x *"), (25, "x +"), (40, "x +"), (312, "x +")]:
+            def read_param(console, key):
+                return (mask, marker) if key == "EKF2_AID_MASK" else (m.VISION_PROFILE[key], "x +")
+            with self.subTest(mask=mask, marker=marker), patch.object(m, "param", side_effect=read_param):
+                if mask == 24 and marker == "x +":
+                    m.check_profile(self.air)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "EKF2_AID_MASK"):
+                        m.check_profile(self.air)
+
+    def test_delayed_first_packet(self):
+        self.air.nodes.add(m.VINS)
+        with patch.object(m, "uart", side_effect=[(921600, None), (921600, (1, 250)),
+                          (921600, (2, 1)), (921600, (3, 1)), (921600, (4, 1))]):
+            m.run(self.air, options())
+        self.kill.assert_called_once()
+        self.assertFalse(self.air.actions)
+
+    def test_cold_timeout_preserves_nodes(self):
+        self.air.nodes.add(m.VINS)
+        with patch.object(m, "uart", return_value=(921600, None)):
+            with self.assertRaisesRegex(RuntimeError, "保留原节点"):
+                m.run(self.air, options())
+        self.kill.assert_not_called()
+        self.assertFalse(self.air.actions)
+
+    def test_cold_wait_stops_on_state_change(self):
+        with patch.object(m, "uart", return_value=(921600, None)), \
+                patch.object(self.air, "ground", side_effect=RuntimeError("mode changed")):
+            with self.assertRaisesRegex(RuntimeError, "mode changed"):
+                m.run(self.air, options())
+        self.kill.assert_not_called()
+        self.assertFalse(self.air.actions)
+
+    def test_profile_mismatch_preserves_nodes(self):
+        self.air.saved = 57600
+        with self.assertRaisesRegex(RuntimeError, "SER_TEL1_BAUD"):
+            m.run(self.air, options())
+        self.kill.assert_not_called()
+        self.assertFalse(self.air.actions)
+
+    def test_vertical_guard(self):
+        for key in ("cs_ev_hgt", "cs_baro_hgt", "cs_rng_hgt", "cs_gps_hgt", "reject_ver_pos", "cs_ev_vel"):
+            d = m.fields(FLAGS)
+            d[key] = "False" if d[key] == "True" else "True"
+            with self.assertRaises(RuntimeError):
+                m.check_fusion(d)
+        for key in ("z_valid", "v_z_valid", "z", "vz"):
+            with self.assertRaises(RuntimeError):
+                m.check_local(dict(m.fields(LOCAL), **{key: "nan"}))
+
     def test_graph_blockers(self):
         for topic in ("/mavros/vision_pose/pose", "/mavros/setpoint_raw/local", "/mavros/odometry/out",
                       "/mavros/rc/override"):
@@ -176,7 +237,7 @@ class Startup(unittest.TestCase):
         self.assertFalse(self.air.actions)
 
     def test_default_and_decline_leave_everything(self):
-        self.air.runtime = 57600
+        self.air.runtime = self.air.saved = 57600
         self.air.nodes.add(m.VINS)
         with self.assertRaisesRegex(RuntimeError, "57600|台架切换"):
             m.run(self.air, options())
@@ -187,7 +248,7 @@ class Startup(unittest.TestCase):
         self.assertFalse(self.air.actions)
 
     def test_explicit_temporary_switch(self):
-        self.air.runtime = 57600
+        self.air.runtime = self.air.saved = 57600
         self.air.nodes.add(m.VINS)
         with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="BENCH"):
             m.run(self.air, options(bench_switch=True, stop_stereo=True, stop_captain=True))
@@ -197,7 +258,7 @@ class Startup(unittest.TestCase):
 
     def test_rollback_when_reboot_cancelled(self):
         self.air.nodes.clear()
-        self.air.runtime = 57600
+        self.air.runtime = self.air.saved = 57600
         with patch.object(self.air, "idle", side_effect=[None, RuntimeError("moved"), None]):
             with self.assertRaisesRegex(RuntimeError, "moved"):
                 m.temporary_switch(self.air)
@@ -206,7 +267,7 @@ class Startup(unittest.TestCase):
 
     def test_new_vision_input_despite_fusion_off(self):
         self.air.nodes.clear()
-        self.air.runtime = 57600
+        self.air.runtime = self.air.saved = 57600
         read = self.air.read
         with patch.object(self.air, "read", side_effect=lambda cmd, **kw:
                           "timestamp: 100 (0.01 seconds ago)" if cmd == "listener vehicle_visual_odometry"
@@ -217,7 +278,7 @@ class Startup(unittest.TestCase):
 
     def test_reconnect_failure_never_double_reboots(self):
         self.air.nodes.clear()
-        self.air.runtime = 57600
+        self.air.runtime = self.air.saved = 57600
         self.air.lost = True
         with self.assertRaisesRegex(RuntimeError, "重连失败"):
             m.temporary_switch(self.air)

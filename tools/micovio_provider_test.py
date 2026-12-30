@@ -37,12 +37,22 @@ FLAGS = """TOPIC: estimator_status_flags
 timestamp: 292779487  (0.281295 seconds ago)
 cs_ev_pos: True
 cs_ev_yaw: True
+cs_ev_hgt: True
+cs_baro_hgt: False
+cs_rng_hgt: False
+cs_gps_hgt: False
+cs_ev_vel: False
+reject_ver_pos: False
 reject_hor_pos: False
 reject_yaw: False"""
 LOCAL = """TOPIC: vehicle_local_position
 timestamp: 292768223 (0.007311 seconds ago)
 xy_valid: True
-v_xy_valid: True"""
+v_xy_valid: True
+z_valid: True
+v_z_valid: True
+z: -0.06
+vz: 0"""
 
 
 def packet(msgid, data, now):
@@ -72,6 +82,9 @@ class Console:
         self.calls.append(cmd)
         if cmd == "ver all":
             return "PX4_FMU_V4 " + m.bench.FIRMWARE
+        key = cmd.split()[-1]
+        if cmd.startswith("param show ") and key in m.bench.VISION_PROFILE:
+            return "x + %s [200,1230] : %d" % (key, m.bench.VISION_PROFILE[key])
         if cmd == "param show MAV_ODOM_LP":
             return "x MAV_ODOM_LP [203,1234] : %d" % self.lp
         if cmd == "mavlink status":
@@ -194,6 +207,11 @@ class Provider(unittest.TestCase):
             self.assertAlmostEqual(actual, expected)
         self.s._callback(odometry(self.c.now, kind=8))
         self.assertIn("非视觉", self.s.fault)
+
+    def test_height_not_fused(self):
+        self.c.flags = FLAGS.replace("cs_ev_hgt: True", "cs_ev_hgt: False")
+        with self.assertRaisesRegex(RuntimeError, "视觉主高"):
+            self.s._prepare(self.c)
 
     def test_graph_conflict(self):
         master = Mock()

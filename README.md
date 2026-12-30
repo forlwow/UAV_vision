@@ -72,7 +72,7 @@ python tools/tfmini_plus_check.py --port COM5 --seconds 15 --csv tfmini_test.csv
 ```bash
 # 在机上本版本项目根目录启动或复用后台。先确认 MANUAL、静止落地、未解锁
 # 默认同时启动 TFmini Plus（config/tfmini_plus.json）并加载 config/ground_clearance.yaml；可用 --no-tfmini 跳过
-# 交互提示直接回车采用默认值（上位机 192.168.2.67、本脚本所在仓库、VINS、gate_gcs + reddot）
+# 交互提示直接回车采用默认值（上位机 192.168.2.67、本脚本所在仓库、MicoVIO、gate_gcs + reddot）
 ./scripts/start_all.sh
 
 # 也可跳过询问直接用默认，或传参覆盖；也可单独启动某一个窗口：
@@ -83,7 +83,7 @@ tmux attach -t uav   # 仅查看后台，Ctrl+b d 退出。切换定位须用项
 
 ### 1. 选择定位源
 
-默认红点与原生 VINS。换用已经接入 UART2 的 MicoVIO 时，在上述启动命令加 `--localization micovio`。窗户另加 `--target window`，详见[双终端步骤](docs/validation/2026-12-30-window-live.md#3-网页与两个笔记本终端)。不要再手动重跑 VINS 或重复打开 MAVROS 串口。定位源只能在落地上锁后切换。网页选择须与后台一致。
+默认红点与 [MicoVIO 视觉主高度](docs/validation/2026-12-30-micovio-z.md)。脚本只核对已保存的 921600 与实际视觉融合。切回原生 VINS 前须先恢复飞控 57600 和气压主高，重启确认单源后加 `--localization vins`。窗户另加 `--target window`，详见[双终端步骤](docs/validation/2026-12-30-window-live.md#3-网页与两个笔记本终端)。不要再手动重跑 VINS 或重复打开 MAVROS 串口。定位源只能在落地上锁后切换。网页选择须与后台一致。
 
 ### 2. 视觉识别链路
 

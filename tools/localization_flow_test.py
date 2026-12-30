@@ -79,7 +79,10 @@ class FlowTest(unittest.TestCase):
         out = self.command(*shell, "--target", "window", "--localization", "micovio")
         self.assertIn("window_live.py air --live", out)
         self.assertNotIn("run_vision.py", out)
-        self.assertIn("run_vision.py gate_gcs", self.command(*shell))
+        default = self.command(*shell)
+        self.assertIn("run_vision.py gate_gcs", default)
+        self.assertIn("视觉主高", default)
+        self.assertIn("stereo120", self.command(*shell, "--localization", "vins"))
         for extra in (("--bench-switch",), ("--target", "window", "--mode", "gate"),
                       ("--micovio", "--localization", "vins")):
             self.command(*shell, *extra, ok=False)

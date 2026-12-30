@@ -55,19 +55,50 @@ def fresh(s, limit):
     return int(match[1])
 
 
-def check_sample(visual, flags, local):
+# 日常入口与飞前检查共用。临时台架切换仍允许原有气压主高。
+VISION_PROFILE = {BAUD: 921600, "EKF2_AID_MASK": 56, "EKF2_HGT_MODE": 3,
+                  "EKF2_RNG_AID": 0, "MPC_ALT_MODE": 0}
+
+
+def check_profile(console):
+    for key, expected in VISION_PROFILE.items():
+        value, marker = param(console, key)
+        # 本机 PX4 1.12 的 bit 5 只控制多旋翼阻力融合。其他位变化仍需复核。
+        allowed = (expected, expected ^ (1 << 5)) if key == "EKF2_AID_MASK" else (expected,)
+        require(value in allowed and "*" not in marker,
+                "%s=%s (%s)，需要已保存的 %s" % (key, value, marker, " 或 ".join(map(str, allowed))))
+        if value != expected:
+            print("[定位] EKF2_AID_MASK=24，未启用阻力融合，继续核对实际视觉融合。", file=sys.stderr)
+
+
+
+def check_fusion(status, vision_height=True):
+    require(status.get("cs_ev_pos") == status.get("cs_ev_yaw") == "True"
+            and status.get("reject_hor_pos") == status.get("reject_yaw") == "False",
+            "视觉位置或航向未融合，或估计器拒绝观测")
+    if vision_height:
+        require(status.get("cs_ev_hgt") == "True" and all(status.get(k) == "False" for k in
+                ("reject_ver_pos", "cs_baro_hgt", "cs_rng_hgt", "cs_gps_hgt", "cs_ev_vel")),
+                "需要视觉主高且未拒绝垂直位置，关闭其他主高度与视觉速度融合")
+
+
+def check_local(data, vision_height=True):
+    require(data.get("xy_valid") == data.get("v_xy_valid") == "True", "PX4 水平位置或速度无效")
+    if vision_height:
+        require(data.get("z_valid") == data.get("v_z_valid") == "True"
+                and all(math.isfinite(float(data.get(key, "nan"))) for key in ("z", "vz")),
+                "PX4 高度或垂直速度无效")
+
+
+def check_sample(visual, flags, local, vision_height=True):
     stamp = fresh(visual, .25)
     data = fields(visual)
     require(all(math.isfinite(float(data.get(k, "nan"))) for k in ("x", "y", "z", "vx", "vy", "vz")),
             "视觉位姿或速度无效，不能确认 MicoVIO")
     fresh(flags, 2)
-    status = fields(flags)
-    require(status.get("cs_ev_pos") == status.get("cs_ev_yaw") == "True"
-            and status.get("reject_hor_pos") == status.get("reject_yaw") == "False",
-            "视觉位置或航向未融合，或估计器拒绝观测")
+    check_fusion(fields(flags), vision_height)
     fresh(local, .5)
-    require(fields(local).get("xy_valid") == fields(local).get("v_xy_valid") == "True",
-            "PX4 水平位置或速度无效")
+    check_local(fields(local), vision_height)
     return stamp
 
 
@@ -246,7 +277,7 @@ def temporary_switch(air):
             print("未确认恢复，启动值可能仍为 921600，请勿重启机载端或运行 VINS。", file=sys.stderr)
 
 
-def verify(air, targets, check_only=False):
+def verify(air, targets, check_only=False, vision_height=True):
     c = air.console
     previous = None
     deadline = time.monotonic() + 22
@@ -259,9 +290,10 @@ def verify(air, targets, check_only=False):
             require(peer and peer[1] < 250, "UART2 没有新鲜的系统 1 / 组件 197 报文")
             stamp = check_sample(c.read("listener vehicle_visual_odometry"),
                                  c.read("listener estimator_status_flags"),
-                                 c.read("listener vehicle_local_position"))
+                                 c.read("listener vehicle_local_position"), vision_height)
             if previous and peer[0] > previous[0] and stamp > previous[1]:
-                print("UART2 @921600，组件 197 和视觉时间戳持续更新，PX4 已融合视觉位置和航向。")
+                print("UART2 @921600，组件 197 持续更新，PX4 已融合视觉位置和航向。"
+                      + ("视觉主高和垂直状态有效。" if vision_height else "台架未核验主高度。"))
                 return
             previous = (peer[0], stamp)
             reason = "接收计数或采样时间没有前进"
@@ -270,6 +302,22 @@ def verify(air, targets, check_only=False):
             reason = str(exc)
         require(time.monotonic() < deadline, reason)
         time.sleep(.5)
+
+
+def wait_for_peer(air, targets):
+    """冷启动可能尚未收到首帧。确认对端前保留现有节点，等待期间不改变配置。"""
+    deadline = time.monotonic() + 22
+    print("等待 MicoVIO 初始化，暂时保留原节点。", flush=True)
+    while time.monotonic() < deadline:
+        air.ground()
+        inspect_graph(air.graph(), targets)
+        baud, peer = uart(air.console.read("mavlink status"))
+        require(baud == 921600, "等待期间 UART2 运行速率改变")
+        if peer and peer[1] < 250:
+            air.idle()
+            return
+        time.sleep(.5)
+    raise RuntimeError("未见组件 197 的新报文，已保留原节点，请检查模块供电和串口")
 
 
 def run(air, args):
@@ -285,28 +333,37 @@ def run(air, args):
     print("UART2 实际 %d，参数 %d，MAVROS 地面站 %s" %
           (baud, param(c, BAUD)[0], air.ros.get_param("/mavros/gcs_url", "未知")))
     if args.vins_guard:
-        require(baud == 57600 and not peer, "拒绝启动 VINS，请先恢复 UART2 至原始 57600 并确认单源")
+        require(baud == 57600 and not peer and param(c, BAUD)[0] == 57600
+                and param(c, "EKF2_HGT_MODE")[0] == 0,
+                "拒绝启动 VINS，请先恢复运行与保存的 57600 和气压主高并确认单源")
         inspect_graph(air.graph(), [CONTROL, VINS])
         return
     print("检测到待停节点", sorted(set(targets).intersection(inspect_graph(air.graph(), targets))))
     require(baud == 921600 or (baud == 57600 and args.bench_switch),
             "未切换到 921600。已保留原节点，台架切换须显式选择 --bench-switch")
+    if not args.bench_switch:
+        check_profile(c)
     if not args.check_only:
         if baud == 57600:
             require(not peer, "UART2 连接状态异常")
             check_switch(c)
             require(sys.stdin.isatty() and input("将临时写入波特率并重启飞控一次。确认已接 MicoVIO、拆桨或隔离动力，输入 BENCH 继续 > ") == "BENCH",
                     "未确认台架条件，取消切换")
-        if baud == 921600:
-            require(peer and peer[1] < 250, "未见组件 197 的新报文，保留原节点，待模块初始化后重试")
+        if baud == 921600 and (not peer or peer[1] >= 250):
+            wait_for_peer(air, targets)
+            if not args.bench_switch:
+                check_profile(c)
         air.cleanup(targets)
         if baud == 57600:
             temporary_switch(air)
-    verify(air, [] if args.check_only else targets, args.check_only)
+    verify(air, [] if args.check_only else targets, args.check_only, not args.bench_switch)
     print("当前视觉偏移，前 / 右 / 下 (m)", *(param(c, "EKF2_EV_POS_" + axis)[0] for axis in "XYZ"))
     air.idle()
     inspect_graph(air.graph(), [CONTROL] if args.check_only else [])
-    print("仅台架定位检查。未改融合和安装偏移，未接管巡逻预检与断流保护，不能据此起飞。")
+    if args.bench_switch:
+        print("临时台架模式，未验证主高度配置，禁止起飞。")
+    else:
+        print("定位检查通过，未修改飞控参数。仍需执行任务预检。")
 
 
 def main():
@@ -330,8 +387,12 @@ def main():
             print("只停以下在运行的节点", *stop_list(args))
         if args.bench_switch:
             print("仅 57600 且人工确认 BENCH 后临时切换，重启飞控一次，恢复启动值。")
-        if not args.planner_only:
+        if args.vins_guard:
+            print("检查 UART2 运行与保存均为 57600、气压主高和单源。")
+        elif not args.planner_only:
             print("检查 UART2 @921600、组件 197、视觉里程计和 EKF 融合。")
+            if not args.bench_switch:
+                print("只读检查视觉主高、Z/VZ 有效和已保存参数", VISION_PROFILE, "（阻力位可不同）")
         return
     air = Aircraft()
     try:

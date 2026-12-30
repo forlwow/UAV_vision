@@ -15,7 +15,7 @@ usage() {
   --dir <路径>                  项目路径（默认: ${DEFAULT_PROJ_DIR}）
   --mode <模式>                 视觉模式 gate_gcs / gate / aruco（默认: ${DEFAULT_VISION_MODE}）
   --target <目标>               目标类型 reddot / ring / window（默认: ${DEFAULT_TARGET_KIND}）
-  --localization <源>           vins（默认）或 micovio，后者需要已配置好的 UART2
+  --localization <源>           micovio（默认，UART2 921600、视觉主高）或 vins
   --micovio                     等同于 --localization micovio
   --dry-run                     仅预览，不访问 ROS、飞控、tmux 或启动记录
   --fcu <串口>                  飞控串口（默认: ${DEFAULT_FCU_URL}）
@@ -49,7 +49,7 @@ while (( $# )); do
     esac
     shift
 done
-source_name="${source_name:-vins}"
+source_name="${source_name:-micovio}"
 
 echo "================================================================"
 echo "  VB09 机载服务一键启动 (tmux session: ${UAV_SESSION})"
