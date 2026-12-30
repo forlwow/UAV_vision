@@ -130,8 +130,9 @@ function renderHeightControl(t) {
         : `激光定高 ${laser.reason} · 目标 ${fx(laser.target_m, 2)} m · 滤波 ${fx(laser.filtered_m, 2)} m · 指令 ${fx(laser.vz, 2)} m/s`;
       lines.push(label + (waiting ? ` · 剩余 ${fx(laser.remaining_s, 2)} s · 已恢复 ${laser.resumes} 次` : ""));
       if (waiting && nz(laser.laser_minus_local_m)) {
-        const check = nz(laser.laser_minus_vins_m) ? fx(laser.laser_minus_vins_m, 2) + " m" : "未参与";
-        lines.push(`高度增量差 · 激光减局部 Z ${fx(laser.laser_minus_local_m, 2)} m · 激光减 VINS ${check}`);
+        const visualDiff = laser.laser_minus_visual_m ?? laser.laser_minus_vins_m;
+        const check = nz(visualDiff) ? fx(visualDiff, 2) + " m" : "未参与";
+        lines.push(`高度增量差 · 激光减局部 Z ${fx(laser.laser_minus_local_m, 2)} m · 激光减视觉 ${check}`);
       }
       fault ||= !!laser.fault;
       warn ||= !fault && laser.reason !== "正常";
@@ -510,7 +511,8 @@ function renderSafety(t) {
       v.dz = z; v.horiz = Math.hypot(x, y); v.tilt = S.pose.tilt; v.pose_age = S.pose.age;
     }
     if (S.vel) v.horiz_v = Math.hypot(S.vel.x, S.vel.y);
-    v.odom_age = S.ages ? S.ages.vins : null;
+    v.odom_age = t?.localization ? t.localization.age_s
+      : S.startup_localization === "vins" || S.mode === "fake" ? S.ages?.vins : null;
     v.batt_v = S.batt_v;
     v.max_tilt = p.MAX_TILT_DEG; v.max_height = p.MAX_HEIGHT;
     const pe = d.phase_envelope || {};
@@ -526,16 +528,24 @@ function renderSafety(t) {
   const full = 4.2 * cells;
   const deb = v.deb || {};
   const armed = !!mv.armed;
+  const loc = t?.localization;
+  const mico = (loc?.source || S.startup_localization) === "micovio";
+  const noRaw = mico && !(loc?.preflight_checked === true && loc.mav_odom_lp === 1);
   const rows = [
     ["倾角", "停桨", v.tilt, v.max_tilt, "°", 1, deb.tilt],
     ["高度", "缓降", v.dz, v.max_height, "m", 2, deb.height],
     ["水平", "缓降", v.horiz, v.horiz_lim, "m", 2, deb.horiz],
     ["水平速度", "缓降", v.horiz_v, v.vel_lim, "m/s", 2],
     ["位姿延迟", "缓降", nz(v.pose_age) ? v.pose_age * 1000 : null, nz(v.pose_stale) ? v.pose_stale * 1000 : null, "ms", 0],
-    ["VINS断供", armed ? "缓降" : "未解锁", nz(v.odom_age) ? v.odom_age * 1000 : null, nz(v.vision_lost) ? v.vision_lost * 1000 : null, "ms", 0, null, !armed],
+    noRaw ? ["原始视觉"] : ["视觉断供", armed ? "缓降" : "未解锁", nz(v.odom_age) ? v.odom_age * 1000 : null, nz(v.vision_lost) ? v.vision_lost * 1000 : null, "ms", 0, null, !armed],
     ["位姿跳变", "缓降", nz(v.jump) ? v.jump * 100 : null, nz(v.jump_max) ? v.jump_max * 100 : null, "cm", 1],
   ];
   let html = rows.map(([lbl, kind, cur, lim, u, dp, n, na]) => {
+    if (lbl === "原始视觉") {
+      const text = loc?.preflight_checked === true && loc.mav_odom_lp === 0
+        ? "仅监测融合定位，无法独立确认原始流" : "等待任务核实回传模式";
+      return `<div class="srow"><div class="lbl">${lbl}</div><div class="small info" style="grid-column:span 2">${text}</div></div>`;
+    }
     const ok = nz(cur) && nz(lim) && lim > 0;
     const f = ok ? cur / lim : 0;
     const cls = !ok ? "" : f >= 1 ? "bad" : f >= 0.8 ? "warn" : "";

@@ -47,7 +47,7 @@ GATE_KNOBS = [
               "停靠 = 识别后飞到目标前方 (停靠距离) 停住对正, 悬停 (停靠悬停) 记录检测, 不冲刺 —— 测检测稳定性用 "
               "(不填 = 冲刺; 旧写法 set.GATE_SHADOW = True 等同于 影子)"),
     dict(key="target", tasks=["gate"], type="choice", unit="", label="目标类型", group="穿环",
-         choices=["环", "红点"],
+         choices=["环", "红点", "窗户"],
          help="飞行脚本按哪种目标判定识别结果 (→ TARGET_KIND, vb09/perception/registry.py)。"
               "桥 (run_vision.py --target) 要用同一种, 不一致会被强制 SIM。不填 = 环"),
     dict(key="dock_dist", tasks=["gate"], section="dock", type="float", unit="m", label="停靠距离", group="穿环",
@@ -116,7 +116,7 @@ GATE_KNOBS = [
 # 任务模式旋钮 → C.MISSION_MODE。2026-11-06 起来自 vb09/flight/mode_spec.py (不再手写)
 MODE_NAMES = dict(_ms.LABEL_TO_MODE)
 # 目标类型旋钮 → C.TARGET_KIND (registry 的键)。2026-11-05: 以前档案里设不了 (set. 只认数值 / 开关)
-TARGET_NAMES = {"环": "ring", "红点": "reddot"}
+TARGET_NAMES = {"环": "ring", "红点": "reddot", "窗户": "window"}
 
 # 穿环旋钮 → 参数 (一对一)
 GATE_KNOB_PARAM = {
@@ -235,7 +235,7 @@ def _build_gate_overrides(knobs, view):
     tg = knobs.get("target")
     if tg is not None:
         ov["TARGET_KIND"] = TARGET_NAMES[tg]
-        rep.append("目标类型: %s (TARGET_KIND = %s; 桥要 run_vision.py --target %s)"
+        rep.append("窗户使用 gcs_gate.py --target window --mode 2 和 SSH 的 --window-live 专用入口" if tg == "窗户" else "目标类型: %s (TARGET_KIND = %s; 桥要 run_vision.py --target %s)"
                    % (tg, TARGET_NAMES[tg], TARGET_NAMES[tg]))
     # ★2026-10-30 任务模式。影子同时置 GATE_SHADOW (识别接受 sim 帧 / 摘要 / 网页开关都按它)
     md = knobs.get("mode")
@@ -648,7 +648,7 @@ def _start_line(gt):
     return "起跑点        动态: 离环 [%.2f, %.2f] m 就地起跑, 近了后退 / 远了前进" % (lo, hi)
 
 
-def _gate_lines(g, d):
+def _gate_lines(g, d, localization=None):
     """穿环包络核对表 (dry-run 文本 / site_config.txt 共用)。"""
     gt = d.get("gate") or {}
     pe = d.get("phase_envelope") or {}
@@ -706,9 +706,11 @@ def _gate_lines(g, d):
     if "gate" in pe:
         L.append("阶段包络      gate %.2f m / %.2f m/s" % tuple(pe["gate"]))
     s = d["safety"]
-    L.append("安全          倾角停桨 %.0f°  去抖 %.2fs  (冲刺段 %s° / %ss)  视觉断供 %.2fs 后缓降"
+    visual = ("融合定位保护，只有 MAV_ODOM_LP=1 时另查视觉断供 %.2fs"
+              if localization == "micovio" else "视觉断供 %.2fs 后缓降")
+    L.append("安全          倾角停桨 %.0f°  去抖 %.2fs  (冲刺段 %s° / %ss)  %s"
              % (s["MAX_TILT_DEG"], s["FATAL_CONFIRM_S"], _c._fmt(s.get("GATE_DASH_TILT_DEG")),
-                _c._fmt(s.get("GATE_DASH_TILT_CONFIRM_S")), s["VISION_LOST_LAND_S"]))
+                _c._fmt(s.get("GATE_DASH_TILT_CONFIRM_S")), visual % s["VISION_LOST_LAND_S"]))
     sw = d["switches"]
     if "dash" in act:
         L.append("开关          影子 %s  假数据驱动 %s  冲刺前按 G %s  虚拟环 %s m  必须有法向 %s"
@@ -754,7 +756,7 @@ def _print_envelope_gate(report, g, d):
             print("      %-22s = %s" % (k, _c._fmt(v)))
     print("-" * 78)
     print("生效包络核对表:")
-    for l in _gate_lines(g, d):
+    for l in _gate_lines(g, d, report.get("localization")):
         print("    " + l)
     if report["warnings"]:
         print("-" * 78)
@@ -782,7 +784,7 @@ def _site_config_text_gate(report, g, d, extra=None):
         L.append("  %-22s = %s" % (k, _c._fmt(v)))
     L.append("")
     L.append("[生效包络]")
-    L += ["  " + x for x in _gate_lines(g, d)]
+    L += ["  " + x for x in _gate_lines(g, d, report.get("localization"))]
     L.append("")
     L.append("[全部生效参数]")
     for k, v in _c._params_dict(g).items():

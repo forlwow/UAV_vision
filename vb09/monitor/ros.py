@@ -103,6 +103,14 @@ def start_ros(args, srv=None):
     # 环识别: 桥 gate / gate_gcs 模式每帧发一条 (15~30Hz)。queue_size 给大一点: 进 /api/stream 不丢帧
     S(args.gate_status_topic, String, on_json(STORE.set_gate), queue_size=10)
 
+    from vb09.flight.window_link import fingerprint
+    try:
+        version = fingerprint()
+    except OSError as exc:
+        version = None
+        STORE.add_event("WARN", "无法核对窗户桥版本 %s" % exc, "monitor")
+    S("/window/status", String, on_json(lambda row: STORE.set_window(row, version)), queue_size=1)
+
     def px4_loop():
         """
         PX4 机动参数 (MPC_TILTMAX_AIR 等): 只在飞控已连接且**未解锁**时读。

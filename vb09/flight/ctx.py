@@ -28,6 +28,7 @@ class FlightContext(object):
         self.fp = None               # flight_profile 模块 (没有 = None)
         self.tele = None             # telemetry.Telemetry()
         self.setpoint = None         # setpoint.SetpointState()
+        self.window = None
         self.gate_in = None          # target_in.GateInput()
         self.height = None           # 可选的离地高度控制器
         self.height_log = None
@@ -71,8 +72,8 @@ class FlightContext(object):
         self.operator_hint = {}     # 任务线程整段替换，不发往网页或飞控
         self.INITIAL_X = self.INITIAL_Y = self.INITIAL_Z = self.INITIAL_YAW = 0.0
         self.log_dir = None
-        self.csv_main = self.csv_vins = self.csv_ekf = self.csv_timing = self.csv_gate = None
-        self.writer_main = self.writer_vins = self.writer_ekf = self.writer_timing = self.writer_gate = None
+        self.csv_main = self.csv_visual = self.csv_ekf = self.csv_timing = self.csv_gate = None
+        self.writer_main = self.writer_visual = self.writer_ekf = self.writer_timing = self.writer_gate = None
         self.zdrop_log_path = None
         self.events_fh = None  # events.log 的 logging.FileHandler (fsync 用)
 

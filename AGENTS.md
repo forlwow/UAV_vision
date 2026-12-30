@@ -6,7 +6,12 @@
 
 | 需要了解 | 阅读入口 |
 | --- | --- |
+| MicoVIO 视觉主高与机载入口 | [已保存参数、单源自启、双端部署与预检](docs/validation/2026-12-30-micovio-z.md) |
 | 比赛要求、设备现状、用户偏好、已知问题和下一步 | [项目记忆](docs/PROJECT_MEMORY.md) |
+| 定位源与双终端 | [VINS / MicoVIO 接口](vb09/flight/localization.py) · [方案 B 飞前控制台检查与飞行定位保护](docs/validation/2026-12-30-window-live.md#2-定位源与边界) · [网页与双终端](docs/validation/2026-12-30-window-live.md#3-网页与两个笔记本终端) |
+| 巡检远距 SSH 方向键 | [按键分工、300 秒共用时限与离线复测](docs/validation/2026-12-30-window-live.md#远距键盘接口) |
+| 单窗 4 m 实验 | [手持选窗、远距双目和抵近试算](docs/validation/2026-12-30-window-handheld.md) · [实时链路、MicoVIO、接管和现场检查](docs/validation/2026-12-30-window-live.md) · [代码入口](README.md#单窗定位与抵近) · [巡检组接口与 4 m 联调](tools/window_seed/README.md#第一人称选窗和-4-m-抵近) · [当前参数](docs/validation/2026-12-29-window-e.json) |
+| 单窗实验与验收 | [横移优先与世界窗位方案（候选）](tools/window_seed/ALIGNMENT.md) · [选中格补角与九组真实插件回放](docs/validation/2026-12-29-window-e-hint.md) · [分组测试](tools/window_seed/tests/README.md) · [拆分后九组回放](docs/validation/2026-12-29-window-refactor.md) · [原 E 版核验和源码清单](docs/validation/2026-12-29-window-restore-e.md) · [历次结论与逐组数据](docs/WINDOW_HISTORY.md) · [下一轮联调](tools/window_seed/APPROACH.md#下一轮联调) |
 | 双 PowerShell、SSH 操作提示和地面红点小屏显示 | [操作与验证](docs/validation/2026-12-16-console.md) · [终端测试](tools/terminal_output_check.py) · [图传显示测试](tools/detection_hud_test.py) |
 | 巡逻暂停续飞、V 重设 A 与移交后从头巡逻 | [操作与验证](docs/validation/2026-12-16-patrol-anchor.md) · [伪终端仿真](tools/patrol_reanchor_sim.py) |
 | 停靠后跟随移动红点、遮挡和三维位置误差 | [跟随设置与仿真](docs/validation/2026-12-16-dock-follow.md) |

@@ -1,12 +1,37 @@
 # UAV_vision 项目记忆
 
-更新于 2026-12-16，巡逻与冲刺复核、降落按键和离线 CI 已通过 [#30](https://github.com/forlwow/UAV_vision/pull/30) 合并。移动红点跟随在 `feat/dock-follow` 上验证（`9b6fa0f`）。[项目索引](../AGENTS.md) · [本次验证记录](validation/2026-12-15.md)
+2026-12-30 [窗户远距键盘接口](validation/2026-12-30-window-live.md#远距键盘接口)复用巡检组 SSH 通道。P 后用半角逗号、斜杠、句号给左前、正前、右前。P 至近端保持结束共 300 秒，直接 T 也可独立开始。仅完成离线验证，巡检组控制台需配套更新。
+
+2026-12-30 [手持选窗与双目抵近试算](validation/2026-12-30-window-handheld.md)采用独立只读入口。手持端可从 7–15 m 开始抵近试算，另有 `--full` 使用巡检组 AdvTracker 做前段跟踪。50 m 到 4 m 连续流程只通过合成输入测试。飞行入口仍为 7–10 m。已做离线回放，12 m 横移有暂停，未上机。
+
+2026-12-30 [MicoVIO 视觉主高已在台架切换](validation/2026-12-30-micovio-z.md)。飞控 UART2 已保存 921600，主高度 3，融合视觉 XY、Z 与航向。使用两端的 `~/UAV_micovio`，基于 `feat/window-localization` 的新版定位预检。旧原厂 VINS、规划器和竞争控制器自启已停用。机载冷启动与动态定高待验证。新增机载红点巡逻档案 `MicoVIO相对Z_仅记录` 并重新生成 `~/fly.sh`，全程局部 Z、TFmini 只记录，原激光净空保护不介入。
+
+2026-12-30 [启动等待复核](validation/2026-12-30-micovio-z.md#启动等待与只读复测)。MicoVIO 首帧未到时先等待，融合掩码仅阻力位差异时给提示，实际视觉融合与垂直状态检查保留。
+
+2026-12-30，PR #47 在 `70a0b08` 后采用[方案 B](validation/2026-12-30-window-live.md#2-定位源与边界)。仅在落地未解锁的 MANUAL 预检读取 PX4 控制台，放行前释放。LP=0 控制台慢时等满 17 帧和 4 秒，不因读回低于 4 Hz 单独拒飞。MicoVIO 飞行中依赖 MAVROS 融合定位及 ROS 单源监测，LP=1 额外被动核验视觉回传。LP=0 无原始断供保证、无独立视觉 Z。当时默认 VINS，后续已切到 MicoVIO，见上方台架记录。网页重新生成的 `~/fly.sh` 自动加载 ROS。新增笔记本插件离线自检。仅离线验证，须拆桨复测启动、间隔、故障与接管。
+
+2026-12-30，PR #47 在 `1c632ea` 上更新了[统一定位源和网页双终端流程](validation/2026-12-30-window-live.md)。巡逻、红点、环与单窗共用原始视觉接口，默认 VINS，可显式选 MicoVIO，控制仍取 PX4 融合位姿。保留 MAV_ODOM_LP 现值，0 用只读 uORB，1 用视觉回传。机载启动不写参数，不做空中切源。网页生成 `~/fly.sh`，地面 GCS 点窗，普通 SSH 控制。先拆桨 check，drive 另须 FLY。仅完成离线回归和 J6 前 45 帧通信试验。冷启动可能恢复 57600，复飞前须核对单源、实测速率、样本年龄、断流、接管与 ULog。
+
+窗户联调进度见[当前交接](../tools/window_seed/APPROACH.md#下一轮联调)。竞赛历史记录见下文。
+
+2026-12-29，单窗离线候选已在 E 版基础上增加单角反证复测、原格二维复搜和插件补角隔离。[九组原录像回放](validation/2026-12-29-window-e-hint.md)中，原六组通过轨迹的指令不变。J4 开始侧移后仍停止，J2 保住外沿但与玻璃内框的偏差增大。随后本机闭环候选 6/9 到位，5/9 严格通过，早期 E 版基线 6/9。下轮[横移优先和世界窗位方案](../tools/window_seed/ALIGNMENT.md)拟分开验证速度平滑、横移与推进解耦、缺图短时横移。尚未实现。J3 小窗暂缓。巡检组的 [J2、J4 双目与实测提示](https://github.com/forlwow/UAV_vision/issues/46#issuecomment-8184522719) 已交付。
+
+2026-12-16，巡逻与冲刺复核、降落按键和离线 CI 已通过 [#30](https://github.com/forlwow/UAV_vision/pull/30) 合并。移动红点跟随在 `feat/dock-follow` 上验证（`9b6fa0f`）。[项目索引](../AGENTS.md) · [本次验证记录](validation/2026-12-15.md)
 
 ## 开发与同步边界
 
 - 本地按 `.github/workflows/offline-ci.yml` 跑完 `fast` 和 `simulation` 并通过后，按本次授权更新 PR，无需等待 GitHub CI。合并仍按用户当次要求执行。
 - 用户要求按用途命名分支，使用 `feat/`、`fix/`、`test/`、`docs/`、`ci/` 等前缀。已有 PR #30 的远端分支维持原名。
 - 三维场景仿真已在独立本地仓库开发，不上传 GitHub，不随飞机拉取。渲染程序、依赖、素材和回放留在本地。主仓库保留 `sim/` 轻量回归和 CI。
+
+## 单窗当前基线为早期 E 版 · 2026-12-29
+
+单窗开发在 [PR #47](https://github.com/forlwow/UAV_vision/pull/47) 的 `feat/window-localization` 工作树，接口讨论见 [#46](https://github.com/forlwow/UAV_vision/issues/46)。[运行入口与代码分工](../README.md#单窗定位与抵近) · [历史实验与复现资料](WINDOW_HISTORY.md)。
+
+- **版本**　[源码与核验](validation/2026-12-29-window-restore-e.md)对应 `9024d081`，巡检插件为 `77f363e1`。[118 项清单](validation/2026-12-29-window-e.sha256)用于核查拆分前的快照。[目录拆分与回放](validation/2026-12-29-window-refactor.md)保留 E 版决策顺序，公开入口仍为 `WindowMission` 和 `Association`，测试按[五组](../tools/window_seed/tests/README.md)运行。`3c726b82` 配同一插件只通过 3/9。分阶段 `0fabdef0` 和续行 `10f58972` 存在本机 `test/window-experiments-20261229` 分支。
+- **联调**　使用 [E 参数](validation/2026-12-29-window-e.json)，在检测窗口点单格，终端按 K 确认。默认 7–10 m 交接，4 m 停靠。抵近等图停车，到位后允许短时沿窗面保持。E 版尚未实现精锁后续行。纯定位观察台使用独立配置。
+- **证据**　历史 Unity 九组中 8 组实际运动，6 组连续停稳 60 s，成功组按 K 至到位中位数 10.8 s，未发现错窗。封存回包重放 2,381 拍及 F9 接管 26 拍均一致。仅离线，未实飞。
+- **下一轮**　J2、J3、J4 都没建精锁。[巡检组的分析](https://github.com/forlwow/UAV_vision/issues/46#issuecomment-8153091889)发现 J4 亮反光切断暗区轮廓。[联调分工](https://github.com/forlwow/UAV_vision/issues/46#issuecomment-8179486317)由巡检组验证同格线段拟合，宿主检查左下角被反复剔除的误拒。J3 上方小窗暂缓优化，仍计入九组，不为它放宽 YOLO 门控。
 
 ## 比赛任务与当前进度
 

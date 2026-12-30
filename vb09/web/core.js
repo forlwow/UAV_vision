@@ -19,7 +19,7 @@ const PHASE = {idle:"空闲", init:"初始化", preflight:"起飞前检查", pre
   cleanup:"结束", handover:"飞手接管"};
 const PHASE_HINT = {
   init: "飞行脚本初始化…",
-  preflight: "起飞前检查中（MAVROS / 位姿 / VINS / 视觉 / 静止漂移 / COM_OBL_ACT）…",
+  preflight: "起飞前检查中（MAVROS / 局部位姿 / 视觉定位 / 静止漂移 / COM_OBL_ACT）…",
   preflight_failed: "起飞前检查未通过 —— 原因在飞行终端里",
   prime: "预热设定点，马上切 OFFBOARD 并解锁", offboard_switch: "切 OFFBOARD…", arm: "解锁…",
   takeoff: "起飞中  ·  L = 请求 PX4 紧急降落  X = 停桨",
@@ -32,7 +32,7 @@ const FLYING = new Set(["takeoff","hover","teleop","return_home","descend","auto
 //   如果它改用 gate_xxx 这种阶段名, 下面也认 (isGatePhase)
 Object.assign(PHASE, {gate: "穿环", gate_wait: "等待识别", gate_align: "对准", gate_commit: "提交",
   gate_dash: "冲刺", gate_brake: "制动", gate_hold: "过环悬停"});
-const SEG = {manual: "手动", wait: "等待识别", align: "对准", commit: "提交", dash: "冲刺", brake: "制动",
+const SEG = {window: "窗户", manual: "手动", wait: "等待识别", align: "对准", commit: "提交", dash: "冲刺", brake: "制动",
   hold: "过环悬停", replan: "保护重规划", abort: "中止"};
 const isGatePhase = ph => typeof ph === "string" && (ph === "gate" || ph.startsWith("gate_"));
 const isFlying = ph => FLYING.has(ph) || isGatePhase(ph);

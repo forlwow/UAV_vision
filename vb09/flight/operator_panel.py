@@ -42,6 +42,13 @@ def _task(t, hint):
     back = []
     if hint["back"]:
         back = ["M 暂停回手动" if seg == "patrol_review" else "M 或 WASD/RF/QE/空格 回手动"]
+    if seg == "window":
+        window = g.get("window") or {}
+        stage = window.get("stage", "WAIT")
+        title = "窗户 " + stage + "  垂距 " + _number(window.get("plane_m"), "m")
+        if stage == "READY":
+            return "warn", title, ["确认目标后 K 回车授权"] + back
+        return "info", title, (["在检测窗口点目标窗格"] if stage == "SELECT" else []) + back
     if seg == "manual":
         title = "手动待命"
         keys = []
@@ -57,7 +64,7 @@ def _task(t, hint):
                     keys.append(f"A 局部 ({x:.1f},{y:.1f}) 航向 {anchor['yaw_deg']:.0f}°")
             keys.append("N 跳过巡逻进入" + mode)
         else:
-            keys.append("T 开始" + mode + ("   V 重设 A 回巡逻" if hint["route"] else ""))
+            keys.append("T 开始找窗" if F.window else "T 开始" + mode + ("   V 重设 A 回巡逻" if hint["route"] else ""))
             if tracked:
                 keys.append("1-5 按排名选点   C 清除选点")
         keys.extend(["W/S 前后  A/D 左右  R/F 升降", "Q/E 左右转  空格 悬停  J 正常降落"])

@@ -1,0 +1,10 @@
+case,pending_approach_ge7m,slant_valid,slant_valid_true_abs_ge8deg,side_sign_correct_true_abs_ge8deg,slant_abs_error_median_deg,fit_ok_scored,fit_abs_perpendicular_error_median_cm,fit_abs_normal_error_median_deg
+D5,14,14,0,,0.805,14,5.322,0.411
+D7,17,17,0,,0.538,11,12.929,1.94
+D8,31,31,31,31,1.245,31,3.22,1.067
+J1,17,17,17,17,0.915,15,2.976,0.719
+J2,31,26,26,26,1.918,10,34.528,1.755
+J3,27,25,0,,1.895,21,26.551,15.425
+J4,21,21,21,21,0.965,7,1.971,0.38
+J5,13,13,0,,2.07,12,2.926,1.576
+J6,37,37,0,,2.516,23,4.348,1.889

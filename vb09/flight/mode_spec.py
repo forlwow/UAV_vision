@@ -34,6 +34,7 @@ SECTIONS = OrderedDict([
 
 # 步骤类名 → 用到的区。新步骤必须登记 (mode_isolation_check 会查 modes.py 里的每个步骤都在这里)
 STEP_USES = {
+    "WindowStep": ("dock",),
     "Acquire": (),
     "PlanDash": ("dash", "dash_site", "body"),
     "Reposition": ("dash",),

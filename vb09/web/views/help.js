@@ -30,6 +30,10 @@ function renderHelp() {
   const okIp = s => /^\d{1,3}(\.\d{1,3}){3}$/.test(s);
   $("#hp-gcs").style.borderColor = okIp(gcs) ? "" : "var(--bad)";
   $("#hp-ip").style.borderColor = okIp(ip) ? "" : "var(--bad)";
+  if (!okIp(gcs) || !okIp(ip)) {
+    for (const el of document.querySelectorAll("#tab-help [id^=hp-c-]")) el.textContent = "请先核对两个 IP 地址";
+    return;
+  }
   const h = HELP || {};
   // ★2026-10-19 按当前任务选脚本和视觉模式
   const task = curTask();
@@ -41,18 +45,17 @@ function renderHelp() {
   const row = (id, cmd) => {
     $(id).innerHTML = `<div class="cmd"><code>${esc(cmd)}</code><button class="btn" data-copy="${esc(cmd)}">复制</button></div>`;
   };
-  row("#hp-c-mavros", `roslaunch mavros px4_visquad.launch fcu_url:=/dev/ttyS7:921600 gcs_url:=udp://@${gcs}:14550`);
-  row("#hp-c-vins", "roslaunch vins stereo120.launch");
-  row("#hp-c-kill", "rosnode kill /geometric_controller");
-  row("#hp-c-mon", `cd ${monDir} && nice -n 10 python3 flight_monitor.py`);
-  row("#hp-c-tunnel", `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -L 8080:127.0.0.1:8080 visbot@${ip}`);
-  row("#hp-c-bridge", `cd ${monDir} && python3 run_vision.py ${task === "gate" ? "gate_gcs" : "aruco"} --gcs ${gcs}`);
-  row("#hp-c-ssh", `ssh visbot@${ip}`);
-  row("#hp-c-dry", `${run}${siteArg} --dry-run`);
-  const patrol = (h.sites || []).some(s => s.name === site && s.patrol_enabled);
-  if (patrol) {
-    row("#hp-c-dry", `${run}${siteArg} --patrol-live --dry-run`);
-    $("#hp-c-fly").textContent = "先在起飞配置页为这份巡逻档案生成启动脚本，再在普通 SSH 终端运行下方命令。";
-  } else row("#hp-c-fly", `${run}${siteArg}`);
+  const source = SCHEMA ? localization : S?.startup_localization === "micovio" ? "micovio" : "vins";
+  const target = SCHEMA ? formTarget() : S?.window_bridge ? "window" : S?.gate?.kind === "ring" ? "ring" : "reddot";
+  const start = `bash scripts/start_all.sh --gcs ${gcs} --target ${target} --localization ${source}`;
+  row("#hp-c-vins", `cd ${monDir} && ${start} --dry-run`);
+  row("#hp-c-start", `cd ${monDir} && ${start} -y`);
+  row("#hp-c-tunnel", `ssh -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -L 8080:127.0.0.1:8080 -L 5568:127.0.0.1:5568 visbot@${ip}`);
+  row("#hp-c-bridge", target === "window"
+    ? "python gcs_gate.py --target window --mode 2 --window-stage /path/inspection.py"
+    : `python gcs_gate.py --target ${target} --mode 2 --drone ${ip}`);
+  const entry = (h.sites || []).find(s => s.name === site);
+  const flags = entry?.target === "窗户" ? " --window-live check" : entry?.patrol_enabled ? " --patrol-live" : "";
+  row("#hp-c-dry", `${run}${siteArg} --localization ${source}${flags} --dry-run`);
   row("#hp-c-fly2", h.launcher || "~/fly.sh");
 }

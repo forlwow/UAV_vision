@@ -10,6 +10,35 @@ OWL2 / VB09 自主视觉识别与飞行控制代码（PX4 v1.12.3 + ROS Noetic +
 
 ---
 
+## 单窗定位与抵近
+
+**[手持测试](docs/validation/2026-12-30-window-handheld.md)** 可用 `--full` 从约 50 m 开始远距跟踪，交给 7–15 m 双目复核后继续试算到 4 m。50 m 实际检出能力待现场验证。机载只读相机与位姿，全程不发控制指令。
+
+**实验性实机入口见[单窗 4 m、MicoVIO 预检与接管](docs/validation/2026-12-30-window-live.md)。** 目前仅完成离线验证。网页「起飞配置」选择目标与定位源，生成自动加载 ROS 的 `~/fly.sh`。MicoVIO 仅飞前读取控制台，MAV_ODOM_LP=0 时空中无法独立判定原始视觉断流。[笔记本依赖与插件离线自检](docs/validation/2026-12-30-window-live.md#笔记本端准备)。笔记本一端运行 `gcs_gate.py`，另一端用普通 SSH 转发 8080、5568 并执行脚本。窗户先做拆桨 check，只有重新选择 drive 并确认 FLY 才进入飞行流程。VINS 仍为默认，MicoVIO 要求 UART2 已可用，启动流程不改飞控参数。用 `git worktree list` 找到 `feat/window-localization` 所在目录，再从该目录运行。巡检组插件独立加载，飞行比赛仍走红点或圆环流程。
+
+| 任务 | 入口与配置 |
+| --- | --- |
+| 验证 4 m 抵近 | [检测窗点选与终端 K 交接](tools/window_seed/README.md#第一人称选窗和-4-m-抵近) · [E 版参数](docs/validation/2026-12-29-window-e.json) · [巡检插件接口](tools/window_seed/README.md#巡检组提供一个-python-文件) |
+| 查看定位结果 | [纯定位观察台](tools/window_seed/README.md#先跑纯定位)使用 [window_params.json](tools/window_seed/window_params.json)，默认观测下限 2 m、安全距离 3 m、首次定窗最小视差角 0.75° |
+| 测试与回放 | [分组运行测试](tools/window_seed/tests/README.md) · [拆分后九组逐帧核对](docs/validation/2026-12-29-window-refactor.md) |
+| 对照实验 | [E 版源码与核验](docs/validation/2026-12-29-window-restore-e.md) · [九组结果与失败原因](docs/validation/2026-12-29-window-rollback.md) · [历史实验索引](docs/WINDOW_HISTORY.md) |
+
+在仓库根目录运行 4.5 m 合成定位演示。去掉 `--auto-demo` 可在本机观察台选窗。纯定位不发运动指令。
+
+```bash
+python tools/window_seed/run_session.py --dry-run --localize-only --auto-demo
+```
+
+排查时从首次异常所在环节开始，按同一帧的 `seq` 和复核所用的 `source_seq` 对照[日志说明](tools/window_seed/README.md)。
+
+| 环节 | 代码 |
+| --- | --- |
+| 插件输出与选窗 | [插件进程](tools/window_seed/inspection_worker.py) · [第一人称联调](tools/window_seed/fpv.py) |
+| 同一窗格与边界 | [关联入口](vb09/perception/window/association.py) · [投影与参考更新](vb09/perception/window/association_reference.py) · [连排窗判断](vb09/perception/window/association_rows.py) · [边线跟踪](vb09/perception/window/pane_follow.py) · [多候选](vb09/perception/window/pane_hypotheses.py) |
+| 双目测距与法向 | [图像测量](vb09/perception/window/guidance_image.py) · [边线视差](vb09/perception/window/edge_alignment.py) · [拟合复核](vb09/perception/window/fit_evidence.py) |
+| 交接、停车与恢复 | [阶段调度](vb09/perception/window/mission.py) · [任务状态与观测证据](vb09/perception/window/mission_state.py) · [复核时限与投票](vb09/perception/window/mission_review.py) |
+| 运动与悬停 | [世界窗位](vb09/perception/window/landmark.py) · [引导](vb09/perception/window/guidance.py) · [配置](vb09/perception/window/settings.py) |
+
 ## TFmini Plus 下视测距台架测试（Windows）
 
 使用 USB 转 TTL 串口适配器。断电时按适配器型号、引脚标识或说明书确认接线，转接线颜色以实物定义为准。TFmini Plus 需要 **5 V 供电**（峰值 140 mA），UART 信号为 **3.3 V LVTTL**。[北醒 TFmini Plus 用户手册](https://www.benewake.com/uploadfiles/2024/04/20240426101221381.pdf)
@@ -43,29 +72,20 @@ python tools/tfmini_plus_check.py --port COM5 --seconds 15 --csv tfmini_test.csv
 ### 0. 机载后台服务一键启动（推荐，`scripts/`）
 
 ```bash
-# 一键在 tmux session "uav" 中创建 6 个常驻窗口（mavros / vins / main / bridge / web / tfmini_plus）
+# 在机上本版本项目根目录启动或复用后台。先确认 MANUAL、静止落地、未解锁
 # 默认同时启动 TFmini Plus（config/tfmini_plus.json）并加载 config/ground_clearance.yaml；可用 --no-tfmini 跳过
-# 交互提示直接回车采用默认值（上位机 192.168.2.67、默认项目路径、gate_gcs + reddot）
+# 交互提示直接回车采用默认值（上位机 192.168.2.67、本脚本所在仓库、MicoVIO、gate_gcs + reddot）
 ./scripts/start_all.sh
 
 # 也可跳过询问直接用默认，或传参覆盖；也可单独启动某一个窗口：
 ./scripts/start_all.sh -y
 ./scripts/start_bridge.sh --gcs 192.168.2.179 --target reddot
-tmux attach -t uav   # Ctrl+b w 切窗口；窗口常驻，Ctrl+C 后 ↑ 回车即可重跑；已存在窗口自动跳过
+tmux attach -t uav   # 仅查看后台，Ctrl+b d 退出。切换定位须用项目启动入口
 ```
 
-### 1. 手动分步启动飞控与 VIO（飞机 tmux，每次开机必做）
+### 1. 选择定位源
 
-```bash
-# 窗口 1：MAVROS（把 <QGC_IP> 换成地面站 IP）
-roslaunch mavros px4_visquad.launch fcu_url:=/dev/ttyS7:921600 gcs_url:=udp://@<QGC_IP>:14550
-
-# 窗口 2：VINS（开机自启会崩，需手动拉起）
-roslaunch vins stereo120.launch
-
-# 必做：停掉开机自启的 competing 控制器
-rosnode kill /geometric_controller
-```
+默认红点与 [MicoVIO 视觉主高度](docs/validation/2026-12-30-micovio-z.md)。脚本只核对已保存的 921600 与实际视觉融合。切回原生 VINS 前须先恢复飞控 57600 和气压主高，重启确认单源后加 `--localization vins`。窗户另加 `--target window`，详见[双终端步骤](docs/validation/2026-12-30-window-live.md#3-网页与两个笔记本终端)。不要再手动重跑 VINS 或重复打开 MAVROS 串口。定位源只能在落地上锁后切换。网页选择须与后台一致。
 
 ### 2. 视觉识别链路
 
@@ -77,7 +97,7 @@ python gcs_gate.py --mode 1
 # 修改地址或目标时，显式加 --drone <飞机IP> 或 --target ring，目标需与飞机桥一致
 # 回放也要指定模式，例如 python gcs_gate.py --mode 1 --replay rec/
 
-# 飞机 tmux 再启图传桥（--gcs 填地面站 IP，--target 必须与地面一致）
+# 仅在未启动图传桥时单独运行（--gcs 填地面站 IP，--target 必须与地面一致）
 python3 run_vision.py gate_gcs --gcs 192.168.2.67 --target reddot
 ```
 
@@ -96,11 +116,11 @@ python gcs_view.py --drone 192.168.2.20 --record rec_view/
 ### 3. 网页监控（可选，飞机 tmux + 笔记本端口转发）
 
 ```bash
-# 飞机 tmux
+# 只在后台未启动网页时单独运行
 python3 flight_monitor.py
 
-# 笔记本新开终端做 SSH 端口转发，然后浏览器打开 http://localhost:8080
-ssh -N -o ExitOnForwardFailure=yes -L 8080:127.0.0.1:8080 visbot@192.168.2.20
+# 普通控制 SSH 同时转发网页和窗户图传，浏览器打开 http://localhost:8080
+ssh -o ExitOnForwardFailure=yes -L 8080:127.0.0.1:8080 -L 5568:127.0.0.1:5568 visbot@192.168.2.20
 ```
 
 ### 4. 启动飞行脚本（⚠️ 必须在普通 SSH 终端里，不能套 tmux / VSCode 内置终端）
@@ -111,7 +131,7 @@ python3 stage14_mission.py --site <档案名> --dry-run
 
 # 真飞（普通 SSH 窗口，保证断连时 stdin EOF 触发自动降落）
 python3 stage14_mission.py --site <档案名>
-# 或直接跑网页监控生成的 ~/fly.sh（1 分钟内有效）
+# 推荐运行本次网页生成的 ~/fly.sh（超过 1 分钟会再次要求确认）
 ```
 
 飞行时保留两个独立 PowerShell。一个 SSH 连飞机，保持键盘焦点。另一个运行地面检测，可用它打开的第一人称窗口覆盖本地输出。检测窗口里的 `q` 会退出检测，SSH 手动段的 `Q` 是左转。无需飞行时查看网页。
@@ -126,7 +146,7 @@ python3 stage14_mission.py --site <档案名>
   - **[已知问题 #31](https://github.com/forlwow/UAV_vision/issues/31)** 提前输入或长按可能在首次提示、复核失败或重规划后触发确认。请等本次提示出现，核对计划后短按并松开。程序目前无法识别物理松键。
 - 正常降落用 **`J`**，仅在手动段生效。按本次档案选择局部 Z 或激光辅助，接近地面后交给 PX4。
 - 在「起飞配置 → 离地高度保护」分别设置起飞、键盘手动、巡逻、定点停靠和正常下降。留空沿用「激光主高度预设」，单独选择的值优先。核对预览后重新生成启动脚本，下次启动生效。视觉抵近、移动跟随、冲刺和制动保留原控制。
-- 手动、巡逻和定点停靠使用激光定高时，断流默认暂停任务并保持局部位置。默认 3 秒内须完成回波复核，含 0.5 秒稳定时间。若预检确认气压主高度，激光与局部 Z 增量相差 0.5 m 时可以用连续的原始 VINS 复核。通过后原地缓慢恢复原净空，停稳后再续飞，旧确认作废。超时默认请求 PX4 降落。起降、定位故障和独立保护另行处理。见[配置、交接与离线验证](docs/validation/2026-12-20-laser-recovery.md)。
+- 手动、巡逻和定点停靠使用激光定高时，断流默认暂停任务并保持局部位置。默认 3 秒内须完成回波复核，含 0.5 秒稳定时间。若预检确认气压主高度，激光与局部 Z 增量相差 0.5 m 时可以用连续的原始视觉高度增量复核。通过后原地缓慢恢复原净空，停稳后再续飞，旧确认作废。超时默认请求 PX4 降落。起降、定位故障和独立保护另行处理。见[配置、交接与离线验证](docs/validation/2026-12-20-laser-recovery.md)。
 - 紧急降落用 **`L`**，跳过或中断任务侧下降，请求 PX4 `AUTO.LAND`。连按不会来回切换。**冲刺和制动期间只记下请求，结束后才交接**。遇到碰撞危险优先由飞手接管，L 不能保证立即刹停。
 - **`X` 立即停桨**，空中执行会坠落。
 

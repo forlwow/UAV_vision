@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-vb09/flight/preflight.py —— 起飞前检查 (MAVROS / 位姿 / VINS / 视觉 / 静止漂移 / PX4 参数) + 参数摘要 + 地面预规划
+vb09/flight/preflight.py —— 起飞前检查 (MAVROS / 位姿 / 外部定位 / 视觉 / 静止漂移 / PX4 参数) + 参数摘要 + 地面预规划
 ===============================================================================
 2026-10-30 从 stage12_gate.py 原样搬来 (第 4.2 步, tools/dev/split_stage12.py 生成);
 共享状态改成 F.名字 (vb09/flight/ctx.py 的 FlightContext 单例), 参数是 C.名字。
@@ -38,6 +38,12 @@ def print_config_summary():
     L = rospy.loginfo
     W = rospy.logwarn
     route = live_route(F.site_report)
+    if F.window:
+        L("[窗户] %s / %s / 起飞 %.2f m / 停靠 %.2f m / 保持 %.0f s"
+          % (F.site_report["window_live"], F.tele.localization.label, C.TAKEOFF_HEIGHT,
+             C.GATE_DOCK_D, C.GATE_DOCK_HOLD_S))
+        L("自动位置指令限速 0.30 m/s，转向 8°/s，按 M 或空格回到手动")
+        return
     if F.height is not None and F.height.config.has_hold:
         hc = F.height.config
         L(f"  {hc.hold_summary} · {hc.agl_surface} · 垂直限速 {hc.agl_cruise_vz:g} m/s · {hc.recovery_summary}")
@@ -271,101 +277,7 @@ def preflight_plan(st, age):
     return True
 
 
-def preflight(param_get, set_mode, param_pull=None):
-    patrol = live_route(F.site_report)
-    rospy.loginfo("=" * 64)
-    rospy.loginfo("起飞前检查（飞机尚未解锁）")
-    rospy.loginfo("=" * 64)
-
-    rospy.loginfo("[1/6] 检查 MAVROS 与 PX4 的连接")
-    t_end = rospy.Time.now() + rospy.Duration(5.0)
-    state = None
-    while rospy.Time.now() < t_end:
-        state = F.tele.state
-        if state and state.connected:
-            break
-        rospy.sleep(0.1)
-    if state is None or not state.connected:
-        rospy.logerr("    MAVROS 未连接 PX4，无法核对飞控状态。请检查飞控连接和 MAVROS 节点。")
-        return False
-    rospy.loginfo(f"    connected  mode={state.mode}  armed={state.armed}")
-    if state.armed:
-        rospy.logerr("    PX4 报告飞机已解锁。请先确认飞机已落地并上锁。")
-        return False
-    F.start_mode[0] = state.mode
-    # 开局就是 OFFBOARD / AUTO.LAND = 上一次运行没正常收尾 (被强杀/断电/崩溃) 留下的,
-    # PX4 里可能还挂着 offboard 丢失保护。地上未解锁, 切模式没有风险; 切不过去也不拦
-    # (后面马上就切 OFFBOARD), 只记一笔。
-    # AUTO.LAND 是正常降落后的收尾模式 (§5: 室内没遥控、没全局位置时 PX4 不肯切回 MANUAL /
-    # LOITER, 脚本就把它留在 AUTO.LAND) —— 不算遗留, 不切。
-    if state.mode == "AUTO.LAND":
-        rospy.loginfo("    开局模式 AUTO.LAND (上次正常降落后留下的), 不用切")
-    if state.mode == "OFFBOARD":
-        rospy.logwarn(f"    ★ 开局模式 {state.mode} 是上一次运行遗留的 (上次没正常收尾) "
-                      f"→ 先切 {C.PARK_MODE}")
-        try:
-            set_mode(custom_mode=C.PARK_MODE)
-            t_end = rospy.Time.now() + rospy.Duration(1.5)
-            while rospy.Time.now() < t_end:
-                if F.tele.state and F.tele.state.mode == C.PARK_MODE:
-                    break
-                rospy.sleep(0.05)
-            cur = F.tele.state.mode if F.tele.state else "?"
-            if cur == C.PARK_MODE:
-                rospy.loginfo(f"    已切到 {C.PARK_MODE}")
-            else:
-                rospy.logwarn(f"    没切成 (当前 {cur}) —— 不影响起飞, 后面会切 OFFBOARD")
-        except Exception as e:
-            rospy.logwarn(f"    切 {C.PARK_MODE} 异常 (不影响起飞): {e}")
-
-    # 电池串数自动识别 (见 CELL_V_SPLIT)。写在 [1/6] 里, 不打乱 [n/6] 编号。
-    t_end = rospy.Time.now() + rospy.Duration(3.0)
-    bv = 0.0
-    while rospy.Time.now() < t_end:
-        _b = F.tele.snap()[4]                 # snap() 第 5 个 = battery
-        if _b is not None and _b.voltage > 0:
-            bv = _b.voltage
-            break
-        rospy.sleep(0.1)
-    _n = cells_from_voltage(bv)
-    if _n is None:
-        rospy.logwarn(f"    ★ 读不到电池电压 → 串数按默认 {C.N_CELLS}S, "
-                      f"低压门槛 {C.CELL_MIN_FLY * C.N_CELLS:.1f}V")
-        rospy.logwarn("      ★ 若这架不是 4S 电池, 低压保护会失效, 请手动确认 ★")
-    else:
-        C.cell_count[0] = _n
-        rospy.loginfo(f"    电池 {bv:.2f}V → 判为 {C.cell_count[0]}S "
-                      f"(≈{bv / C.cell_count[0]:.2f}V/芯)  低压门槛 "
-                      f"{C.CELL_MIN_FLY * C.cell_count[0]:.1f}V")
-
-    rospy.loginfo("[2/6] 检查 PX4 输出的局部位姿（/mavros/local_position/pose）")
-    t_end = rospy.Time.now() + rospy.Duration(C.POSE_WAIT_TIMEOUT)
-    while rospy.Time.now() < t_end and F.tele.pose is None:
-        rospy.sleep(0.1)
-    if F.tele.pose is None:
-        rospy.logerr("    未收到 PX4 局部位姿。请检查 VINS 与 MAVROS 的定位数据。")
-        return False
-    rospy.loginfo("    已收到 PX4 局部位姿。")
-
-    rospy.loginfo("[3/6] 检查 VINS 原始里程计（/vins_estimator/odometry）")
-    t_end = rospy.Time.now() + rospy.Duration(3.0)
-    while rospy.Time.now() < t_end and F.tele.vins_odom is None:
-        rospy.sleep(0.1)
-    if F.tele.vins_odom is None:
-        if patrol is not None:
-            rospy.logerr("    未收到 VINS 里程计。巡逻预检需要持续更新的定位数据。")
-            rospy.logerr("    检查: rostopic list | grep vins")
-            return False
-        rospy.logwarn("    未收到 VINS 原始里程计。此次诊断日志将缺少 VINS 原始数据。")
-        rospy.logwarn("    检查: rostopic list | grep vins")
-    else:
-        rospy.loginfo("    已收到 VINS 原始里程计。")
-
-    # 先确定 origin —— 目标 z 门限需要 INITIAL_Z
-    p0 = F.tele.pose.pose.position
-    F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z = p0.x, p0.y, p0.z
-    F.INITIAL_YAW = yaw_from_quat(F.tele.pose.pose.orientation)
-
+def _gate_input(patrol):
     # ---------------- 图传模式 + 识别门禁 ----------------
     rospy.loginfo(f"[4/6] 图传模式 ({C.CAM_STATUS_TOPIC}) + 环识别 ({C.GATE_STATUS_TOPIC})...")
     t_end = rospy.Time.now() + rospy.Duration(3.0)
@@ -436,6 +348,150 @@ def preflight(param_get, set_mode, param_pull=None):
             return False
         if not preflight_plan(st, age):
             return False
+
+    return True
+
+
+def _ready_for_source_check():
+    """首次连接后可能还缺 EXTENDED_SYS_STATE。仅在此处等首个着陆状态。"""
+    deadline = time.monotonic() + 3.
+    while not rospy.is_shutdown():
+        state, landed = F.tele.fcu_status()
+        if state is None or state.armed or state.mode != "MANUAL":
+            return False
+        if landed is not None:
+            if landed != 1:
+                return False
+            state, landed = F.tele.fcu_status(preflight=True)
+            return state is not None and not state.armed and state.mode == "MANUAL" and landed == 1
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.05)
+    return False
+
+
+def preflight(param_get, set_mode, param_pull=None):
+    patrol = live_route(F.site_report)
+    provider = F.tele.localization
+    rospy.loginfo("=" * 64)
+    rospy.loginfo("起飞前检查（飞机尚未解锁）")
+    rospy.loginfo("=" * 64)
+
+    rospy.loginfo("[1/6] 检查 MAVROS 与 PX4 的连接")
+    t_end = rospy.Time.now() + rospy.Duration(5.0)
+    state = None
+    while rospy.Time.now() < t_end:
+        state = F.tele.state
+        if state and state.connected:
+            break
+        rospy.sleep(0.1)
+    if state is None or not state.connected:
+        rospy.logerr("    MAVROS 未连接 PX4，无法核对飞控状态。请检查飞控连接和 MAVROS 节点。")
+        return False
+    rospy.loginfo(f"    connected  mode={state.mode}  armed={state.armed}")
+    if state.armed:
+        rospy.logerr("    PX4 报告飞机已解锁。请先确认飞机已落地并上锁。")
+        return False
+    if (F.window or provider.strict) and state.mode != "MANUAL":
+        rospy.logerr("当前定位源或窗户联调要求起始 MANUAL，禁止自动切回")
+        return False
+    F.start_mode[0] = state.mode
+    # 开局就是 OFFBOARD / AUTO.LAND = 上一次运行没正常收尾 (被强杀/断电/崩溃) 留下的,
+    # PX4 里可能还挂着 offboard 丢失保护。地上未解锁, 切模式没有风险; 切不过去也不拦
+    # (后面马上就切 OFFBOARD), 只记一笔。
+    # AUTO.LAND 是正常降落后的收尾模式 (§5: 室内没遥控、没全局位置时 PX4 不肯切回 MANUAL /
+    # LOITER, 脚本就把它留在 AUTO.LAND) —— 不算遗留, 不切。
+    if state.mode == "AUTO.LAND":
+        rospy.loginfo("    开局模式 AUTO.LAND (上次正常降落后留下的), 不用切")
+    if state.mode == "OFFBOARD":
+        rospy.logwarn(f"    ★ 开局模式 {state.mode} 是上一次运行遗留的 (上次没正常收尾) "
+                      f"→ 先切 {C.PARK_MODE}")
+        try:
+            set_mode(custom_mode=C.PARK_MODE)
+            t_end = rospy.Time.now() + rospy.Duration(1.5)
+            while rospy.Time.now() < t_end:
+                if F.tele.state and F.tele.state.mode == C.PARK_MODE:
+                    break
+                rospy.sleep(0.05)
+            cur = F.tele.state.mode if F.tele.state else "?"
+            if cur == C.PARK_MODE:
+                rospy.loginfo(f"    已切到 {C.PARK_MODE}")
+            else:
+                rospy.logwarn(f"    没切成 (当前 {cur}) —— 不影响起飞, 后面会切 OFFBOARD")
+        except Exception as e:
+            rospy.logwarn(f"    切 {C.PARK_MODE} 异常 (不影响起飞): {e}")
+
+    # 电池串数自动识别 (见 CELL_V_SPLIT)。写在 [1/6] 里, 不打乱 [n/6] 编号。
+    t_end = rospy.Time.now() + rospy.Duration(3.0)
+    bv = 0.0
+    while rospy.Time.now() < t_end:
+        _b = F.tele.snap()[4]                 # snap() 第 5 个 = battery
+        if _b is not None and _b.voltage > 0:
+            bv = _b.voltage
+            break
+        rospy.sleep(0.1)
+    _n = cells_from_voltage(bv)
+    if _n is None:
+        rospy.logwarn(f"    ★ 读不到电池电压 → 串数按默认 {C.N_CELLS}S, "
+                      f"低压门槛 {C.CELL_MIN_FLY * C.N_CELLS:.1f}V")
+        rospy.logwarn("      ★ 若这架不是 4S 电池, 低压保护会失效, 请手动确认 ★")
+    else:
+        C.cell_count[0] = _n
+        rospy.loginfo(f"    电池 {bv:.2f}V → 判为 {C.cell_count[0]}S "
+                      f"(≈{bv / C.cell_count[0]:.2f}V/芯)  低压门槛 "
+                      f"{C.CELL_MIN_FLY * C.cell_count[0]:.1f}V")
+
+    rospy.loginfo("[2/6] 检查 PX4 输出的局部位姿（/mavros/local_position/pose）")
+    t_end = rospy.Time.now() + rospy.Duration(C.POSE_WAIT_TIMEOUT)
+    while rospy.Time.now() < t_end and F.tele.pose is None:
+        rospy.sleep(0.1)
+    if F.tele.pose is None:
+        rospy.logerr("    未收到 PX4 局部位姿。请检查外部视觉与 MAVROS 的定位数据。")
+        return False
+    rospy.loginfo("    已收到 PX4 局部位姿。")
+
+    rospy.loginfo("[3/6] 检查原始视觉 " + provider.label)
+    if provider.strict and not _ready_for_source_check():
+        rospy.logerr("外部视觉预检要求新鲜的 MANUAL、未解锁、已落地状态")
+        return False
+    try:
+        provider.check_source()
+    except Exception as exc:
+        rospy.logerr(provider.label + " 单源或融合预检未通过 " + str(exc))
+        return False
+    if not provider.raw_required:
+        rospy.logwarn("    MAV_ODOM_LP=0，控制台预检已结束。飞行中监测 PX4 融合定位，"
+                      "无原始视觉断流告警或独立视觉高度复核，无法直接识别视觉停融或漂移。")
+    else:
+        t_end = rospy.Time.now() + rospy.Duration(3.0)
+        while rospy.Time.now() < t_end and F.tele.snap_visual()[0] is None and not provider.fault:
+            rospy.sleep(0.1)
+        if provider.fault or F.tele.snap_visual()[0] is None:
+            if F.window or patrol is not None or provider.strict or provider.fault:
+                rospy.logerr(provider.fault or provider.reason)
+                return False
+            rospy.logwarn(provider.reason + "。此次诊断日志将缺少原始数据。")
+        else:
+            rospy.loginfo("    已收到原始视觉 " + provider.label)
+
+    # 先确定 origin —— 目标 z 门限需要 INITIAL_Z
+    p0 = F.tele.pose.pose.position
+    F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z = p0.x, p0.y, p0.z
+    F.INITIAL_YAW = yaw_from_quat(F.tele.pose.pose.orientation)
+
+    if F.window:
+        rospy.loginfo("[4/6] 实时双目、位姿、地面插件和检测窗口回执")
+        deadline = time.monotonic() + 8.
+        start = F.window.seq
+        while time.monotonic() < deadline:
+            if F.window.fresh(rospy.Time.now().to_sec()) and F.window.seq >= start + 3:
+                break
+            rospy.sleep(.05)
+        else:
+            rospy.logerr("无新鲜且版本一致的窗户链路，检查双端、SSH 隧道、相机和推理耗时")
+            return False
+    elif not _gate_input(patrol):
+        return False
 
     rospy.loginfo(f"[5/6] 检查静置时的位置波动（{C.STATIC_CHECK_S}s, "
                   f"xy_std≤{C.STATIC_XY_STD_MAX*100:g}cm "
@@ -541,13 +597,19 @@ def preflight(param_get, set_mode, param_pull=None):
             return False
 
     # origin 重取一次 (静态检查期间可能微动)
-    if patrol is not None:
+    if F.window or provider.strict:
+        state, landed = F.tele.fcu_status(preflight=True)
+        if (state is None or landed != 1 or state.armed or state.mode != "MANUAL" or provider.fault
+                or (F.window and not F.window.fresh(rospy.Time.now().to_sec()))):
+            rospy.logerr("预检结束时机况、定位或窗户链路变化 " + provider.fault)
+            return False
+    if patrol is not None or F.window or provider.strict:
         now = rospy.Time.now()
         est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
         if est is None:
             issues = F.tele.diagnose_estimate(now, C.VISION_LOST_LAND_S)
-            detail = "；".join(issues) if issues else "请检查 /mavros/local_position、/mavros/estimator_status 与 VINS"
-            rospy.logerr(f"    巡逻预检未通过：定位估计不可用（{detail}）")
+            detail = "；".join(issues) if issues else "请检查 /mavros/local_position、/mavros/estimator_status 与原始视觉"
+            rospy.logerr(f"    预检未通过：定位估计不可用（{detail}）")
             return False
         F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z = est.position
         F.INITIAL_YAW = est.yaw

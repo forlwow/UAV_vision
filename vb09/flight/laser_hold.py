@@ -16,10 +16,10 @@ def fresh_range(obs):
             and stamp > 0 and h > 0 and (obs.age_s is None or 0 <= obs.age_s <= MAX_AGE))
 
 
-def _matched_vins(est, stamp):
-    sample = est.vins
+def _matched_visual(est, stamp):
+    sample = est.visual
     if (sample is not None and isfinite(sample.z)
-            and abs(sample.stamp_s - stamp) <= C.LaserRecovery.VINS_AGE_S):
+            and abs(sample.stamp_s - stamp) <= C.LaserRecovery.VISUAL_AGE_S):
         return sample
     return None
 
@@ -54,7 +54,7 @@ class LaserHold:
         self.target = self.error = None
         self.vz = 0.
         self.reason = "inactive"
-        self.last_vins = None
+        self.last_visual = None
         self._clear_pause()
 
     def _clear_pause(self):
@@ -62,9 +62,18 @@ class LaserHold:
         self.ready = False
         self.elapsed = 0.
         self.gap = self.restoring = False
-        self.vins_disputed = False
+        self.visual_disputed = False
         self.restore_started = self.verified = self.progress = None
-        self.local_diff = self.vins_diff = None
+        self.local_diff = self.visual_diff = None
+
+    # 旧回放断言保留只读别名。
+    @property
+    def last_vins(self):
+        return self.last_visual
+
+    @property
+    def vins_disputed(self):
+        return self.visual_disputed
 
     def _deadline(self):
         if self.restore_started is None:
@@ -80,7 +89,7 @@ class LaserHold:
                     reason=self.fault or self.reason, fault=self.fault, stamp_s=self.last_stamp,
                     paused=self.anchor is not None, ready=self.ready, resumes=self.resumes,
                     restoring=self.restoring, drift_recovery=self.restore_started is not None,
-                    laser_minus_local_m=self.local_diff, laser_minus_vins_m=self.vins_diff,
+                    laser_minus_local_m=self.local_diff, laser_minus_visual_m=self.visual_diff,
                     wait_s=round(self.elapsed, 3), remaining_s=round(max(0., remaining), 3))
 
     def stop(self, reason):
@@ -122,7 +131,7 @@ class LaserHold:
             self.last_stamp, self.last_sample = stamp, now
             self.window.append(obs.clearance_m)
             self.last_good = now - (obs.age_s or 0.)
-            self.last_z, self.last_vins = est.position[2], _matched_vins(est, stamp)
+            self.last_z, self.last_visual = est.position[2], _matched_visual(est, stamp)
         if (policy.takeoff_z is None or len(self.window) < self.window.maxlen
                 or max(self.window) - min(self.window) > .10
                 or not self._in_band(obs.clearance_m, obs.clearance_m, est.velocity[2])):
@@ -187,26 +196,26 @@ class LaserHold:
                 and est.tilt_deg <= 15. and hypot(est.position[0] - x, est.position[1] - y) <= .25)
 
     def _reference(self, est, m, stamp):
-        """只比较断流前后的增量。原始 VINS 不作为控制设定值，也不改写 PX4 原点。"""
+        """只比较断流前后的增量。原始视觉不作为控制设定值，也不改写 PX4 原点。"""
         if self.last_median is None:
             return "local"
         dh = m - self.last_median
         self.local_diff = dh - (est.position[2] - self.last_z)
-        self.vins_diff = None
+        self.visual_diff = None
         if self.barometric and self.gap and self.config.agl_recovery != "直接处置":
-            before, after = self.last_vins, _matched_vins(est, stamp)
+            before, after = self.last_visual, _matched_visual(est, stamp)
             if before and after and before.epoch == after.epoch and after.stamp_s > before.stamp_s:
-                self.vins_diff = dh - (after.z - before.z)
-                self.vins_disputed = abs(self.vins_diff) > C.LaserRecovery.VINS_ERROR_M
-            # 一旦出现反证，即使随后 VINS 暂时缺测，也不能当作两路一致放行。
-            if self.vins_disputed:
+                self.visual_diff = dh - (after.z - before.z)
+                self.visual_disputed = abs(self.visual_diff) > C.LaserRecovery.VISUAL_ERROR_M
+            # 一旦出现反证，即使随后视觉暂时缺测，也不能当作两路一致放行。
+            if self.visual_disputed:
                 return None
         if self.restore_started is None and abs(self.local_diff) <= .15:
             return "local"
-        if (self.ref[0] != "check" and self.vins_diff is not None
+        if (self.ref[0] != "check" and self.visual_diff is not None
                 and abs(self.local_diff) <= C.LaserRecovery.DRIFT_MAX_M
                 and abs(self.target - m) <= C.LaserRecovery.DRIFT_MAX_M + .05):
-            return "vins"
+            return "visual"
         return None
 
     def _recover(self, now, est, m, stamp):
@@ -214,14 +223,14 @@ class LaserHold:
             return self._pause(now, est, "等待停稳")
         ref = self._reference(est, m, stamp)
         if ref is None:
-            if self.vins_disputed:
-                return self._pause(now, est, "激光与 VINS 高度变化不一致")
-            if self.barometric and self.gap and self.vins_diff is None:
-                return self._pause(now, est, "高度分歧，缺少连续 VINS 复核")
+            if self.visual_disputed:
+                return self._pause(now, est, "激光与视觉高度变化不一致")
+            if self.barometric and self.gap and self.visual_diff is None:
+                return self._pause(now, est, "高度分歧，缺少连续视觉复核")
             return self._pause(now, est, "激光与局部高度变化不一致")
         if max(self.window) - min(self.window) > .10:
             return self._pause(now, est, "回波波动过大")
-        drift = ref == "vins"
+        drift = ref == "visual"
         if (self.stable is None or abs(m - self.stable[2]) > .06 or self.stable[3] != ref
                 or drift and abs(self.local_diff - self.stable[4]) > .06):
             self.stable = now, stamp, m, ref, self.local_diff
@@ -232,7 +241,7 @@ class LaserHold:
         verified = now - start >= required and stamp - first_stamp >= .8 * required
         if drift:
             self.ready = False
-            self.reason = "VINS 复核高度变化"
+            self.reason = "视觉复核高度变化"
             if verified:
                 if self.restore_started is None:
                     self.restore_started = now
@@ -256,7 +265,7 @@ class LaserHold:
         if not self._settled_at_anchor(est, .35):
             return self._pause(now, est, "修正中机体未稳")
         if (max(self.window) - min(self.window) > .10 or abs(m - previous) > .08
-                or self._reference(est, m, stamp) != "vins"):
+                or self._reference(est, m, stamp) != "visual"):
             return self._pause(now, est, "修正中高度复核未通过")
         self.verified = (now, m, est.position[2])
         dt = min(.05, max(0., now - last))
@@ -294,14 +303,14 @@ class LaserHold:
             return False
         if (not fresh_range(obs) or now - self.last_sample > MAX_AGE or obs.stamp_s - self.last_stamp > MAX_AGE
                 or abs(obs.clearance_m - m) > .10 or not self._settled_at_anchor(est)
-                or self._reference(est, m, obs.stamp_s) != ("vins" if self.restoring else "local")
+                or self._reference(est, m, obs.stamp_s) != ("visual" if self.restoring else "local")
                 or self.restoring and not self._at_target(est, obs.clearance_m)):
             self.window.clear()
             self._pause(now, est, "恢复前复核未通过")
             return False
         self.filtered = self.last_median = m
         self.last_good, self.last_z = now, est.position[2]
-        self.last_vins = _matched_vins(est, obs.stamp_s)
+        self.last_visual = _matched_visual(est, obs.stamp_s)
         self._clear_pause()
         self.vz = 0.
         self.resumes += 1
@@ -397,7 +406,7 @@ class LaserHold:
             return self.stop("持续升降指令下测距无进展")
         self.filtered += (1. - exp(-dt / self.tau)) * (m - self.filtered)
         self.last_median, self.last_good, self.last_z = m, now, est.position[2]
-        self.last_vins = _matched_vins(est, stamp)
+        self.last_visual = _matched_visual(est, stamp)
         self.error = self.target - self.filtered
         cap = self.config.agl_cruise_vz
         demand = max(-cap, min(cap, 1.6 * self.error)) if abs(self.error) > self.deadband else 0.

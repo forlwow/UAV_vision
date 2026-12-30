@@ -13,7 +13,20 @@ import threading
 import time
 
 from vb09.monitor.common import GATE_BUF_N, HOSTNAME, SCRIPT_NODE, STREAM_INIT_GATE_S, STREAM_INIT_TEL_S, STREAM_MAX_GATE, STREAM_MAX_TEL, TEL_BUF_N, _abs_node, att_from_quat, clean
+from vb09.flight import window_link
 from vb09.monitor.common import LOG_DIR_RE, LOG_FILE_RE, LOG_MAX_BYTES
+
+
+def startup_localization():
+    """机载启动脚本记录的选择。缺失、无效都不能当成实测来源。"""
+    try:
+        with open(os.path.expanduser("~/.uav_localization"), encoding="ascii") as file:
+            source = file.read(64).rstrip("\n")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        return "invalid"
+    return source if source in ("vins", "micovio") else "invalid"
 
 
 class RateMeter:
@@ -54,7 +67,8 @@ class Store:
         self.landed = None
         self.pose_hist = collections.deque(maxlen=600)       # (t, x, y, z)
         self.meters = {k: RateMeter() for k in
-                       ("pose", "vins", "vision_pose", "telemetry", "gate")}
+                       ("pose", "vins", "vision_pose", "telemetry", "gate", "window")}
+        self.window = None
         self.cam = None                    # 图传桥 /vision_bridge/cam 的最新一条 (dict)
         self.t_cam = None
         self.gate = None                   # /gate/status 最新一条 (dict, bridge 原样)
@@ -152,6 +166,22 @@ class Store:
         self._seen_once.add(key)
         self.add_event(level, msg, "monitor")
 
+    def set_window(self, data, version):
+        """只暴露检测状态，不向网页转发桥会话、授权令牌和控制向量。"""
+        if not isinstance(data, dict):
+            return
+        now = time.time()
+        try:
+            valid = bool(version and window_link.acceptable(data, version, now))
+        except (TypeError, OverflowError, ValueError):
+            valid = False
+        with self.lock:
+            self.meters["window"].tick(now)
+            self.window = dict(stage=data.get("stage"), seq=data.get("seq"), received=now,
+                               valid=valid, active=bool(data.get("epoch")),
+                               t=data.get("t") if valid else None,
+                               plane_m=data.get("plane_m") if valid else None)
+
     def set_gate(self, d):
         """/gate/status 一条 (vision_bridge 每帧发)。原样存, 网页自己挑字段。"""
         if not isinstance(d, dict):
@@ -208,8 +238,13 @@ class Store:
 
     def snapshot(self):
         now = time.time()
+        startup = startup_localization() if self.mode != "fake" else None
         with self.lock:
             m = self.meters
+            window = self.window
+            if window:
+                window = dict(window, age=now - window["received"],
+                              fresh=window["valid"] and 0 <= now - window["t"] <= window_link.AGE)
             snap = {
                 "now": now,
                 "mode": self.mode,
@@ -223,6 +258,9 @@ class Store:
                 "landed": self.landed,
                 "rates": {k: round(v.rate(now), 1) for k, v in m.items()},
                 "ages": {k: v.age(now) for k, v in m.items()},
+                "startup_localization": startup,
+                "window": window,
+                "window_bridge": "/window_bridge" in self.graph["nodes"],
                 "telemetry": self.telemetry,
                 "telemetry_age": (now - self.t_telemetry) if self.t_telemetry else None,
                 "script_alive": self.script_alive(now),

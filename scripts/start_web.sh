@@ -45,4 +45,4 @@ fi
 
 CMD="python3 flight_monitor.py${EXTRA}"
 
-uav_launch_window "web" "$PROJ_DIR" "$CMD" || true
+uav_launch_window "web" "$PROJ_DIR" "$CMD"

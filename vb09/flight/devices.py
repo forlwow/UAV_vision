@@ -4,7 +4,7 @@ vb09/flight/devices.py —— 飞机的输入输出: 遥测汇聚 (Telemetry) / 
 ===============================================================================
 2026-11-01 由 telemetry.py / setpoint.py / keys.py 合并 (代码原样; 这三个都在 2026-10-30 从 stage12_gate.py 原样搬出)。
 共享状态是 F.名字 (vb09/flight/ctx.py), 参数是 C.名字。
-  Telemetry      mavros / VINS 回调的数据 (位姿、速度、状态、电池 …) + 四元数小函数 yaw_from_quat / rpy_deg_from_quat / tilt_deg_from_quat
+  Telemetry      mavros / 外部视觉 回调的数据 (位姿、速度、状态、电池 …) + 四元数小函数 yaw_from_quat / rpy_deg_from_quat / tilt_deg_from_quat
   SetpointState  三种发布模式 (速度 / 定高 / 轨迹) 和 PositionTarget 组包
   KeyReader      cbreak 读键盘, EOF = SSH 断连; _flush_stdin
 """
@@ -22,7 +22,8 @@ from mavros_msgs.msg import PositionTarget
 from vb09.common import geom
 from vb09.flight import config as C
 from vb09.flight.ctx import F
-from vb09.flight.height_policy import Estimate, VinsHeight
+from vb09.flight.height_policy import Estimate, VisualHeight
+from vb09.flight.localization import VinsProvider
 
 
 # =============================================================================
@@ -44,7 +45,7 @@ class _HeightWindow:
             dt = stamp - last
             continuous = valid and 0. < dt <= .35 and 0. <= received - recv <= .35
             if continuous and vision:
-                # 低频 VINS 在持续爬升时相邻位移本来就大。用前两帧速度预测，
+                # 低频视觉源 在持续爬升时相邻位移本来就大。用前两帧速度预测，
                 # 保留原有残差窗口，不用当前可疑跳变本身估计速度。
                 predicted = 0.
                 if len(self.samples) >= 2:
@@ -70,8 +71,15 @@ class _HeightWindow:
         return None
 
 
+def _ekf_flags(status):
+    return (status.attitude_status_flag, status.velocity_horiz_status_flag,
+            status.velocity_vert_status_flag, status.pos_vert_abs_status_flag,
+            status.pos_horiz_rel_status_flag or status.pos_horiz_abs_status_flag,
+            not status.const_pos_mode_status_flag)
+
+
 class Telemetry:
-    """mavros/VINS 遥测汇聚。所有 setter 由 ROS 回调线程调用，必须极快。"""
+    """mavros/外部视觉 遥测汇聚。所有 setter 由 ROS 回调线程调用，必须极快。"""
 
     def __init__(self):
         self.state = None
@@ -80,6 +88,7 @@ class Telemetry:
         self.pose = None
         self.pose_time = None
         self.pose_stamp_prev = None
+        self._safety_attitude = None
         self._local_heights = _HeightWindow()
         self._vision_heights = _HeightWindow()
         self.velocity = None
@@ -89,10 +98,12 @@ class Telemetry:
         self.target_local = None
 
         # 诊断
-        self.vins_odom = None
-        self.vins_odom_time = None
-        self._vins_height = None
-        self._vins_epoch = 0
+        self.localization = VinsProvider()
+        self._visual_source_epoch = None
+        self.visual_odom = None
+        self.visual_odom_time = None
+        self._visual_height = None
+        self._visual_epoch = 0
         self.estimator_status = None
         self.estimator_time = None
         self.extended_state = None
@@ -117,6 +128,8 @@ class Telemetry:
             elif not m.connected:
                 self._connected_since = None
                 self._extended_state_received = None
+            if self.localization.strict:
+                self.localization.guard.ground_status("mode", m, (m.connected, m.mode, m.armed))
             self.state = m
             self._state_received = now
 
@@ -124,8 +137,22 @@ class Telemetry:
         with self._lock:
             prev = self.pose
             prev_stamp = self.pose_stamp_prev
+            now = rospy.Time.now()
+            if self.localization.strict:
+                p, q = m.pose.position, m.pose.orientation
+                values = (p.x, p.y, p.z, q.x, q.y, q.z, q.w)
+                q_valid = .98 <= math.hypot(*values[3:]) <= 1.02
+                stamp = m.header.stamp
+                # 位置跳变会锁存降落，但不能扣住上一帧倾角或阻止新姿态触发保护。
+                if (q_valid and stamp.to_sec() > 0 and -.05 <= (now - stamp).to_sec() <= .35
+                        and (prev is None or m.header.frame_id == prev.header.frame_id)
+                        and (self._safety_attitude is None or stamp > self._safety_attitude[0])):
+                    self._safety_attitude = (stamp, tilt_deg_from_quat(q), time.monotonic())
+                valid = q_valid and all(map(math.isfinite, values[:3]))
+                if not self.localization.guard.feed("位姿", m, now, values, valid, self.localization.checked):
+                    return
             self.pose = m
-            self.pose_time = rospy.Time.now()
+            self.pose_time = now
 
             if prev_stamp is not None and m.header.stamp < prev_stamp:
                 self.stamp_backward_count += 1
@@ -155,11 +182,25 @@ class Telemetry:
                     if (abs(dz - v.z * dt) > 0.18 + 0.5 * dt or
                             math.hypot(dx - v.x * dt, dy - v.y * dt) > 0.35 + dt):
                         self.height_reset_count += 1
+                        if self.localization.strict and self.localization.checked:
+                            guard = self.localization.guard
+                            guard.fault = guard.fault or "PX4 位移与速度不符，疑似局部坐标重置"
             else:
                 j = 0.0
             self.last_jump = j
             if j > self._jump_max:
                 self._jump_max = j
+
+    def safety_samples(self, now, pose):
+        """倾角独立取新鲜姿态。围栏仅采纳同时通过定位检查的坐标。"""
+        with self._lock:
+            sample = self._safety_attitude
+            if sample is not None:
+                stamp, tilt, received = sample
+                if (time.monotonic() - received <= C.POSE_STALE_SEC
+                        and -.05 <= (now - stamp).to_sec() <= .35):
+                    return tilt, stamp, stamp if pose.header.stamp == stamp else None
+            return None, None, None
 
     def take_jump_max(self):
         """读取并清零。monitor 用，保证不漏帧。"""
@@ -170,8 +211,15 @@ class Telemetry:
 
     def set_velocity(self, m):
         with self._lock:
+            now = rospy.Time.now()
+            if self.localization.strict:
+                v = m.twist.linear
+                values = (v.x, v.y, v.z)
+                if not self.localization.guard.feed("速度", m, now, values, all(map(math.isfinite, values)),
+                                                    self.localization.checked):
+                    return
             self.velocity = m
-            self.velocity_time = rospy.Time.now()
+            self.velocity_time = now
 
     def set_battery(self, m):
         with self._lock:
@@ -187,45 +235,62 @@ class Telemetry:
 
     def takeoff_sample(self, stamp):
         with self._lock:
-            return (self._local_heights.at(stamp), self._vision_heights.at(stamp),
+            visual = (self._vision_heights.at(stamp)
+                      if self.localization.raw_required and not self.localization.fault else None)
+            return (self._local_heights.at(stamp), visual,
                     (self._local_heights.epoch, self._vision_heights.epoch))
 
-    def set_vins_odom(self, m):
-        received = rospy.Time.now().to_sec()
+    def set_visual_odom(self, m, epoch=0):
+        """仅由所选源投递原始观测。高度统一向上，严禁用融合位姿续心跳。"""
+        if not self.localization.raw_required:
+            return
+        now = rospy.Time.now()
+        received = now.to_sec()
         z = None
-        if getattr(m.header, "frame_id", "").lstrip("/") == "world" and hasattr(m, "pose"):
+        if (getattr(m.header, "frame_id", "").lstrip("/") == self.localization.frame and hasattr(m, "pose")
+                and not self.localization.sample_issue(m, now, C.VISION_LOST_LAND_S)):
             z = m.pose.pose.position.z
         with self._lock:
+            if self._visual_source_epoch is not None and epoch != self._visual_source_epoch:
+                self._vision_heights.samples.clear()
+                self._vision_heights.epoch += 1
+                self._visual_epoch += 1
+                self._visual_height = None
+            self._visual_source_epoch = epoch
             self._vision_heights.add(m.header.stamp.to_sec(), z, received, vision=True)
-            self.vins_odom = m
-            now = rospy.Time.now()
-            self._record_vins_height(m, now)
-            self.vins_odom_time = now
+            self.visual_odom = m
+            self._record_visual_height(m.header.stamp.to_sec(), z, now)
+            self.visual_odom_time = now
 
-    def _record_vins_height(self, m, now):
-        # 复核用的原始 Z 必须来自连续的 VINS-Fusion 世界系。异常只撤销这份证据，
+    # 旧离线回放仍用这个入口。实飞只订阅所选源。
+    set_vins_odom = set_visual_odom
+
+    def _record_visual_height(self, stamp, z, now):
+        # 复核用的原始 Z 必须来自连续的视觉世界系。异常只撤销这份证据，
         # 不修改原有的导航新鲜度、PX4 估计状态和坐标重置计数。
-        previous = self._vins_height
-        stamp = m.header.stamp.to_sec()
-        z = m.pose.pose.position.z if hasattr(m, "pose") else None
-        age = C.LaserRecovery.VINS_AGE_S
-        if (getattr(m.header, "frame_id", "").lstrip("/") != "world"
-                or z is None or not math.isfinite(z) or not 0 < stamp < math.inf
+        previous = self._visual_height
+        age = C.LaserRecovery.VISUAL_AGE_S
+        if (z is None or not math.isfinite(z) or not 0 < stamp < math.inf
                 or not -.05 <= now.to_sec() - stamp <= age):
-            self._vins_height = None
-            self._vins_epoch += 1
+            self._visual_height = None
+            self._visual_epoch += 1
             return
         if previous is not None:
             dt = stamp - previous.stamp_s
-            if (not 0 < dt <= age or not 0 <= (now - self.vins_odom_time).to_sec() <= age
+            if (not 0 < dt <= age or not 0 <= (now - self.visual_odom_time).to_sec() <= age
                     or abs(z - previous.z) > .10 + .8 * dt):
-                self._vins_epoch += 1
-        self._vins_height = VinsHeight(stamp, z, self._vins_epoch)
+                self._visual_epoch += 1
+        self._visual_height = VisualHeight(stamp, z, self._visual_epoch)
 
     def set_estimator_status(self, m):
         with self._lock:
+            now = rospy.Time.now()
+            if self.localization.strict:
+                flags = _ekf_flags(m) + (not getattr(m, "accel_error_status_flag", False),)
+                if not self.localization.guard.feed("EKF", m, now, flags, all(flags), self.localization.checked):
+                    return
             self.estimator_status = m
-            self.estimator_time = rospy.Time.now()
+            self.estimator_time = now
 
     def _height_estimate_locked(self, now):
         pose, vel, status = self.pose, self.velocity, self.estimator_status
@@ -241,35 +306,66 @@ class Telemetry:
         valid = (
             all(t is not None and t.to_sec() > 0 and -0.05 <= (now - t).to_sec() <= max_age
                 for t, max_age in zip(fresh, (0.35, 0.35, 2.0, 0.35, 0.35)))
-            and bool(status and status.attitude_status_flag and status.velocity_horiz_status_flag
-                     and status.velocity_vert_status_flag and status.pos_vert_abs_status_flag
-                     and (status.pos_horiz_rel_status_flag or status.pos_horiz_abs_status_flag)
-                     and not status.const_pos_mode_status_flag)
+            and bool(status and all(_ekf_flags(status)))
             and all(math.isfinite(n) for n in (*position, *velocity, self._yaw, tilt))
         )
-        vins = self._vins_height
-        if vins is not None and not (
-                -.05 <= now.to_sec() - vins.stamp_s <= C.LaserRecovery.VINS_AGE_S
-                and -.05 <= (now - self.vins_odom_time).to_sec() <= C.LaserRecovery.VINS_AGE_S):
-            vins = None
-        return Estimate(position, velocity, self._yaw, tilt, valid, self.height_reset_count, vins)
+        if self.localization.strict and self.localization.checked and self.localization.guard.issue():
+            valid = False
+        visual = self._visual_height if self.localization.raw_required and not self.localization.fault else None
+        if visual is not None and not (
+                -.05 <= now.to_sec() - visual.stamp_s <= C.LaserRecovery.VISUAL_AGE_S
+                and -.05 <= (now - self.visual_odom_time).to_sec() <= C.LaserRecovery.VISUAL_AGE_S):
+            visual = None
+        return Estimate(position, velocity, self._yaw, tilt, valid, self.height_reset_count, visual)
 
     def height_estimate(self, now):
         """汇合 MAVROS 估计状态、局部位姿与 ENU 速度。"""
         with self._lock:
             return self._height_estimate_locked(now)
 
-    def navigation_estimate(self, now, max_vins_age):
-        """同锁汇合 MAVROS 局部位姿估计与 VINS 里程计新鲜度（容忍跨线程微小时间差）。"""
+    def _visual_issue_locked(self, now, max_age):
+        provider = self.localization
+        if provider.fault:
+            return provider.fault
+        if not provider.raw_required:
+            return ""
+        if self.visual_odom_time is None or self.visual_odom_time.to_sec() <= 0:
+            return provider.reason
+        age = (now - self.visual_odom_time).to_sec()
+        if not -.05 <= age <= max_age:
+            return f"{provider.label} 里程计接收时间异常（年龄 {age:.2f} s，上限 {max_age:g} s）"
+        return provider.sample_issue(self.visual_odom, now, max_age)
+
+    def navigation_estimate(self, now, max_visual_age=None, *, max_vins_age=None):
+        """同锁汇合 PX4 控制估计与原始视觉状态。兼容旧回放的 max_vins_age 参数。"""
+        if max_visual_age is None:
+            max_visual_age = C.VISION_LOST_LAND_S if max_vins_age is None else max_vins_age
         with self._lock:
             est = self._height_estimate_locked(now)
-            vins_time = self.vins_odom_time
-            if (not est.valid or vins_time is None or vins_time.to_sec() <= 0
-                    or not -0.05 <= (now - vins_time).to_sec() <= max_vins_age):
+            if not est.valid or self._visual_issue_locked(now, max_visual_age):
                 return None
             return est
 
-    def diagnose_estimate(self, now, max_vins_age=None):
+    def localization_status(self, now):
+        """网页和日志只读快照。缺测年龄、缺失的视觉高度证据不填默认值。"""
+        with self._lock:
+            est = self._height_estimate_locked(now)
+            issue = self._visual_issue_locked(now, C.VISION_LOST_LAND_S)
+            provider = self.localization
+            raw = provider.raw_required
+            received = self.visual_odom_time if raw else None
+            stamp = self.visual_odom.header.stamp if raw and self.visual_odom is not None else None
+            fault = provider.fault or (provider.guard.fault if provider.strict else "")
+            return dict(source=provider.name, label=provider.label,
+                        mav_odom_lp=provider.lp, preflight_checked=provider.checked,
+                        valid=est.valid and not issue, px4_valid=est.valid, visual_valid=raw and not issue,
+                        age_s=(now - received).to_sec() if received is not None else None,
+                        stamp_age_s=(now - stamp).to_sec() if stamp is not None and stamp.to_sec() > 0 else None,
+                        epoch=est.visual.epoch if est.visual is not None else None,
+                        reset_count=est.reset_count, fault=fault,
+                        reason=fault or issue or ("" if est.valid else "PX4 局部位姿、速度或 EKF 状态无效"))
+
+    def diagnose_estimate(self, now, max_visual_age=None, *, max_vins_age=None):
         """返回定位/高度估计当前失效的具体条目列表，便于终端与预检定位根因。"""
         issues = []
         with self._lock:
@@ -290,6 +386,10 @@ class Telemetry:
                         issues.append(f"{label}已老化 {age:.2f} s（上限 {max_age:g} s）")
                     elif age < -0.05:
                         issues.append(f"{label}超前当前时钟 {-age:.2f} s")
+            if self.localization.strict and self.localization.checked:
+                fault = self.localization.guard.issue()
+                if fault:
+                    issues.append(fault)
             if status is None:
                 issues.append("未收到 /mavros/estimator_status")
             else:
@@ -308,27 +408,28 @@ class Telemetry:
                     bad_flags.append("const_pos_mode=True")
                 if bad_flags:
                     issues.append("EKF 标志位异常（" + ", ".join(bad_flags) + "）")
-            if max_vins_age is not None:
-                vins_time = self.vins_odom_time
-                if vins_time is None or vins_time.to_sec() <= 0:
-                    issues.append("VINS 里程计未收到")
-                else:
-                    vins_age = (now - vins_time).to_sec()
-                    if vins_age > max_vins_age:
-                        issues.append(f"VINS 里程计已老化 {vins_age:.2f} s（上限 {max_vins_age:g} s）")
-                    elif vins_age < -0.05:
-                        issues.append(f"VINS 里程计时间戳超前 {-vins_age:.2f} s")
+            if max_visual_age is None:
+                max_visual_age = max_vins_age
+            if max_visual_age is not None:
+                issue = self._visual_issue_locked(now, max_visual_age)
+                if issue:
+                    issues.append(issue)
         return issues
 
     def set_extended_state(self, m):
         with self._lock:
+            if self.localization.strict:
+                self.localization.guard.ground_status("landed", m, m.landed_state)
             self.extended_state = m
             self._extended_state_received = time.monotonic()
 
-    def fcu_status(self, *, after=None):
+    def fcu_status(self, *, after=None, preflight=False):
         """返回当前链接上的新鲜模式与着陆状态，过期或未收到时返回未知。"""
         with self._lock:
             now = time.monotonic()
+            if (preflight and self.localization.strict
+                    and not self.localization.guard.ground_fresh(rospy.Time.now().to_sec())):
+                return None, None
             if (self._connected_since is None or now - self._state_received > 3.0
                     or (after is not None and (self._state_received <= after
                                                or self._connected_since > after))):
@@ -361,9 +462,13 @@ class Telemetry:
                     self.battery, self.actuator, self.target_local,
                     self._z_filt)
 
-    def snap_vins(self):
+    def snap_visual(self):
         with self._lock:
-            return self.vins_odom, self.vins_odom_time
+            if not self.localization.raw_required:
+                return None, None
+            return self.visual_odom, self.visual_odom_time
+
+    snap_vins = snap_visual
 
     def snap_ekf(self):
         with self._lock:
@@ -678,6 +783,15 @@ class KeyReader:
                 self._review_key(k, flags)
             elif k in self.MOVE_KEYS:
                 move = k
+            elif F.window and k in "p,./":
+                # 独立于 move，自动重复键不能覆盖同批人工接管，也不能触发近端移动。
+                if k != "p":
+                    flags.difference_update(",./")  # 同批切向只保留最后一个，避免逐个回放
+                flags.add(k)
+            elif F.window and k in ("k", "\r", "\n"):
+                if k == "k" and "enter" in flags:
+                    flags.add("invalid_order")
+                flags.add("k" if k == "k" else "enter")
             elif k in ('x', 'l', 'j', 't', 'g', 'm', 'y', 'n', 'c', 'v', '1', '2', '3', '4', '5'):    # 数字 = 选点 (2026-11-08)
                 flags.add(k)
             if n > 256:          # 极端积压，别把这一轮卡死

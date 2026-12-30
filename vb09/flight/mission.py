@@ -22,6 +22,7 @@ from vb09.flight.log import gate_queue
 from vb09.flight.steps.base import StepBack, StepFail
 from vb09.flight.devices import KeyReader, clamp, tilt_deg_from_quat, wrap_pi
 from vb09.flight.height_control import HeightFault, RestartMission
+from vb09.flight.window_link import WindowJog
 from vb09.flight.terminal_output import log_progress
 from vb09.profile.patrol import live_route
 
@@ -236,13 +237,14 @@ class MissionCtx:
             self._poll_operator(dash=False)
             self.wait_height_protection()
             self.check_laser()
-            if self.patrol and F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S) is None:
+            if ((self.patrol or F.tele.localization.strict)
+                    and F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S) is None):
                 raise HeightFault("estimate_invalid")
             if h.resume_laser(F.setpoint, self.laser_ref):
                 break
             status = h.laser_status()
             if status.get("restoring") and not correcting:
-                rospy.logwarn(f"[定高] VINS 复核通过，保持水平位置，缓慢恢复到 {status['target_m']:.2f} m 净空")
+                rospy.logwarn(f"[定高] 原始视觉复核通过，保持水平位置，缓慢恢复到 {status['target_m']:.2f} m 净空")
             correcting = status.get("restoring", False)
             extra = C.LaserRecovery.MAX_S if status.get("drift_recovery") else 0.
             if time.monotonic() - started > h.laser.timeout + extra + .2:
@@ -467,6 +469,10 @@ class MissionCtx:
             g["dock"] = dict(self.dock)           # 拷贝: 遥测线程序列化时步骤还在改它
         if self.track is not None:
             g["track"] = dict(self.track)
+        if F.window and self.seg == "window":
+            row = F.window.fresh(now)
+            g["window"] = ({k: row.get(k) for k in ("stage", "reason", "seq", "plane_m", "t")}
+                           if row else {"stage": "WAIT"})
         telem_put("gate", g)
         if F.terminal:
             F.operator_hint = dict(seg=self.seg, t=now, back=self.back_ok,
@@ -572,6 +578,8 @@ class MissionCtx:
         prompt = (f"巡逻已暂停于 {paused_wp}，T 恢复 / N 切{mode_label} / C 取消 / J 正常降落 / L 紧急降落" if has_paused_patrol
                   else f"在 A 点悬停后按 T 开始巡逻，或按 N 直接进入{mode_label}" if self.patrol
                   else "按 T 开始找环/规划")
+        if F.window:
+            prompt = start_label = "开始找窗，画面点选，SSH K 回车授权"
         self.set_seg("manual", why or prompt)
         self.clear_pending_auth(clear_selection=False)
         manual_only = F.height is not None and F.height.laser_released
@@ -589,6 +597,8 @@ class MissionCtx:
             self.set_mission_state("paused" if self._manual_paused else "idle",
                                    stage=C.MISSION_MODE, pending="start_or_land", reason=why)
         self.manual_select()                      # 没有键盘时也要把排队的网页点选发出去
+        if F.window and self.keys is None:
+            raise GateStop("窗户抵近必须有终端键盘", retry=False)
         if self.patrol and self.keys is None:
             raise GateStop("巡逻需要终端按键确认", retry=False)
         if self.keys is None:
@@ -600,6 +610,10 @@ class MissionCtx:
         landing_keys = f"J = 正常降落（{landing_mode}） | L = 请求 PX4 紧急降落 | X = 停桨"
         if manual_only:
             rospy.logwarn(f"[gate] 激光失效，仅限局部 Z 手动 WASD / RF / QE / 空格悬停 | {landing_keys}")
+        elif F.window:
+            rospy.logwarn(f"[窗户] 手动 WASD/RF/QE，空格悬停，T 找窗，M 回手动 | {landing_keys}")
+            rospy.logwarn(f"[窗户] 远距 P 开始，逗号左前 / 句号右前 / 斜杠正前，"
+                          f"合速度 ≤{C.TELEOP_XY_SPEED:g} m/s，P 或直接 T 起共 {C.WINDOW_TASK_TIMEOUT:g}s")
         elif has_paused_patrol:
             rospy.logwarn(f"[gate] ★ 手动段（巡逻已暂停于 {paused_wp}）: W前 S后 A左 D右 | R升 F降 | Q左转 E右转 | 空格悬停 | "
                           f"T = 恢复原巡逻 | N = 结束巡逻进入{mode_label} | C = 取消巡逻进度 | {landing_keys}")
@@ -621,6 +635,9 @@ class MissionCtx:
         t_key = t0
         dt = 0.0
         action = "start"
+        jog = WindowJog() if F.window and not manual_only else None
+        if F.window:
+            F.window.task_deadline = None
         if F.height is not None and F.height.config.primary_for("manual") and not manual_only:
             self.laser_ref = ("manual", self.takeoff_datum if not why and self.n_try == 0 else None)
             if self.laser_ref[1] is not None:
@@ -641,7 +658,29 @@ class MissionCtx:
                     start_label = "从新 A 点开始巡逻"
                 self.flags, self.move = set(), None
                 vbx = vby = vz = yr = 0.0
+            remote = None
+            if jog is not None:
+                clock = time.monotonic()
+                remote, event = jog.update(clock, self.flags, self.move, self.nkeys,
+                                           F.window.fresh(now) is not None, dt)
+                if event == "timeout":
+                    raise GateStop("窗户任务超时")
+                if event:
+                    # 丢弃上个运动源的积分目标和前馈，保持局部 Z 和航向。
+                    tx, ty = self.pos()[:2]
+                    vbx = vby = vz = yr = 0.
+                    if event == "stop":
+                        self.flags.discard("t")
+                        rospy.logwarn("[窗户] 远距已停发，停稳后单按 T 交接，继续远距须重新 P")
+                    else:
+                        rospy.logwarn(f"[窗户] 远距已启用，任务剩余 {jog.deadline-clock:.1f}s")
+                if remote is None and self.move is None and self.flags and self.flags.issubset("p,./"):
+                    self.nkeys = 0   # 已停的自动重复键不能延长手动闲置时间
+            if F.window and (self.flags != {"t"} or self.move is not None or self.nkeys != 1):
+                self.flags.discard("t")
             if 't' in self.flags:
+                if jog is not None:
+                    F.window.task_deadline = jog.handoff(clock)
                 action = "resume" if has_paused_patrol else "start"
                 rospy.logwarn(f"[gate] ★ T → {start_label}")
                 break
@@ -672,7 +711,10 @@ class MissionCtx:
                 t_key = now
             self.manual_select()
             mv = self.move
-            if mv is not None:
+            if remote is not None:
+                vbx, vby = remote
+                vz = yr = 0.
+            elif mv is not None:
                 vbx = vby = vz = yr = 0.0
                 if mv == 'w':
                     vbx = C.TELEOP_XY_SPEED
@@ -731,6 +773,8 @@ class MissionCtx:
                     seen = f"巡逻已暂停于 {paused_wp}（T 恢复 / N 切{mode_label} / C 取消）"
                 elif self.patrol:
                     seen = f"巡逻待启动（V 重设 A / A 点悬停按 T 开始 / N 直接进入{mode_label}）"
+                elif F.window:
+                    seen = "T 找窗 / J 降落"
                 elif lv is not None and now - lv["recv"] < 1.0:
                     dc = math.hypot(lv["c"][0] - pn[0], lv["c"][1] - pn[1])
                     if _ms.uses(C.MISSION_MODE, "dash"):        # 2026-11-06: 起跑提示只对冲刺类模式
@@ -879,6 +923,8 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
         mode_label = (_ms.MODE_SPECS.get(C.MISSION_MODE) or {}).get("label", C.MISSION_MODE)
         rospy.loginfo(f"[巡逻] T 开始/恢复巡逻，N 直接进入{mode_label}模式，C 取消暂停进度。"
                       f"等待红点确认时输入 y 进入{mode_label}模式，或 n 继续巡逻，均需回车。M 暂停回手动，L 请求 PX4 紧急降落。")
+    elif F.window:
+        rospy.loginfo("[窗户] T 搜索，点选后 SSH 按 K 并回车，M / 移动键回手动，J 手动降落，L 紧急降落")
     else:
         rospy.loginfo("[gate] 键盘: 手动段 WASD/RF/QE/空格 + T = 开始 | 冲刺前 M 或 WASD/RF/QE/空格 = 回手动段 | "
                   "G = 确认冲刺 | J = 手动段正常降落 | L = 请求 PX4 紧急降落（冲刺中延后） | X = 停桨")
@@ -971,7 +1017,7 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
             except RestartMission:
                 run._manual_paused = True
                 run.clear_pending_auth(clear_selection=not run.patrol, why="离地保护恢复清除旧授权")
-                manual_on = run.patrol or run.seg == "manual"
+                manual_on = bool(F.window) or run.patrol or run.seg == "manual"
                 why_manual = "离地保护恢复"
                 run.yaw_sp = F.tele.yaw_measured()
                 if F.dash_tilt_on[0]:
@@ -1058,6 +1104,9 @@ def run_mission(z_hold, steps, patrol=None, patrol_step=None):
 def phase_gate(z_hold):
     """穿环: 按 C.MISSION_MODE (档案 mode; 旧写法 GATE_SHADOW = True → shadow) 选步骤列表。
     2026-11-08: 判定插件声明 TRACKED (红点) → 用 MODES_TRACKED (边飞边估的步骤链, 见 modes.py)。"""
+    if F.window:
+        from vb09.flight.steps.window import WindowStep
+        return run_mission(z_hold, [WindowStep()])
     from vb09.flight.modes import steps_for
     steps = steps_for(C.MISSION_MODE, F.gate_in.tracked)
     route = live_route(F.site_report)

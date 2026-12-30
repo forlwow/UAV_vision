@@ -1,0 +1,8 @@
+frame,lidar_region_z_m,old_z_m,old_reject,new_z_m,new_reject
+00793,12.069,,few_matches,,few_matches
+00833,11.777,11.487,,11.432,
+00853,12.005,,disparity_conflict,,few_matches
+00873,11.145,,disparity_conflict,11.233,
+00893,10.749,,disparity_conflict,,disparity_conflict
+00923,12.931,11.809,,,few_matches
+01123,16.694,,non_rectangular,,non_rectangular

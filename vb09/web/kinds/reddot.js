@@ -13,9 +13,10 @@ const DOT_SEL = {none: "没选", pending: "等视线上出现候选", bound: "�
 const DOT_STEP = {detect: "找目标 / 选点", approach: "抵近 (边飞边估)", refine: "判够不够准", locked: "已锁定", follow: "停靠跟随"};
 const DOT_NST = {ok: "已定", frontal: "近正对 (按视线)", ambig: "两个解分不清", span: "视角跨度不够", few: "视角太少"};
 
-function dotActive() { return !!(S && S.gate && S.gate.kind === "reddot"); }
+function dotActive() { return !!(S && tel()?.target !== "window" && !S.window_bridge && !S.window?.fresh && S.gate && S.gate.kind === "reddot"); }
 
 async function dotPost(cmd) {
+  if (!dotActive() || $("#win-settings")?.open) return;
   try {
     const r = await getJSON("/api/select", {method: "POST", headers: {"Content-Type": "application/json"},
                                             body: JSON.stringify(cmd)});
@@ -30,7 +31,7 @@ async function dotPost(cmd) {
 function renderDot(t) {
   const box = $("#dot-box");
   if (!box) return;
-  if (!dotActive()) { box.hidden = true; DOT.html = ""; return; }
+  if (!dotActive()) { box.hidden = true; DOT.pick = false; DOT.html = ""; return; }
   box.hidden = false;
   const s = S.gate, tg = (t && t.gate) || {}, tk = tg.track || {};
   const observing = Boolean(t?.patrol);

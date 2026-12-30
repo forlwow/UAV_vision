@@ -210,6 +210,10 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 
 档案包含可选的 `patrol_enabled` 和单行 JSON `patrol_plan`。关闭或缺省时，计划原文保留在档案里，原任务照常运行。开启的档案可通过 `stage14_mission.py --site <档案名> --dry-run` 在终端校验，网页保存时同时给出完整预览命令。
 
+启动选项与档案旋钮分开传递。`POST /api/preview`、`/api/save`、`/api/launcher_temp`、`/api/launcher` 接受顶层 `localization`（`vins` 默认或 `micovio`）。窗户另须传 `window_live`（`check` 或 `drive`），其他目标须省略或传空串。选项进入摘要与启动脚本，不写入 .conf。刷新网页或重载窗户档案后回到 check，此操作不会覆盖磁盘上已经生成的脚本。生成与执行时均核对机上启动记录。网页不切源，只读窗户状态。具体步骤见[双终端联调](validation/2026-12-30-window-live.md)。
+
+任务遥测顶层 `localization` 包含 `source`、`valid`、`px4_valid`、`visual_valid`、`age_s`（接收年龄）、`stamp_age_s`（采集年龄）、`epoch`、`reset_count`、`fault` 和 `reason`。机载 `/window/status` 与 `/window/control` 分别传当前帧建议和人工授权心跳，授权只对本连接、本次尝试有效。地面 GCS 通过转发端口 5568 交换左图、检测结果与点击，网页不发送窗户控制。
+
 `POST /api/preview` 和 `POST /api/save` 支持附加 `patrol: {enabled, plan}`，或回传 `GET /api/site` 返回的两项档案字段。开启且校验通过时，`derived.patrol` 提供航点、去程、单程航程、最大半径、着陆策略（`landing_policy: "land_in_place"`）和时间估计。`GET /api/sites` 对这类档案标记 `patrol_enabled: true`。预览接口同时返回 `config_digest`（配置摘要，与 `/api/launcher` 比对表单与 `~/fly.sh` 是否一致）、`launcher_ok` 和 `launcher_errors`。巡逻档案的保存接口返回 `dry_run_command` 及 `patrol_check_command`。通过启动档案校验后，网页可保存并生成、直接生成或重新生成巡逻版 `~/fly.sh`。脚本在普通 SSH 终端运行，机载预检在运行脚本时执行。使用地面参考方向的档案仍可保存和预览。
 
 `derived.patrol.terrain_clearance_checked` 当前为 `false`。网页和终端预览均提示离地净空待评估，航点高度采用相对起飞点 A 的数值。
@@ -224,7 +228,9 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 
 `height_protection.latest.laser_hold` 上报阶段、目标净空、滤波净空、速度、原因、故障及 `paused`、`ready`、`wait_s`、`remaining_s`、`resumes`。复核期间即使 `ready=true` 也必须等任务线程确认。`latest.effective.mode=LASER_VZ` 时保留 XY 与偏航，只给 Z 速度。`LASER_WAIT` 固定局部 XYZ 和航向，屏蔽所有速度前馈。`LASER_RESTORE` 仍然暂停任务，保持原 XY 和航向，仅给竖直速度。`drift_recovery` 从首次通过大偏差复核保持到本次暂停结束，`restoring` 表示当前正在修正。两次等待共用首次修正起算的硬时限。`wait_s` 为整个暂停时长，`remaining_s` 为当前阶段的有效剩余时间。
 
-`laser_minus_local_m` 和 `laser_minus_vins_m` 分别记录激光净空增量减去局部 Z 或原始 VINS Z 增量，缺少对照时为 `null`。VINS 来源为 `/vins_estimator/odometry` 的 `pose.pose.position.z`，仅使用连续、时间匹配的 `world` 坐标系样本。启用独立净空保护时，允许短时等待的缺测可见 `decision.state=range_wait`。`height_control.jsonl` 的 `laser_resumed` 事件记录位置、净空、暂停前的 `target_m` 和是否经过 `drift_recovery`。`patrol.summary.laser_wait_s` 单列巡逻中已恢复的暂停时长，含原地修正，不计入航行、扫视和复核用时。
+`laser_minus_local_m` 和 `laser_minus_visual_m` 分别记录激光净空增量减去局部 Z 或原始视觉 Z 增量，缺少对照时为 `null`。MicoVIO 仅在 MAV_ODOM_LP=1 有视觉回传时使用 `micovio_local` 同一连续段内向上为正的增量。LP=0 时无独立视觉 Z，不能使用融合值填充。VINS 模式保留 `laser_minus_vins_m` 兼容字段。VINS 来源为 `/vins_estimator/odometry` 的 `pose.pose.position.z`，仅使用连续、时间匹配的 `world` 坐标系样本。启用独立净空保护时，允许短时等待的缺测可见 `decision.state=range_wait`。`height_control.jsonl` 的 `laser_resumed` 事件记录位置、净空、暂停前的 `target_m` 和是否经过 `drift_recovery`。`patrol.summary.laser_wait_s` 单列巡逻中已恢复的暂停时长，含原地修正，不计入航行、扫视和复核用时。
+
+遥测 `localization` 中 `preflight_checked` 仅表示 MicoVIO 来源检查已通过，`mav_odom_lp` 为预检读到的 0 或 1。飞行中不访问 PX4 控制台。LP=0 时 `visual_valid=false`，两个视觉年龄均为 `null`，仍可有有效的融合定位。`valid` 包含当前模式的全部定位检查，`px4_valid` 只描述融合估计。LP=1 另需视觉回传有效。
 
 遥测 `mission` 给出任务状态，`land` 表示收到 LAND 请求，正常 J 不设置该标志。`landing_handoff` 取值为未开始（null）、请求中（requested）、模式已确认（confirmed）、未确认（unconfirmed）或飞手接管（pilot_takeover）。网页和终端显示交接状态，实际触地上锁另查飞控状态。L 不能保证避障、立即刹停或模式切换成功。
 
@@ -240,7 +246,7 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 
 #### 机载巡逻
 
-在网页保存启用巡逻的红点档案（`停靠` / `冲刺` / `影子`），航点坐标系选择「按起飞点静置时的机头方向」。当前实飞使用已有 VINS 和 MAVROS 的局部位置、速度及 EKF 状态。`site` 地面参考方向仍可用于预览。
+在网页保存启用巡逻的红点档案（`停靠` / `冲刺` / `影子`），航点坐标系选择「按起飞点静置时的机头方向」。控制取 MAVROS 的局部位置、速度及 EKF 状态。原始视觉源默认 VINS，也可在准备好单源并完成台架验收后选择 MicoVIO。`site` 地面参考方向仍可用于预览。
 
 优先使用网页生成的 `~/fly.sh`。若需手动启动，在普通 SSH 终端进入机载实际使用的代码目录，先运行静态检查。已核实机载版本、起降区、整条航线净空、定位与飞手接管后，再用同一份档案启动。运行第二条命令会经过机载预检并进入正常解锁和起飞流程。
 

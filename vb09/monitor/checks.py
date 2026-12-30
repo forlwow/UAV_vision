@@ -217,10 +217,67 @@ def _static_limits(snapshot, settings):
     return C.STATIC_CHECK_S, C.STATIC_XY_STD_MAX, C.STATIC_Z_STD_MAX, "默认参考，未核实当前档案"
 
 
-def run_checks(args):
+def localization_checks(add, s, requested=None):
+    startup = s.get("startup_localization")
+    loc = ((s.get("telemetry") or {}).get("localization") or {}) if s.get("script_alive") else {}
+    active = loc.get("source")
+    labels = {"vins": "VINS", "micovio": "MicoVIO"}
+    sources = {v for v in (requested, startup, active) if v}
+    mismatch = len(sources) > 1 or bool(sources - set(labels))
+    value = "网页 %s · 启动 %s · 任务 %s" % tuple(labels.get(v, "未核实") for v in (requested, startup, active))
+    # 启动记录只表示选择。MAVROS 的局部位姿和 LP=0 的融合回传均不能证明原始视觉正在更新。
+    source = active or startup or requested or "vins"
+    checked = active == "micovio" and loc.get("preflight_checked") is True
+    lp = loc.get("mav_odom_lp") if checked else None
+    if mismatch:
+        add("定位源", "fail", value, "定位源不一致或记录无效，落地上锁后核对机载服务。")
+    elif source == "micovio" and not checked:
+        add("定位源", "fail" if loc.get("fault") else "warn", value,
+            loc.get("fault") or loc.get("reason") or "等待 SSH 任务核实 MicoVIO 定位源。")
+    elif loc:
+        ok = loc.get("valid") is True and not loc.get("fault")
+        if source == "micovio":
+            ok = ok and loc.get("px4_valid") is True and (
+                lp == 0 or (lp == 1 and loc.get("visual_valid") is True))
+        good = "MAVROS 融合定位有效" if source == "micovio" else "任务遥测有效"
+        add("定位源", "ok" if ok else "fail", value,
+            loc.get("fault") or loc.get("reason") or (good if ok else "定位状态未核实"))
+    else:
+        add("定位源", "info" if startup else "warn", value, "等待 SSH 任务预检核对实时定位。")
+    if source == "micovio":
+        if any(s["rates"].get(k) for k in ("vins", "vision_pose")):
+            add("MicoVIO / UART2", "fail", "检测到竞争视觉输入", "落地上锁后排查 VINS 和视觉桥。")
+        elif not checked:
+            add("MicoVIO / UART2", "info", "来源预检未核实", "启动记录和局部位姿不能证明 UART2 视觉输入有效。")
+        elif lp == 0:
+            add("MicoVIO / UART2", "info", "来源预检通过 · MAV_ODOM_LP=0",
+                "预检后关闭 PX4 控制台。飞行中使用 MAVROS 融合定位保护，无法独立确认原始视觉流。")
+        elif lp == 1 and loc.get("visual_valid") is True:
+            add("MicoVIO / UART2", "ok", "来源预检通过 · MAV_ODOM_LP=1", "任务收到有效的原始视觉回传。")
+        else:
+            add("MicoVIO / UART2", "fail", "原始视觉回传未核实", "请核对任务遥测和回传模式。")
+    return source
+
+
+def window_checks(add, s):
+    row = s.get("window") or {}
+    if not row.get("fresh"):
+        add("窗户 /window/status", "fail", "无新鲜有效回执",
+            "核对窗户桥、5568 端口转发、地面检测窗口、双端版本和采集时间。")
+        return
+    value = "%s · 帧 %s · %.1f Hz" % (row["stage"] if row["active"] else "待命", row["seq"], s["rates"]["window"])
+    if row.get("plane_m") is not None:
+        value += " · 垂距 %.2f m" % row["plane_m"]
+    add("窗户 /window/status", "ok", value, "请在检测窗口点选，切回 SSH 授权。")
+
+
+def run_checks(args, localization=None, target=None):
     s = STORE.snapshot()
     now = time.time()
     out = []
+    running = (s.get("telemetry") or {}).get("target") if s["script_alive"] else None
+    bridge_window = s.get("window_bridge") or (s.get("window") or {}).get("fresh")
+    window = "window" in (running, target) or bridge_window
 
     def add(name, status, value="", detail=""):
         out.append({"name": name, "status": status, "value": value, "detail": detail})
@@ -276,7 +333,11 @@ def run_checks(args):
             add("版本配套", "ok",
                 "话题前缀 %s/" % SCRIPT_NODE + ("  vision_bridge 已订阅" if bridges else ""))
 
-        camera_check(add, g, s, bridges, args)
+        if window:
+            if bridges or g.get("det_cam_pubs"):
+                add("识别相机", "fail", "窗户与旧图传或抓帧节点冲突")
+        else:
+            camera_check(add, g, s, bridges, args)
 
     # ---- MAVROS
     mv = s["mavros"]
@@ -300,12 +361,20 @@ def run_checks(args):
         else:
             add(name, "fail", val, hint)
 
-    rate_check("位姿 local_position", "pose", 15, 5, "VINS 没起 → 没有位置, 无法 OFFBOARD")
-    rate_check("VINS odometry", "vins", 8, 3,
-               "VINS 自启会崩, 需手动: tmux 里 roslaunch vins stereo120.launch (见帮助页)")
-    rate_check("vision_pose → 飞控", "vision_pose", 15, 5, "VINS 到 mavros 的桥")
+    rate_check("位姿 local_position", "pose", 15, 5, "核对飞控局部估计及 MAVROS")
+    if localization_checks(add, s, localization) == "vins":
+        rate_check("VINS odometry", "vins", 8, 3, "核对 VINS 进程和原生视觉里程计")
+        rate_check("vision_pose → 飞控", "vision_pose", 15, 5, "VINS 到 MAVROS 的桥")
 
-    gate_checks(add, s)                  # 视觉链路: /gate/status (原 /track/target 的检查并进这里)
+    if window:
+        window_checks(add, s)
+    else:
+        gate_checks(add, s)
+    gate = s.get("gate") or {}
+    actual = "window" if bridge_window else gate.get("kind") if gate.get("age", 3) < 2 else None
+    if len({v for v in (target, running, actual) if v}) > 1:
+        add("目标类型", "fail", "网页 %s · 任务 %s · 图传 %s" % (target or "—", running or "—", actual or "—"),
+            "核对机载和地面检测目标。")
     px4_check(add, s)
 
     # ---- 电池

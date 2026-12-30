@@ -7,7 +7,8 @@
 async function pollChecks() {
   if (activeTab === "chk") {
     try {
-      const r = await getJSON("/api/checks");
+      const query = SCHEMA ? "?" + new URLSearchParams({localization, target: formTarget()}) : "";
+      const r = await getJSON("/api/checks" + query);
       const tb = $("#chk-body");
       const label = {ok: "正常", warn: "注意", fail: "不通过", info: "信息"};
       tb.innerHTML = r.checks.map(c => `<tr><td><span class="st-p ${c.status}">${label[c.status] || c.status}</span></td>
@@ -16,7 +17,11 @@ async function pollChecks() {
       const sum = $("#chk-sum");
       sum.textContent = nf ? `${nf} 项不通过 · ${nw} 项注意` : nw ? `${nw} 项注意` : "全部正常";
       sum.className = nf ? "bad" : nw ? "warn" : "ok";
-    } catch (e) {}
+    } catch (e) {
+      $("#chk-body").replaceChildren();
+      $("#chk-sum").textContent = "机况检查不可用";
+      $("#chk-sum").className = "bad";
+    }
   }
   setTimeout(pollChecks, 1000);
 }

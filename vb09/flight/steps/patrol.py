@@ -41,7 +41,7 @@ def _land(reason):
 
 
 def navigation_estimate(now):
-    """巡逻使用现有 VINS + PX4 局部位置链，姿态和速度也必须有效。"""
+    """巡逻使用 PX4 局部估计，按定位源检查可用的原始视觉回传。"""
     return F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
 
 
@@ -157,7 +157,7 @@ class PatrolObserve(Step):
                 z_cap = min(z_cap, F.height.config.agl_cruise_vz)
             speed = min(speed, max(0.15, z_cap) / abs(unit[2]))
         # 领先量随设定巡逻速度自适应放大，并配合限加速度的水平速度前馈让较高巡逻速度平稳飞出来；
-        # 起步平滑加速、临近航点自动衰减，避免大幅俯仰冲击 VINS 或触发倾角保护。
+        # 起步平滑加速、临近航点自动衰减，避免大幅俯仰影响视觉定位或触发倾角保护。
         leash = max(min(C.GATE_REPO_LEASH, 0.5), min(1.5, 0.5 * speed + 0.3))
         cross_lim = max(PATROL_DRIFT_MAX_M, 0.5 * leash + 0.4)
         brake_dist = max(0.35, 0.50 * speed)

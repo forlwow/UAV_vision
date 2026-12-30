@@ -115,7 +115,7 @@ function mergeSwitchChip() {
     if (best === null || RANK[c] > RANK[best]) best = c;
   }
   const sim = !tel() ? "SIM 状态未知" : chipCls("#c-sim") === "bad" ? "假数据可驱动!" : "SIM拦截";
-  const txt = `${$("#c-loop b").textContent} · ${sim} · Z${$("#c-z b").textContent}`;
+  const txt = `${$("#c-loop b").textContent} · ${sim} · ${$("#c-z b").textContent}`;
   setChip("#c-sw", txt, best || "", "配置 " + $("#c-cfg b").textContent);
 }
 
@@ -130,7 +130,7 @@ function applyStrip() {
   const b = $("#strip-mode");
   b.textContent = STRIP_LABEL[stripMode];
   b.title = "状态条：" + STRIP_LABEL[stripMode] + "（点一下切换 自动 → 全部 → 精简）\n" +
-    "精简 = 保险1/保险2/Z环/配置 合成一张「开关」；窗口很窄时再藏掉灰色卡片";
+    "精简 = 保险1/保险2/定位/配置 合成一张「开关」；窗口很窄时再藏掉灰色卡片";
 }
 $("#strip-mode").addEventListener("click", () => {
   stripMode = {auto: "full", full: "compact", compact: "auto"}[stripMode];
@@ -173,7 +173,7 @@ function landingSummary(t) {
 
 function laserRecoveryText(c) {
   if (c.agl_recovery === "直接处置") return `失效 0.5 s 后${c.agl_loss}`;
-  return `局部 Z 等待 ≤ ${c.agl_wait_s} s，稳定 ${c.agl_reacquire_s} s 后${c.agl_recovery}，气压漂移须经 VINS 复核并先回高，超时${c.agl_loss}`;
+  return `局部 Z 等待 ≤ ${c.agl_wait_s} s，稳定 ${c.agl_reacquire_s} s 后${c.agl_recovery}，气压漂移须经视觉复核并先回高，超时${c.agl_loss}`;
 }
 
 function updateHint(t) {
@@ -195,6 +195,11 @@ function updateHint(t) {
     const last = Number.isFinite(elapsed) && elapsed >= 0
       ? "上次遥测距今 " + elapsed.toFixed(1) + " 秒" : "无可用遥测时间";
     txt = "运行状态未知 · " + last + (S?.pose?.age < 1 ? " · 仅有位姿更新" : " · 无新鲜位姿");
+  } else if (t.window_live === "check") {
+    const w = S.window;
+    cls = w?.fresh ? "info" : "warn";
+    const step = !w?.fresh ? "等待新鲜回执" : w.active ? w.stage : "待命";
+    txt = `窗户 check 拆桨联调 · ${step} · 不解锁，不发飞行设定点。按 SSH 提示操作，M 取消，J 退出。`;
   } else if (isGatePhase(t.phase)) {
     // 穿环段: 文字只说"现在处于哪一段 / 还能不能中止", 具体按键以飞行终端里的提示为准
     const g = t.gate || {}, cm = g.commit || {}, seg = g.seg;
@@ -204,7 +209,13 @@ function updateHint(t) {
     const landKey = `J 正常降落${ref ? "（" + ref + "）" : ""} · L 请求 PX4 紧急降落`;
     const laser = t.height_protection?.latest?.laser_hold;
     const laserFault = laser?.fault;
-    if (laser?.paused && !laserFault) {
+    if (seg === "window" || (seg === "manual" && t.target === "window")) {
+      const w = S.window;
+      cls = w?.fresh ? "info" : "warn";
+      const state = !w?.fresh ? "等待新鲜回执" : !w.active ? "待命" :
+        w.stage + (nz(w.plane_m) ? ` · 垂距 ${fx(w.plane_m)} m` : "");
+      txt = `窗户 · ${state} · SSH 按 T 后在检测窗口点选，回 SSH 等 READY 后 K 回车确认，M 撤销 · ${landKey}`;
+    } else if (laser?.paused && !laserFault) {
       cls = "warn";
       const action = laser.restoring ? `激光恢复原高度 · 目标净空 ${fx(laser.target_m, 2)} m` : `局部位置保持 · ${laser.reason}`;
       txt = `${segTxt}暂停 · ${action} · 剩余 ${laser.remaining_s} s · 暂停期间确认无效 · L 请求 PX4 紧急降落`;
@@ -289,6 +300,25 @@ function monitorSource(s) {
   return s.script_alive && s.telemetry ? "ROS 脚本遥测" : "ROS · 无新鲜脚本遥测";
 }
 
+// 启动选择、来源预检、飞行中的融合定位与原始回传是不同的证据。
+function localizationView(loc) {
+  if (!loc) return {cls: "dim", detail: "等待任务预检"};
+  if (loc.fault) return {cls: "bad", detail: loc.fault};
+  if (loc.source === "micovio") {
+    if (loc.preflight_checked !== true)
+      return {cls: "warn", detail: "来源预检未核实" + (loc.reason ? " · " + loc.reason : "")};
+    if (loc.valid !== true || loc.px4_valid !== true)
+      return {cls: "bad", detail: loc.reason || "融合定位未核实"};
+    if (loc.mav_odom_lp === 0)
+      return {cls: "info", detail: "仅 MAVROS 融合定位 · 无法独立确认原始视觉流"};
+    if (loc.mav_odom_lp === 1 && loc.visual_valid === true)
+      return {cls: "ok", detail: "融合定位和原始视觉回传有效"};
+    return {cls: "bad", detail: "原始视觉回传未核实"};
+  }
+  return {cls: loc.valid === false ? "bad" : loc.valid ? "ok" : "dim",
+          detail: loc.reason || (loc.valid ? "任务遥测有效" : "等待任务预检")};
+}
+
 function onState() {
   const t = tel();
   // 飞机主机名: 同时开两条隧道 (8080 / 8081) 时一眼看出这一页是哪架
@@ -306,11 +336,11 @@ function onState() {
     setChip("#c-data", "无新鲜遥测", "info",
             S.telemetry_age ? `上次遥测 ${S.telemetry_age.toFixed(0)}s 前` : "仅 mavros 数据");
   } else {
-    setChip("#c-data", "无数据", "bad", S.pose ? `位姿 ${S.pose.age.toFixed(0)}s 前` : "mavros/VINS 没起?");
+    setChip("#c-data", "无数据", "bad", S.pose ? `位姿 ${S.pose.age.toFixed(0)}s 前` : "检查 MAVROS 和定位源");
   }
   // 阶段 / 控制权
   if (t) {
-    setChip("#c-phase", PHASE[t.phase] || t.phase,
+    setChip("#c-phase", t.target === "window" && isGatePhase(t.phase) ? "窗户" : PHASE[t.phase] || t.phase,
             t.abort ? "bad" : t.land ? "warn" : isFlying(t.phase) ? "info" : "", t.phase);
     if (t.takeover) setChip("#c-sub", "飞手", "warn", t.takeover);
     else if (isGatePhase(t.phase)) {
@@ -323,13 +353,17 @@ function onState() {
     setChip("#c-loop", S.mode === "fake" ? "模拟数据" : t.shadow ? "影子模式" : "脚本遥测",
             t.shadow ? "ok" : "warn");
     setChip("#c-sim", t.sim_drive ? "假数据可驱动!" : "假数据拦截", t.sim_drive ? "bad" : "ok");
-    setChip("#c-z", "—", "", "穿环没有 z 跟踪环");
   } else {
     setChip("#c-phase", "—", "dim", ""); setChip("#c-sub", "—", "dim", "");
     setChip("#c-loop", S.mode === "fake" ? "模拟数据" : "运行状态未知", "dim");
     setChip("#c-sim", "未知", "dim");
-    setChip("#c-z", "—", "dim");
   }
+  const loc = t?.localization;
+  const mismatch = loc && S.startup_localization && S.startup_localization !== loc.source;
+  const view = localizationView(loc);
+  setChip("#c-z", sourceLabel(loc?.source), mismatch ? "bad" : view.cls,
+    mismatch ? "启动与任务定位不一致" : view.detail);
+  liveSource();
   // 飞控
   const mv = S.mavros || {};
   if (!mv.connected) setChip("#c-fc", "未连接", "bad", "");

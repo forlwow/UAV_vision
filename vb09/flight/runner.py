@@ -29,7 +29,6 @@ try:
     from mavros_msgs.srv import ParamPull
 except ImportError:                       # 很老的 mavros_msgs
     ParamPull = None
-from nav_msgs.msg import Odometry
 from sensor_msgs.msg import BatteryState
 from std_msgs.msg import String
 from vb09.flight import config as C
@@ -39,8 +38,9 @@ from vb09.flight.ctx import SEV_FATAL, SEV_LAND, check_abort, set_phase, statust
 from vb09.flight.ground_clearance_input import start_ground_clearance
 from vb09.flight.height_config import HeightConfig
 from vb09.flight.height_control import HeightControl, HeightFault
+from vb09.flight.localization import check_startup, provider_for
 from vb09.flight.log import drain_height_log
-from vb09.flight.log import drain_gate_queue, drain_timing_queue, ekf_logger_loop, fsync_all_logs, fsync_loop, gate_logger_loop, init_log_dir, last_fsync, last_zdrop_trigger, main_logger_loop, publish_config, publisher_loop, status_loop, telemetry_loop, timing_logger_loop, vins_logger_loop
+from vb09.flight.log import drain_gate_queue, drain_timing_queue, ekf_logger_loop, fsync_all_logs, fsync_loop, gate_logger_loop, init_log_dir, last_fsync, last_zdrop_trigger, main_logger_loop, publish_config, publisher_loop, status_loop, telemetry_loop, timing_logger_loop, visual_logger_loop
 from vb09.flight.mission import phase_gate
 from vb09.flight.phases import arm_with_confirm, cleanup_decision, confirm_auto_land, disarm_on_ground, emergency_land, force_disarm_with_timeout, phase_auto_land, phase_descend, phase_handover, phase_takeoff, pose_cb, restore_ground_mode, single_instance_guard
 from vb09.flight.preflight import preflight, print_config_summary
@@ -52,6 +52,40 @@ from vb09.profile.patrol import live_route
 # =============================================================================
 # =================================   Main   ==================================
 # =============================================================================
+def _verify_arm():
+    """每次尝试解锁前重查。等待操作员重试期间源、状态和原点都可能变化。"""
+    provider = F.tele.localization
+    check_startup(provider.name)
+    if not (provider.strict or F.window or live_route(F.site_report) is not None):
+        return
+    now = rospy.Time.now()
+    if provider.strict:
+        state, landed = F.tele.fcu_status(preflight=True)
+        if F.land_flag.is_set() or state is None or state.armed or state.mode != "OFFBOARD" or landed != 1:
+            raise RuntimeError("解锁前飞控状态未确认")
+    if F.window and not F.window.fresh(now.to_sec()):
+        raise RuntimeError("解锁前窗户链路或视觉源失效")
+    est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
+    if est is None:
+        issues = F.tele.diagnose_estimate(now, C.VISION_LOST_LAND_S)
+        detail = "；".join(issues) if issues else "位姿/速度或 EKF 状态无效"
+        raise RuntimeError(f"解锁前定位不可用（{detail}）")
+    if est.reset_count != F.site_report["patrol_reset_count"]:
+        if provider.strict:
+            raise RuntimeError("解锁前局部坐标重置，请重新预检")
+        rospy.logwarn(
+            f"[arm] 地面未解锁期间检测到局部坐标重置 "
+            f"({F.site_report['patrol_reset_count']} -> {est.reset_count})，"
+            f"已重新锚定起飞原点 ({est.position[0]:+.3f}, {est.position[1]:+.3f}, {est.position[2]:+.3f})"
+        )
+        F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z = est.position
+        F.INITIAL_YAW = est.yaw
+        F.site_report["patrol_reset_count"] = est.reset_count
+        if F.height is not None:
+            F.height.policy.reset_count = est.reset_count
+        F.setpoint.set_zhold_mode(F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z, F.INITIAL_YAW, 0.0, 0.0)
+
+
 def main():
     single_instance_guard()
     # disable_signals=True: Ctrl+C 不再让 rospy 先把 ROS 关掉, 而是在主线程抛
@@ -63,6 +97,23 @@ def main():
     def _sigterm(_signum, _frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, _sigterm)
+    try:
+        provider = provider_for(F.site_report)
+        check_startup(provider.name)
+    except (OSError, ValueError) as exc:
+        rospy.logerr("定位源核对失败，取消任务 " + str(exc))
+        return 1
+    if (provider.strict or (F.site_report or {}).get("window_live")) and rospy.get_param("/use_sim_time", False):
+        rospy.logerr("当前定位源或窗户在线入口不接受仿真时钟")
+        return 1
+    F.tele.localization = provider
+    try:
+        return _run(provider)
+    finally:
+        provider.close()
+
+
+def _run(provider):
     init_log_dir()
     F.terminal = configure_terminal_output()
     if F.terminal:
@@ -77,19 +128,30 @@ def main():
                      ActuatorControl, F.tele.set_actuator)
     rospy.Subscriber("/mavros/setpoint_raw/target_local",
                      PositionTarget, F.tele.set_target_local)
-    rospy.Subscriber("/vins_estimator/odometry", Odometry, F.tele.set_vins_odom)
+    report = F.site_report or {}
     rospy.Subscriber("/mavros/estimator_status", EstimatorStatus,
                      F.tele.set_estimator_status)
     rospy.Subscriber("/mavros/extended_state", ExtendedState,
                      F.tele.set_extended_state)
+    provider.subscribe(F.tele)
+    if report.get("window_live"):
+        from vb09.flight.window_link import Link, fingerprint
+        control = rospy.Publisher("/window/control", String, queue_size=1)
+        F.window = Link(fingerprint(), control.publish)
+        rospy.Subscriber("/window/status", String,
+                         lambda m: F.window.receive(m.data, rospy.Time.now().to_sec()), queue_size=1)
+        if report["window_live"] == "drive":
+            if input("将执行解锁和起飞。已确认飞手、场地及接管，输入 FLY 后回车继续 > ") != "FLY":
+                return 1
     rospy.Subscriber(C.GATE_STATUS_TOPIC, String, F.gate_in.on_status, queue_size=5)
     rospy.Subscriber("/flight_ctrl/select", String, F.gate_in.on_web_select, queue_size=5)   # 网页选点 (2026-11-08)
     F.gate_in.init_select()            # /gate/select 发布器先连上; 跟踪类目标清掉桥里上一次的选点 (2026-11-09)
     rospy.Subscriber(C.CAM_STATUS_TOPIC, String, F.gate_in.on_cam, queue_size=1)
     rospy.Subscriber("/mavros/statustext/recv", StatusText, statustext_cb, queue_size=50)
 
-    pub = rospy.Publisher("/mavros/setpoint_raw/local", PositionTarget,
-                          queue_size=10)
+    pub = None
+    if report.get("window_live") != "check":
+        pub = rospy.Publisher("/mavros/setpoint_raw/local", PositionTarget, queue_size=10)
     status_pub = rospy.Publisher(C.STATUS_TOPIC, String, queue_size=1)
     # 网页监控。遥测线程最先起来 —— preflight 阶段网页就能看到状态。
     telem_pub = rospy.Publisher(C.TELEMETRY_TOPIC, String, queue_size=1)
@@ -99,11 +161,11 @@ def main():
     except Exception as e:
         rospy.logwarn(f'离地观测配置或订阅失败: {e}')
         read_ground_clearance = None
-    report = F.site_report or {}
     effective_height = (report.get("derived") or {}).get("height_protection")
     height_config = HeightConfig.from_knobs(effective_height or report.get("knobs", {}))
     if height_config.requires_range or height_config.agl_mode == "只记录" or read_ground_clearance is not None:
-        F.height = HeightControl(height_config, read_ground_clearance, F.tele.height_estimate)
+        F.height = HeightControl(height_config, read_ground_clearance, F.tele.height_estimate,
+                                 visual_source=provider.name)
         if height_config.laser_takeoff:
             F.height.policy.takeoff_sample = F.tele.takeoff_sample
     threading.Thread(target=telemetry_loop, args=(telem_pub, read_ground_clearance), daemon=True).start()
@@ -152,6 +214,15 @@ def main():
     publish_config(config_pub)          # 原点已确定, 再发一次
     print_config_summary()
 
+    if report.get("window_live") == "check":
+        from vb09.flight.window_link import bench
+        try:
+            return bench()
+        finally:
+            if F.height_log is not None:
+                F.height_log.close()
+                F.height_log = None
+
     F.setpoint.set_velocity_mode(0.0, 0.0, 0.0, 0.0)
 
     rospy.loginfo("=" * 64)
@@ -165,7 +236,7 @@ def main():
         threading.Thread(target=status_loop, args=(status_pub,), daemon=True),
         threading.Thread(target=safety_monitor, daemon=True),
         threading.Thread(target=main_logger_loop, daemon=True),
-        threading.Thread(target=vins_logger_loop, daemon=True),
+        threading.Thread(target=visual_logger_loop, daemon=True),
         threading.Thread(target=ekf_logger_loop, daemon=True),
         threading.Thread(target=timing_logger_loop, daemon=True),
         threading.Thread(target=gate_logger_loop, daemon=True),
@@ -183,6 +254,16 @@ def main():
                       f"{C.SP_PUB_HZ}Hz = {int(C.PRIME_SECONDS*C.SP_PUB_HZ)} 条)")
         rospy.sleep(C.PRIME_SECONDS)
 
+        check_startup(provider.name)
+        if F.window or provider.strict:
+            state, landed = F.tele.fcu_status(preflight=True)
+            now = rospy.Time.now()
+            est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
+            if (state is None or state.armed or state.mode != "MANUAL" or landed != 1 or est is None
+                    or (F.window and not F.window.fresh(now.to_sec()))
+                    or (provider.strict and (F.land_flag.is_set() or est.reset_count != report["patrol_reset_count"]))):
+                reason = F.tele.localization_status(now)["reason"] if provider.strict else provider.fault
+                raise RuntimeError("切 OFFBOARD 前机况、定位或窗户链路变化，取消起飞 " + reason)
         set_phase("offboard_switch")
         rospy.loginfo("[offboard] switching")
         r = set_mode(custom_mode="OFFBOARD")
@@ -201,31 +282,13 @@ def main():
         rospy.loginfo("[offboard] OK")
 
         set_phase("arm")
-        if patrol is not None:
-            def verify_patrol_arm():
-                now = rospy.Time.now()
-                est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
-                if est is None:
-                    issues = F.tele.diagnose_estimate(now, C.VISION_LOST_LAND_S)
-                    detail = "；".join(issues) if issues else "位姿/速度或 EKF 状态无效"
-                    raise RuntimeError(f"巡逻解锁前定位不可用（{detail}）")
-                if est.reset_count != F.site_report["patrol_reset_count"]:
-                    rospy.logwarn(
-                        f"[arm] 地面未解锁期间检测到局部坐标重置 "
-                        f"({F.site_report['patrol_reset_count']} -> {est.reset_count})，"
-                        f"已重新锚定起飞原点 ({est.position[0]:+.3f}, {est.position[1]:+.3f}, {est.position[2]:+.3f})"
-                    )
-                    F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z = est.position
-                    F.INITIAL_YAW = est.yaw
-                    F.site_report["patrol_reset_count"] = est.reset_count
-                    if F.height is not None:
-                        F.height.policy.reset_count = est.reset_count
-                    F.setpoint.set_zhold_mode(F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z, F.INITIAL_YAW, 0.0, 0.0)
-
-            arm_with_confirm(arm_srv, verify=verify_patrol_arm)
-        else:
-            arm_with_confirm(arm_srv)
+        arm_with_confirm(arm_srv, verify=_verify_arm)
         rospy.logwarn("*** ARMED ***")
+        if provider.strict:
+            now = rospy.Time.now()
+            est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
+            if est is None or est.reset_count != report["patrol_reset_count"]:
+                raise RuntimeError("解锁后定位失效或坐标重置，取消起飞 " + F.tele.localization_status(now)["reason"])
 
         # ---------------- 飞行序列 ----------------
         z_top = phase_takeoff()
@@ -363,14 +426,14 @@ def main():
         else:
             rospy.logerr("FLIGHT INCOMPLETE: 触地与上锁未确认")
 
-        for f in (F.csv_main, F.csv_vins, F.csv_ekf, F.csv_timing, F.csv_gate, F.height_log):
+        for f in (F.csv_main, F.csv_visual, F.csv_ekf, F.csv_timing, F.csv_gate, F.height_log):
             if f:
                 try:
                     f.flush()
                 except Exception:
                     pass
         fsync_all_logs()                     # close() 只到内核缓存; 撞机后马上拔电池也要留住
-        for f in (F.csv_main, F.csv_vins, F.csv_ekf, F.csv_timing, F.csv_gate, F.height_log):
+        for f in (F.csv_main, F.csv_visual, F.csv_ekf, F.csv_timing, F.csv_gate, F.height_log):
             if f:
                 try:
                     f.close()

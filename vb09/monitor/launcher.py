@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 
 from vb09.flight.ground_clearance_input import ground_clearance_envelope
@@ -38,11 +39,36 @@ NAME_RE = re.compile(r"^(?![.\-])(?!.*\.\.)[\w一-鿿\-.]{1,40}$")
 SET_RE = re.compile(r"^[A-Z][A-Z0-9_]*=[^\s]+$")
 
 
-def config_digest(knobs, sets):
-    """对归一化后的旋钮与 set 覆盖生成稳定摘要（不含注释时间戳），用于核对网页表单与启动脚本是否一致。"""
+@dataclass(frozen=True)
+class LaunchOptions:
+    """单次启动选择，不写入可复用的 .conf，尤其不能把 drive 当作下次默认值。"""
+    localization: str = "vins"
+    window_live: str = ""
+
+    @classmethod
+    def parse(cls, body, knobs):
+        source = body.get("localization", "vins")
+        mode = body.get("window_live", "")
+        if source not in ("vins", "micovio"):
+            raise ValueError("定位源只能选 vins 或 micovio")
+        if knobs.get("target") == "窗户":
+            if mode not in ("check", "drive"):
+                raise ValueError("窗户必须明确选择 check 联调或 drive 实飞")
+        elif mode != "":
+            raise ValueError("只有窗户可用 window_live")
+        return cls(source, mode)
+
+    def flags(self):
+        return ["--localization", self.localization] + (
+            ["--window-live", self.window_live] if self.window_live else [])
+
+
+def config_digest(knobs, sets, options=LaunchOptions()):
+    """对归一化后的旋钮、set 覆盖和启动选项生成稳定摘要（不含注释时间戳），用于核对网页表单与启动脚本是否一致。"""
     if fp is None:
         return None
     canonical = fp.format_conf(knobs or {}, header=None, sets=list(sets or ()))
+    canonical += "\n" + " ".join(options.flags())
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
@@ -230,7 +256,7 @@ def _installed_ground_clearance(script, *, offline=False, yaml_path=None):
     return env, source, diffs, "different" if diffs else "equal"
 
 
-def dry_run(args, knobs, sets, *, for_launcher=False):
+def dry_run(args, knobs, sets, *, for_launcher=False, options=LaunchOptions()):
     """
     把旋钮 + set 写进临时档案, 跑 <飞行脚本> --dry-run --json。
     set 也写进档案 (而不是拼 --set), 预览走的就是保存后真正起飞时的同一条路径。
@@ -243,7 +269,7 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
         if not script or not os.path.exists(script):
             return {"ok": False, "errors": [_no_script_msg(args, task)]}
         cmd = [sys.executable, "-X", "utf8", script, "--sites-dir", tmp,
-               "--site", "__preview__", "--dry-run", "--json"]
+               "--site", "__preview__", "--dry-run", "--json"] + options.flags()
         if for_launcher and patrol.enabled(knobs):
             cmd.append("--patrol-live")
         with _preview_lock:
@@ -255,6 +281,11 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
             return {"ok": False, "errors": ["dry-run 没有输出 JSON (退出码 %d)"
                                             % p.returncode],
                     "stderr": (p.stderr or p.stdout)[-3000:]}
+        target = ((res.get("derived") or {}).get("mode") or {}).get("target")
+        if res.get("ok") and (p.returncode or target not in ("window", "ring", "reddot")
+                              or res.get("localization") != options.localization
+                              or res.get("window_live", "") != options.window_live):
+            return {"ok": False, "errors": ["飞行脚本未确认所选定位源或窗户模式，请核对双端版本"]}
         if res.get("ok") and patrol.enabled(knobs) and not (res.get("derived") or {}).get("patrol"):
             res["ok"] = False
             res["errors"] = ["当前校验脚本未返回巡逻航线，请检查脚本版本"]
@@ -357,18 +388,37 @@ def dry_run(args, knobs, sets, *, for_launcher=False):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def preview_config(args, knobs, sets):
-    result = dry_run(args, knobs, sets)
+def launch_conflict(args, options):
+    if getattr(args, "fake", False):
+        return None
+    snapshot = STORE.snapshot()
+    source = snapshot.get("startup_localization")
+    if source != options.localization and (source or options.localization == "micovio"):
+        return "机载启动定位为 %s，所选为 %s。请在落地上锁后核对启动脚本，网页不会切换定位。" % (
+            source or "未知", options.localization)
+    if snapshot["script_alive"]:
+        actual = (snapshot["telemetry"] or {}).get("localization") or {}
+        if actual.get("source") and actual["source"] != options.localization:
+            return "当前飞行脚本定位为 %s，与所选定位不一致" % actual["source"]
+    return None
+
+
+def preview_config(args, knobs, sets, options=LaunchOptions()):
+    result = dry_run(args, knobs, sets, options=options)
     result["validation_mode"] = "dry-run"
     result["monitor_mode"] = "fake" if getattr(args, "fake", False) else "ros"
-    result["config_digest"] = config_digest(knobs, sets)
+    result["config_digest"] = config_digest(knobs, sets, options)
     if result.get("ok") and patrol.enabled(knobs):
-        live = dry_run(args, knobs, sets, for_launcher=True)
+        live = dry_run(args, knobs, sets, for_launcher=True, options=options)
         result["launcher_ok"] = bool(live.get("ok"))
         result["launcher_errors"] = live.get("errors", [])
         for key in ("warnings", "clearance_source", "clearance_diff", "clearance_comparison", "height_sources"):
             if key in live:
                 result["launcher_" + key] = live[key]
+    conflict = launch_conflict(args, options)
+    if conflict:
+        result["launcher_ok"] = False
+        result.setdefault("launcher_errors", []).append(conflict)
     return result
 
 
@@ -416,14 +466,18 @@ def save_site(args, body):
         return 409, {"ok": False, "error": "飞机已解锁/在空中 —— 飞行中不写档案"}
     try:
         knobs, sets = normalize_config(body)
+        options = LaunchOptions.parse(body, knobs)
     except ValueError as e:
         return 400, {"ok": False, "error": str(e)}
     patrol_live = patrol.enabled(knobs)
     with_launcher = bool(body.get("launcher"))
-    res = dry_run(args, knobs, sets, for_launcher=with_launcher)
+    res = dry_run(args, knobs, sets, for_launcher=with_launcher, options=options)
     if not res.get("ok"):
         return 422, {"ok": False, "error": "校验不通过, 不保存",
                      "errors": res.get("errors", [])}
+    conflict = launch_conflict(args, options) if with_launcher else None
+    if conflict:
+        return 409, {"ok": False, "error": conflict}
     d = os.path.expanduser(args.sites_dir)
     os.makedirs(d, exist_ok=True)
     path = os.path.join(d, name + ".conf")
@@ -440,14 +494,15 @@ def save_site(args, body):
     script = script_for(args, knobs)[1]
     STORE.add_event("INFO", "已保存现场档案 %s" % name, "monitor")
     tail = "--sites-dir %s --site %s" % (shlex.quote(os.path.abspath(d)), shlex.quote(name))
-    cmd = script_cmd(args, tail, script)
+    cmd = script_cmd(args, tail + " " + " ".join(options.flags()), script)
     out = {"ok": True, "path": path, "dry_run_command": cmd + " --dry-run"}
     if patrol_live:
         out.update(patrol_enabled=True, patrol_check_command=cmd + " --patrol-live --dry-run")
-    else:
+    elif not options.window_live:
         out["command"] = cmd
     if with_launcher:
-        out["launcher"] = write_launcher(args, name, conf=path, script=script, patrol_live=patrol_live)
+        out["launcher"] = write_launcher(args, name, conf=path, script=script, patrol_live=patrol_live,
+                                         options=options, target=res["derived"]["mode"]["target"])
     return 200, out
 
 
@@ -469,12 +524,16 @@ def temp_launcher(args, body):
         return 409, {"ok": False, "error": "飞机已解锁/在空中 —— 飞行中不生成启动脚本"}
     try:
         knobs, sets = normalize_config(body)
+        options = LaunchOptions.parse(body, knobs)
     except ValueError as e:
         return 400, {"ok": False, "error": str(e)}
-    res = dry_run(args, knobs, sets, for_launcher=True)
+    res = dry_run(args, knobs, sets, for_launcher=True, options=options)
     if not res.get("ok"):
         return 422, {"ok": False, "error": "校验不通过, 不生成",
                      "errors": res.get("errors", [])}
+    conflict = launch_conflict(args, options)
+    if conflict:
+        return 409, {"ok": False, "error": conflict}
     os.makedirs(TEMP_DIR, exist_ok=True)
     path = os.path.join(TEMP_DIR, TEMP_SITE + ".conf")
     base = str(body.get("base") or "").strip()
@@ -488,7 +547,8 @@ def temp_launcher(args, body):
     return 200, {"ok": True, "path": path,
                  "launcher": write_launcher(args, TEMP_SITE, conf=path, temp=True,
                                             script=script_for(args, knobs)[1],
-                                            patrol_live=patrol.enabled(knobs))}
+                                            patrol_live=patrol.enabled(knobs), options=options,
+                                            target=res["derived"]["mode"]["target"])}
 
 
 # =============================================================================
@@ -521,7 +581,8 @@ def _tilde(p):
     return "~" + p[len(home):] if p == home or p.startswith(home + os.sep) else p
 
 
-def write_launcher(args, name, conf=None, temp=False, script=None, *, patrol_live=False):
+def write_launcher(args, name, conf=None, temp=False, script=None, *, patrol_live=False,
+                   options=LaunchOptions(), target=None):
     """按档案 name 生成启动脚本。调用方负责先校验档案 (dry-run 通过)。
     conf/temp: 临时配置 (不在档案目录里, 见 temp_launcher)。
     script: 用哪个飞行脚本 (按档案的任务选, 见 script_for); 不给 = 默认任务的脚本。"""
@@ -541,6 +602,9 @@ def write_launcher(args, name, conf=None, temp=False, script=None, *, patrol_liv
         "Q_DIR": shlex.quote(os.path.dirname(script)),
         "Q_SCRIPT": shlex.quote(os.path.basename(script)),
         "TEMP": "1" if temp else "0",
+        "LOCALIZATION": options.localization, "WINDOW_LIVE": options.window_live,
+        "TARGET": shlex.quote(target or ""),
+        "REQUIRE_SOURCE": "1" if options.localization == "micovio" or STORE.snapshot().get("startup_localization") else "0",
         "PATROL_LIVE": "1" if patrol_live else "0",
     }
     text = LAUNCHER_TMPL
@@ -554,7 +618,8 @@ def write_launcher(args, name, conf=None, temp=False, script=None, *, patrol_liv
     STORE.add_event("INFO", "已生成启动脚本 %s (%s)" % (
         _tilde(path), "临时配置, 未存档案" if temp else "档案 " + name), "monitor")
     return {"path": path, "command": _tilde(path), "gen_ts": now, "site": name, "temp": temp,
-            "patrol_live": patrol_live}
+            "patrol_live": patrol_live, "localization": options.localization,
+            "target": target, "window_live": options.window_live}
 
 
 def launcher_status(args):
@@ -568,7 +633,7 @@ def launcher_status(args):
     try:
         with open(path, encoding="utf-8") as f:
             for line in f:
-                m = re.match(r"^(GEN_TS|SITE|CONF|CONF_SHA|SCRIPT_DIR|SCRIPT|SCRIPT_SHA|TEMP|PATROL_LIVE)=(.*)$",
+                m = re.match(r"^(GEN_TS|SITE|CONF|CONF_SHA|SCRIPT_DIR|SCRIPT|SCRIPT_SHA|TEMP|PATROL_LIVE|LOCALIZATION|WINDOW_LIVE|TARGET)=(.*)$",
                              line.rstrip("\n"))
                 if m:
                     meta[m.group(1)] = m.group(2).strip("'")
@@ -579,7 +644,8 @@ def launcher_status(args):
         st["error"] = "不是网页生成的启动脚本"
         return st
     st.update(exists=True, site=meta.get("SITE"), gen_ts=float(meta["GEN_TS"]),
-              temp=meta.get("TEMP") == "1", patrol_live=meta.get("PATROL_LIVE") == "1")
+              localization=meta.get("LOCALIZATION"), window_live=meta.get("WINDOW_LIVE", ""),
+              target=meta.get("TARGET"), temp=meta.get("TEMP") == "1", patrol_live=meta.get("PATROL_LIVE") == "1")
     conf = meta.get("CONF", "")
     scr = os.path.join(meta.get("SCRIPT_DIR", ""), meta.get("SCRIPT", ""))
     st["conf_missing"] = not os.path.exists(conf)
@@ -592,8 +658,8 @@ def launcher_status(args):
             with open(conf, encoding="utf-8") as cf:
                 k_conf, s_conf, e_conf = fp.parse_conf_text(cf.read(), conf)
             if not e_conf:
-                st["config_digest"] = config_digest(k_conf, s_conf)
-        except OSError:
+                st["config_digest"] = config_digest(k_conf, s_conf, LaunchOptions.parse(st, k_conf))
+        except (OSError, ValueError):
             pass
     return st
 
@@ -609,9 +675,18 @@ def regen_launcher(args, body):
     knobs, sets, path, errs = fp.load_site(name, TEMP_DIR if temp else args.sites_dir)
     if errs:
         return 422, {"ok": False, "error": "档案读不懂", "errors": errs}
-    res = dry_run(args, knobs or {}, sets or [], for_launcher=True)
+    try:
+        options = LaunchOptions.parse(body, knobs or {})
+    except ValueError as e:
+        return 400, {"ok": False, "error": str(e)}
+    conflict = launch_conflict(args, options)
+    if conflict:
+        return 409, {"ok": False, "error": conflict}
+    res = dry_run(args, knobs or {}, sets or [], for_launcher=True, options=options)
     if not res.get("ok"):
         return 422, {"ok": False, "error": "校验不通过, 不生成", "errors": res.get("errors", [])}
+    if "config_digest" in body and body["config_digest"] != config_digest(knobs, sets, options):
+        return 409, {"ok": False, "error": "档案或启动选项在预览后已变更，请重新核对"}
     return 200, {"ok": True, "launcher": write_launcher(
         args, name, conf=path, temp=temp, script=script_for(args, knobs or {})[1],
-        patrol_live=patrol.enabled(knobs or {}))}
+        patrol_live=patrol.enabled(knobs or {}), options=options, target=res["derived"]["mode"]["target"])}
