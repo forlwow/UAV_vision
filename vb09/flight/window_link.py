@@ -144,10 +144,11 @@ def bench():
             while not rospy.is_shutdown():
                 now = rospy.Time.now().to_sec()
                 move, flags, eof, count = keys.poll()
-                if not F.tele.state or F.tele.state.armed or F.tele.state.mode != "MANUAL":
+                state, landed = F.tele.fcu_status()
+                if not state or state.armed or state.mode != "MANUAL" or landed != 1:
                     return 1
-                if (F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S) is None
-                        or (F.micovio and F.micovio.fault)):
+                est = F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S)
+                if est is None or est.reset_count != F.site_report["patrol_reset_count"]:
                     rospy.logerr("视觉源或局部定位失效，结束仅联调")
                     return 1
                 if eof or flags.intersection("jlx"):

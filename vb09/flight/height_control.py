@@ -35,7 +35,7 @@ class HeightFault(RuntimeError):
         "local_z_ceiling_margin": "PX4 局部 Z 高度接近 MAX_HEIGHT 安全硬顶的制动余量区",
         "takeoff_overshoot": "爬升过冲超过起飞目标高度允许误差",
         "estimate_invalid": "MAVROS 位姿/速度/EKF 状态中断、时间戳过期或 EKF 标志位失效",
-        "suspected_local_reset": "VINS/EKF 发生局部坐标跳变或时间戳倒退，触发局部坐标重置保护",
+        "suspected_local_reset": "视觉/EKF 发生局部坐标跳变或时间戳倒退，触发局部坐标重置保护",
         "height_motion_disagrees": "桨叶下洗扰动气压计/EKF 高度估计、下视测距照到台阶/反光面，或两路参考系不同步（尚未确认单一根因）",
         "height_motion_reversed": "传感器符号/安装方向异常、测距照到非水平障碍，或飞机被外力/风扰压低",
         "laser_landing_timeout": "降落限速过低、下降高度过大或未满足近地稳定交接条件",
@@ -188,7 +188,8 @@ def _packet(msg, mode):
 
 
 class HeightControl:
-    def __init__(self, config, read_ground_clearance, estimate):
+    def __init__(self, config, read_ground_clearance, estimate, *, visual_source="vins"):
+        self.visual_source = visual_source
         self.config = config
         self.read_ground_clearance = read_ground_clearance
         self.estimate = estimate
@@ -658,6 +659,8 @@ class HeightControl:
             self.latest = {"stamp": request_packet["stamp"], "phase": phase, "segment": segment,
                            "decision": asdict(decision), "ground_clearance": asdict(obs),
                            "estimate_valid": estimate.valid, "suspected_resets": estimate.reset_count,
+                           "visual_source": self.visual_source,
+                           "visual_epoch": estimate.visual.epoch if estimate.visual else None,
                            "handoff": self._handoff, "requested": request_packet, "effective": self.effective}
             if phase == "takeoff" and self.config.laser_takeoff:
                 self.latest["takeoff_motion"] = {
@@ -668,11 +671,17 @@ class HeightControl:
             if reference is not None:
                 self.latest["bootstrap_reference"] = asdict(reference)
             if self.config.has_hold:
-                self.latest["laser_hold"] = self.laser.snapshot()
+                laser = self.laser.snapshot()
+                if self.visual_source == "vins":  # 兼容旧回放字段
+                    laser["laser_minus_vins_m"] = laser["laser_minus_visual_m"]
+                self.latest["laser_hold"] = laser
             if decision.state == "fault" and self.policy.motion_fault_details is not None:
                 self.latest["height_comparison"] = self.policy.motion_fault_details
             if phase == "takeoff" and self.policy.takeoff_comparison is not None:
-                self.latest["takeoff_comparison"] = self.policy.takeoff_comparison
+                comparison = dict(self.policy.takeoff_comparison)
+                if self.visual_source != "vins":
+                    comparison.pop("vins_dz_m", None)
+                self.latest["takeoff_comparison"] = comparison
             self.records.append(self.latest)
 
     def telemetry(self):

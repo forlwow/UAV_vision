@@ -31,7 +31,7 @@
   <div class="chip big" id="c-sub"><label>控制权</label><b>—</b><small></small></div>
   <div class="chip" id="c-loop"><label>保险 1</label><b>—</b></div>
   <div class="chip" id="c-sim"><label>保险 2</label><b>—</b></div>
-  <div class="chip" id="c-z"><label>Z 环</label><b>—</b></div>
+  <div class="chip" id="c-z"><label>任务定位</label><b>—</b><small></small></div>
   <div class="chip" id="c-fc"><label>飞控</label><b>—</b><small></small></div>
   <div class="chip" id="c-bat"><label>电池</label><b>—</b><small></small></div>
   <div class="chip" id="c-cfg" title="点这里去「起飞配置」"><label>配置</label><b>—</b><small></small></div>
@@ -231,7 +231,7 @@
       <summary>高级：覆盖原始参数（会写进档案的 set.KEY 行）</summary>
       <div class="note">每行一个 <code>KEY=VALUE</code>，例如 <code>GATE_HOLD_S=2</code>。
         只能改大写的数值/开关参数；安全项照样受限。保存时写进档案（<code>set.KEY = VALUE</code>），
-        启动命令只需要 <code>--site 档案名</code>，不会因为少复制一段而悄悄换了配置。</div>
+        定位源及窗户 check / drive 单独写入本次启动脚本，请核对后在普通 SSH 执行。</div>
       <textarea id="cfg-sets" spellcheck="false" placeholder="GATE_HOLD_S=2"></textarea>
     </details>
   </div>
@@ -322,7 +322,7 @@
           <input type="text" id="sv-name" placeholder="档案名" style="flex:1;width:auto;min-width:120px">
           <label class="small"><input type="checkbox" id="sv-over"> 覆盖同名</label>
           <button class="btn" id="sv-btn">保存档案</button>
-          <button class="btn" id="sv-go" title="保存档案, 同时生成 ~/fly.sh: 在普通 SSH 终端里直接运行即可起飞">保存并生成启动脚本</button>
+          <button class="btn" id="sv-go" title="保存档案并生成 ~/fly.sh。在普通 SSH 前台运行，按所选方式预检">保存并生成启动脚本</button>
         </div>
       </details>
       <div id="sv-msg" class="small" style="margin-top:6px"></div>
@@ -337,7 +337,7 @@
 
   <div class="card">
     <div class="card-h"><h3>先记住三条</h3></div>
-    <div class="callout"><b>飞行脚本只能在笔记本上新开的「普通」SSH 窗口里运行。</b>
+    <div class="callout"><b>飞行脚本在终端 1 的普通 SSH 前台运行。</b>
       tmux / screen / VSCode 内置终端 / 后台运行都会被脚本直接拒绝 ——
       这些终端在 SSH 断开后不会让脚本收到 EOF，断连自动降落就失效了。<code>--dry-run</code> 不受限制。</div>
     <div class="callout w">起飞前核对遥控器接管功能。飞行终端中 <kbd>J</kbd> 用于手动段正常降落，<kbd>L</kbd> 请求 PX4 紧急降落。</div>
@@ -345,66 +345,49 @@
   </div>
 
   <div class="card">
-    <div class="card-h"><h3>第一步：飞机上启动底层（每条命令占一个 tmux 窗口）</h3></div>
-    <p class="sub">SSH 上飞机后 <code>tmux new -s base</code>，用 <kbd>Ctrl</kbd>+<kbd>B</kbd> <kbd>C</kbd> 开新窗口，
-      <kbd>Ctrl</kbd>+<kbd>B</kbd> <kbd>数字</kbd> 切换。底层放 tmux 没问题，<b>只有飞行脚本不行</b>。</p>
-
+    <div class="card-h"><h3>第一步 · 终端 1 登录飞机，准备后台</h3></div>
     <div class="hp-step"><div class="n">1</div><div>
-      <b class="t">MAVROS（连飞控 + 转发给地面站 QGC）</b>
-      <div class="hp-in"><span class="small muted">地面站（跑 QGC 的电脑）IP</span>
-        <input type="text" id="hp-gcs" spellcheck="false" placeholder="192.168.2.179"></div>
-      <div id="hp-c-mavros"></div>
-      <p class="sub">⚠️ <code>gcs_url</code> 里的 IP 要换成你自己电脑的 IP —— 改上面的输入框，命令会跟着变（浏览器会记住）。
-        这条最先起，它会顺带拉起 roscore。</p>
+      <b class="t">普通 SSH 同时转发网页和窗户图传</b>
+      <div class="hp-in"><span class="small muted">飞机 IP</span>
+        <input type="text" id="hp-ip" spellcheck="false" placeholder="192.168.2.20"></div>
+      <div id="hp-c-tunnel"></div>
+      <p class="sub">已用相同转发连接时复用原终端。若本地端口被占，先核实旧隧道指向哪架飞机。
+        请在同一网络环境运行 SSH 和地面检测，例如使用同一 WSL 发行版。</p>
     </div></div>
-
     <div class="hp-step"><div class="n">2</div><div>
-      <b class="t">VINS（视觉惯性里程计 —— 没有它就没有位置，进不了 OFFBOARD）</b>
+      <b class="t">预览目标和定位源</b>
+      <div class="hp-in"><span class="small muted">地面站（QGC）IP</span>
+        <input type="text" id="hp-gcs" spellcheck="false" placeholder="192.168.2.179"></div>
       <div id="hp-c-vins"></div>
-      <p class="sub">开机自启会崩，必须手动起。起来后等几秒，「机况检查」里 VINS odometry ≥ 8Hz、位姿 ≥ 15Hz。</p>
+      <p class="sub">按「起飞配置」中的选择生成预览。VINS 与 MicoVIO 互斥。网页不会切换定位或改写飞控参数。</p>
     </div></div>
-
     <div class="hp-step"><div class="n">3</div><div>
-      <b class="t">杀掉 geometric_controller</b>
-      <div id="hp-c-kill"></div>
-      <p class="sub">它开机自启，会往飞控注入竞争设定点（历史 z 轴不稳的根因）。<b>每次开机都要杀</b>，
-        「机况检查」里这一项必须是绿的。</p>
+      <b class="t">落地上锁、MANUAL、隔离动力后准备机载服务</b>
+      <div id="hp-c-start"></div>
+      <p class="sub">已启动同版同配置时无需重复执行。启动脚本复用或建立后台服务，核对竞争控制器。
+        如定位、串口或旧图传冲突，请先在地面排查。不要另起 MAVROS、VINS 或相机桥。</p>
     </div></div>
   </div>
 
   <div class="card">
-    <div class="card-h"><h3>第二步：监控页 + 视觉链路</h3></div>
+    <div class="card-h"><h3>第二步 · 网页与地面检测</h3></div>
     <div class="hp-step"><div class="n">4</div><div>
-      <b class="t">启动本监控（tmux 里新窗口）</b>
-      <div id="hp-c-mon"></div>
-      <p class="sub">笔记本上开端口映射，然后浏览器打开 <code>http://localhost:8080</code>
-        （VSCode Remote-SSH 的「端口」面板点一下也行）：</p>
-      <div id="hp-c-tunnel"></div>
-      <p class="sub">⚠️ <code>ExitOnForwardFailure=yes</code> 不要省：本地 8080 被占时（旧隧道没关、VSCode 自动转发占了它），
-        ssh 默认只打一行警告还继续连着，浏览器打开的其实是旧隧道 —— 可能是<b>另一架飞机</b>。
-        页头「VB09 飞行监控」后面显示的是这一页对应的飞机主机名，开页先核对。</p>
-      <p class="sub">多台电脑同时看：每台各开一条隧道，互不冲突。同一台电脑看两架飞机：第二条改成
-        <code>-L 8081:127.0.0.1:8080</code>，打开 <code>http://localhost:8081</code>。
-        「起飞配置 → 保存」只让飞手那台用（~/fly.sh 只有一份，谁最后生成就是谁的）。</p>
-      <p class="sub">⚠️ roscore / mavros 重启过的话，本程序要跟着重启（ROS1 不会自动重连），
-        否则页面会一直显示「无数据」。飞机上提示 8080 被占 = 已经有一个监控在跑（<code>tmux ls</code> 找它）。</p>
+      <b class="t">浏览器打开 <code>http://localhost:8080</code></b>
+      <p class="sub">核对页头的飞机主机名、机载启动源和任务目标。只有操作员生成脚本，机上只有一份 <code>~/fly.sh</code>。
+        ROS 主站重启后须重启监控并重新检查实时状态。</p>
     </div></div>
     <div class="hp-step"><div class="n">5</div><div>
-      <b class="t">视觉链路（新相机）—— 一条命令</b>
-      <p>tmux 新窗口里起图传桥（别关）。桥自己打开新相机、掉线自动重开；老相机只给 VINS，不受影响：</p>
+      <b class="t">终端 2 · 地面检测窗口</b>
+      <p>按「起飞配置」选定的目标准备同版检测程序。机载后台已启动图传桥时，请勿重复打开相机。</p>
       <div id="hp-c-bridge"></div>
-      <p class="sub">期望：<code>[cam] 已打开 …STYT…</code> → <code>[cam] 分辨率确认 1920x1080</code>，
-        之后每 2 秒一行 <code>相机 ✓ 10.0fps | 上行 10.0Hz 原样100% …</code>。
-        脚本会先停掉旧的 det_cam_node / 看门狗 / 旧桥（它们会抢相机）；<code>~/tools</code> 那套不用再跑。</p>
-      <p>地面站跑 <code>gcs_aruco_det2.py</code>，终端里应是 <code>上行=1920x1080</code>。</p>
-      <p class="sub">「机况检查 → 识别相机」显示采集帧率、上行帧率、原样转发比例、每张 KB、自动重开次数。
-        没有目标也允许起飞 —— 起飞后先在手动段，看到环后按 <kbd>T</kbd>。</p>
+      <p class="sub">红点和环的 mode 1 只模拟，mode 2 允许实机使用检测结果。窗户实时检测仅用 mode 2，请替换插件路径。
+        联调先在网页选 check，SSH 按 T 后在检测窗口点选，切回 SSH 见 READY 后 K 回车确认，M 撤销。drive 需要另外生成脚本和 SSH 授权。</p>
     </div></div>
   </div>
 
   <div class="card">
-    <div class="card-h"><h3>可选：在「监控」页里看识别画面</h3></div>
-    <p><code>gcs_aruco_det2.py</code> 已经内置预览服务（同目录要有 <code>preview_server.py</code>），默认就开着，
+    <div class="card-h"><h3>红点或环可在「监控」页看识别画面</h3></div>
+    <p><code>gcs_gate.py</code> 已经内置预览服务（同目录要有 <code>preview_server.py</code>），默认就开着，
       地址 <code>http://127.0.0.1:8091/snapshot.jpg</code>。不想要就加 <code>--no-preview</code>。</p>
     <p class="sub">页头右侧的「识别画面」开关（或快捷键 <kbd>V</kbd>）控制显示 / 关闭画面；关闭后完全不请求。
       画面打开时左栏是识别画面、俯视图移到右上；关闭后俯视图回到左栏放大。
@@ -416,7 +399,7 @@
       全尺寸 1920（检测图原尺寸，带框）· <b>原始</b> = 飞机发来的 JPEG 原样转发（彩色、无框、零重编码，最清楚）。
       标题栏显示实际分辨率和「上行 KB/张」。<b>「原始」也糊 ⇒ 是飞机端 vision_bridge 压 JPEG 压得太狠</b>
       （检测、本地窗口、网页看的都是这同一张图），要在飞机端提高 JPEG 质量，网页/地面站这边救不回来。</p>
-    <p class="sub"><b>顶栏状态条</b>：最右边的竖条按钮切换 自动 / 全部 / 精简。精简 = 保险1、保险2、Z环、配置合成一张「开关」卡片；
+    <p class="sub"><b>顶栏状态条</b>：最右边的竖条按钮切换 自动 / 全部 / 精简。精简 = 保险1、保险2、定位、配置合成一张「开关」卡片；
       自动 = 窗口宽度不到约 1150px 时自动精简，不到 640px 时再藏掉灰色（当前不适用）的卡片和小字。
       「阶段」「控制权」任何时候都在；出问题的卡片（黄 / 红）也不会被藏。</p>
     <p class="sub"><b>俯视图原点</b>：飞行中 = 本次起飞点（飞行脚本 preflight 通过时记下的位置）；
@@ -474,7 +457,7 @@
     <div class="card-h"><h3>第三步：起飞前检查和配置（在本网页里）</h3></div>
     <div class="hp-step"><div class="n">6</div><div>
       <b class="t">「机况检查」页：所有「不通过」都处理掉</b>
-      <p class="sub">重点看 geometric_controller、设定点话题、MAVROS、VINS、静止漂移（飞机放平别碰）、电池。</p>
+      <p class="sub">重点看 geometric_controller、设定点话题、MAVROS、定位源、静止漂移（飞机放平别碰）、电池。</p>
     </div></div>
     <div class="hp-step"><div class="n">7</div><div>
       <b class="t">在「起飞配置」校验档案并生成启动脚本</b>
@@ -484,9 +467,8 @@
   </div>
 
   <div class="card">
-    <div class="card-h"><h3>第四步：起飞（笔记本上新开一个普通终端：PowerShell / Windows Terminal）</h3></div>
-    <div class="hp-in"><span class="small muted">飞机 IP</span>
-      <input type="text" id="hp-ip" spellcheck="false" placeholder="192.168.2.20">
+    <div class="card-h"><h3>第四步 · 回终端 1 核对并执行脚本</h3></div>
+    <div class="hp-in">
       <span class="small muted">档案</span>
       <select id="hp-site"></select></div>
     <div class="hp-step"><div class="n">8</div><div>
@@ -504,7 +486,7 @@
       <div id="hp-c-fly2"></div>
       <p class="sub">所选档案的终端启动方式：</p>
       <div id="hp-c-fly"></div>
-      <p class="sub">脚本会做 6 项起飞前检查、打印参数摘要，2 秒后自动切 OFFBOARD、解锁、起飞。
+      <p class="sub">窗户 check 只做联调。窗户 drive 另须输入 FLY。实飞脚本通过预检后会切 OFFBOARD、解锁、起飞。
         起飞前 <kbd>Ctrl</kbd>+<kbd>C</kbd> 可以中止；空中 <kbd>Ctrl</kbd>+<kbd>C</kbd> 会交给 PX4 自动降落（不停桨）。
         之后在本网页「监控」页看实时状态。</p>
     </div></div>

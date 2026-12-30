@@ -96,6 +96,20 @@ class Permissions(unittest.TestCase):
         self.assertNotEqual(first["epoch"], link.epoch)
         self.assertFalse(link.grant)
 
+    def test_reconnect_cannot_take_over_previous_attempt(self):
+        link = Link("v", Mock())
+        link.reset(True)
+        link.receive(json.dumps(row(epoch=link.epoch)), 10.)
+        link.operator(10., {"k", "enter"}, 2)
+        self.assertTrue(link.grant)
+        replay = row(bridge="a"*32, t=10.1, seq=2, epoch=link.epoch, grant=link.grant)
+        link.receive(json.dumps(replay), 10.1)
+        self.assertIsNone(link.fresh(10.1))
+        self.assertEqual(link.bridge, "b"*32)
+        link.reset(True)
+        link.receive(json.dumps(dict(replay, epoch=link.epoch, grant="")), 10.1)
+        self.assertIsNone(link.fresh(10.1))
+
     def test_enu_yaw_and_leash(self):
         state = live.sample(np.eye(4), np.eye(3), 1., None)
         self.assertEqual(np.linalg.det(state["R"]), -1.)

@@ -235,7 +235,7 @@ def _build_gate_overrides(knobs, view):
     tg = knobs.get("target")
     if tg is not None:
         ov["TARGET_KIND"] = TARGET_NAMES[tg]
-        rep.append("窗户仅用 window_live.py 和 --window-live 专用入口" if tg == "窗户" else "目标类型: %s (TARGET_KIND = %s; 桥要 run_vision.py --target %s)"
+        rep.append("窗户使用 gcs_gate.py --target window --mode 2 和 SSH 的 --window-live 专用入口" if tg == "窗户" else "目标类型: %s (TARGET_KIND = %s; 桥要 run_vision.py --target %s)"
                    % (tg, TARGET_NAMES[tg], TARGET_NAMES[tg]))
     # ★2026-10-30 任务模式。影子同时置 GATE_SHADOW (识别接受 sim 帧 / 摘要 / 网页开关都按它)
     md = knobs.get("mode")

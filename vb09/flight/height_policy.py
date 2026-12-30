@@ -16,11 +16,14 @@ _STABLE_RANGE_M = 0.08
 
 
 @dataclass(frozen=True)
-class VinsHeight:
-    """原始 VINS 的世界系 Z，仅用同一连续段的增量复核回波。"""
+class VisualHeight:
+    """原始视觉源的世界系 Z，仅用同一连续段的增量复核回波。"""
     stamp_s: float
     z: float
     epoch: int
+
+
+VinsHeight = VisualHeight  # 兼容旧回放导入
 
 
 @dataclass(frozen=True)
@@ -31,7 +34,11 @@ class Estimate:
     tilt_deg: float
     valid: bool
     reset_count: int
-    vins: Optional[VinsHeight] = None
+    vins: Optional[VisualHeight] = None  # 保留旧回放的构造、dataclasses.replace 关键字
+
+    @property
+    def visual(self):
+        return self.vins
 
     @property
     def settled(self):
@@ -324,17 +331,17 @@ class HeightPolicy:
         origin, local0, vision0, first_epoch = self._takeoff_pair
         if (local0 is None or vision0 is None) and first_epoch == epoch:
             # 首帧测距可能先于同刻位姿抵达，只允许回填同一时间点。
-            ref_z, ref_vins, ref_epoch = self.takeoff_sample(origin)
+            ref_z, ref_visual, ref_epoch = self.takeoff_sample(origin)
             if ref_epoch == first_epoch:
                 local0 = local0 if local0 is not None else ref_z
-                vision0 = vision0 if vision0 is not None else ref_vins
+                vision0 = vision0 if vision0 is not None else ref_visual
                 self._takeoff_pair = (origin, local0, vision0, first_epoch)
-        paired = vins = None
+        paired = visual = None
         if epoch == first_epoch and obs.stamp_s is not None and origin is not None and obs.stamp_s >= origin:
             if local is not None and local0 is not None:
                 paired = local - local0
             if vision is not None and vision0 is not None:
-                vins = vision - vision0
+                visual = vision - vision0
         raw = z - start_z
         limit = self._motion_tolerance(raw, dh)
         # 只有两路同刻增量均支持激光时，才允许解释一般性的时间错位。
@@ -342,11 +349,12 @@ class HeightPolicy:
         use_pair = (self.takeoff_lifted and paired is not None and raw >= -.10
                     and abs(raw - dh) < 2. * limit
                     and (abs(raw - dh) <= limit or
-                         (vins is not None and vins >= -.10
-                          and abs(vins - dh) <= self._motion_tolerance(vins, dh)
-                          and abs(vins - paired) <= self._motion_tolerance(vins, paired))))
+                         (visual is not None and visual >= -.10
+                          and abs(visual - dh) <= self._motion_tolerance(visual, dh)
+                          and abs(visual - paired) <= self._motion_tolerance(visual, paired))))
         self.takeoff_comparison = dict(stamp_s=obs.stamp_s, latest_dz_m=raw, paired_dz_m=paired,
-                                       vins_dz_m=vins, range_dh_m=dh, used_pair=use_pair)
+                                       visual_dz_m=visual, range_dh_m=dh, used_pair=use_pair,
+                                       vins_dz_m=visual)  # 旧日志读取器
         return start_z + paired if use_pair else z
 
     def _motion_fault(self, direction, z, height, *, now=None, independent_range=False):

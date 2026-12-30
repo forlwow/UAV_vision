@@ -29,14 +29,14 @@ from vb09.flight.devices import SetpointState, rpy_deg_from_quat
 
 
 csv_lock_main = threading.Lock()
-csv_lock_vins = threading.Lock()
+csv_lock_visual = threading.Lock()
 csv_lock_ekf = threading.Lock()
 csv_lock_timing = threading.Lock()
 csv_lock_gate = threading.Lock()
 zdrop_lock = threading.Lock()
 last_zdrop_trigger = [None]
 last_fsync = [None]
-last_vins_stamp = [None]
+last_visual_stamp = [None]
 
 # pose 回调只往这里塞元组，落盘交给后台线程。eMMC 一次几百 ms 的写阻塞
 # 不能出现在 pose 回调里 (会把下一帧 pose 顶出 POSE_STALE_SEC → 缓降)。
@@ -118,21 +118,23 @@ def _make_flight_dir(base):
 
 
 def init_log_dir():
-    pass
-    pass
-    pass
-
+    source = F.tele.localization.name
     base = os.path.expanduser(C.LOG_ROOT)
     F.log_dir, flight_seq = _make_flight_dir(base)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")      # 飞机时钟, 重启后会重置, 只作参考
     try:
-        up = float(open("/proc/uptime").read().split()[0])
+        with open("/proc/uptime") as uptime:
+            up = float(uptime.read().split()[0])
     except Exception:
         up = float("nan")
     try:
         with open(os.path.join(F.log_dir, "run_info.txt"), "w", encoding="utf-8") as f:
             f.write("flight_seq   = %d\n" % flight_seq)
             f.write("script       = %s\n" % os.path.basename(sys.argv[0]))
+            f.write("localization = %s\n" % source)
+            f.write("visual_frame = %s\n" % F.tele.localization.frame)
+            if F.tele.localization.strict:
+                f.write("visual_velocity_frame = base_link (FLU)\n")
             f.write("clock_local  = %s   # 飞机时钟, 重启后会重置, 不能当真实日期\n" % ts)
             f.write("ros_time     = %.3f\n" % rospy.Time.now().to_sec())
             f.write("uptime_s     = %.0f   # 本次开机至今; 同一次开机里的几次飞行可按它排先后\n" % up)
@@ -155,13 +157,12 @@ def init_log_dir():
         "batt_v", "mode", "armed", "pose_age_ms",
     ])
 
-    F.csv_vins = open(os.path.join(F.log_dir, "vins_raw.csv"), "w", newline="")
-    F.writer_vins = csv.writer(F.csv_vins)
-    F.writer_vins.writerow([
+    F.csv_visual = open(os.path.join(F.log_dir, source + "_raw.csv"), "w", newline="")
+    F.writer_visual = csv.writer(F.csv_visual)
+    last_visual_stamp[0] = None
+    F.writer_visual.writerow([
         "t_wall", "t_stamp",
-        "vins_x", "vins_y", "vins_z",
-        "vins_vx", "vins_vy", "vins_vz",
-        "vins_qx", "vins_qy", "vins_qz", "vins_qw",
+        *(source + "_" + key for key in ("x", "y", "z", "vx", "vy", "vz", "qx", "qy", "qz", "qw")),
         "mavros_z", "diff_z",
     ])
 
@@ -236,10 +237,10 @@ def init_log_dir():
 def fsync_all_logs():
     """
     ★2026-10-20: 所有日志 fsync 到盘。之前只有 flight_log.csv 每秒 fsync, 其余只 flush 到内核缓存;
-    撞机后很快拔电池 (内核默认 ~30s 才回写, ext4 延迟分配) → gate.csv / events.log / vins_raw.csv
+    撞机后很快拔电池 (内核默认 ~30s 才回写, ext4 延迟分配) → gate.csv / events.log / *_raw.csv
     全是 0 字节, 即使程序已经正常 close。fsync 不需要拿各文件的写锁 (各写线程每行自己 flush 过)。
     """
-    fds = [f for f in (F.csv_main, F.csv_vins, F.csv_ekf, F.csv_timing, F.csv_gate, F.height_log)
+    fds = [f for f in (F.csv_main, F.csv_visual, F.csv_ekf, F.csv_timing, F.csv_gate, F.height_log)
            if f is not None]
     st = getattr(F.events_fh, "stream", None) if F.events_fh is not None else None
     if st is not None:
@@ -346,22 +347,22 @@ def log_main_row():
         rospy.logwarn_throttle(C.THROTTLE_S, f"main csv exception: {e}")
 
 
-def log_vins_row():
+def log_visual_row():
     """
-    按 stamp 去重: 轮询频率高于 VINS 发布频率, 不去重的话同一个样本会写多次,
-    拿 vins_raw.csv 做差分会得到一半是零的序列。
+    按 stamp 去重: 轮询频率高于原始视觉发布频率, 不去重的话同一个样本会写多次,
+    拿 *_raw.csv 做差分会得到一半是零的序列。
     """
-    if F.writer_vins is None:
+    if F.writer_visual is None:
         return
     try:
-        with csv_lock_vins:
-            odom, odom_time = F.tele.snap_vins()
+        with csv_lock_visual:
+            odom, odom_time = F.tele.snap_visual()
             if odom is None:
                 return
             stamp = odom.header.stamp
-            if last_vins_stamp[0] is not None and stamp == last_vins_stamp[0]:
+            if last_visual_stamp[0] is not None and stamp == last_visual_stamp[0]:
                 return
-            last_vins_stamp[0] = stamp
+            last_visual_stamp[0] = stamp
 
             _, pose, _, _, _, _, _, _ = F.tele.snap()
             now = rospy.Time.now()
@@ -379,16 +380,16 @@ def log_vins_row():
             mav_z = pose.pose.position.z if pose else nan
             diff = (mav_z - vz) if pose else nan
 
-            F.writer_vins.writerow([
+            F.writer_visual.writerow([
                 f"{now.to_sec():.3f}", f"{t_stamp:.3f}",
                 f"{vx:.4f}", f"{vy:.4f}", f"{vz:.4f}",
                 f"{vvx:.3f}", f"{vvy:.3f}", f"{vvz:.3f}",
                 f"{q.x:.4f}", f"{q.y:.4f}", f"{q.z:.4f}", f"{q.w:.4f}",
                 f"{mav_z:.4f}", f"{diff:.4f}",
             ])
-            F.csv_vins.flush()
+            F.csv_visual.flush()
     except Exception as e:
-        rospy.logwarn_throttle(C.THROTTLE_S, f"vins csv exception: {e}")
+        rospy.logwarn_throttle(C.THROTTLE_S, f"视觉里程计 csv exception: {e}")
 
 
 def log_ekf_row():
@@ -489,7 +490,7 @@ def dump_zdrop_snapshot(reason, slow_drop, fast_drop):
     try:
         with zdrop_lock:
             state, pose, pose_time, vel, batt, act, tgt, zf = F.tele.snap()
-            odom, odom_time = F.tele.snap_vins()
+            odom, odom_time = F.tele.snap_visual()
             est, ext = F.tele.snap_ekf()
             now = rospy.Time.now()
             z_sp = effective_z_setpoint()
@@ -511,14 +512,14 @@ def dump_zdrop_snapshot(reason, slow_drop, fast_drop):
                     op = odom.pose.pose.position
                     ov = odom.twist.twist.linear
                     odom_age = (now - odom_time).to_sec() * 1000 if odom_time else -1
-                    f.write(f"vins raw: x={op.x:.3f} y={op.y:.3f} z={op.z:.3f}  "
+                    f.write(f"{F.tele.localization.name} raw: x={op.x:.3f} y={op.y:.3f} z={op.z:.3f}  "
                             f"v=({ov.x:+.2f},{ov.y:+.2f},{ov.z:+.2f})  "
                             f"age_ms={odom_age:.0f}\n")
                     if pose:
-                        f.write(f"z_diff (mavros - vins): "
+                        f.write(f"z_diff (mavros - {F.tele.localization.name}): "
                                 f"{pose.pose.position.z - op.z:+.3f}m\n")
                 else:
-                    f.write("vins raw: NO DATA\n")
+                    f.write(f"{F.tele.localization.name} raw: NO DATA\n")
                 if vel:
                     v = vel.twist.linear
                     f.write(f"mavros vel: ({v.x:+.2f},{v.y:+.2f},{v.z:+.2f})\n")
@@ -647,11 +648,11 @@ def main_logger_loop():
         rate.sleep()
 
 
-def vins_logger_loop():
-    # 轮询频率高于 VINS 发布频率即可，去重在 log_vins_row 里做
+def visual_logger_loop():
+    # 轮询频率高于原始视觉发布频率即可，去重在 log_visual_row 里做
     rate = rospy.Rate(C.VINS_LOG_HZ)
     while not rospy.is_shutdown() and not F.abort_flag.is_set():
-        log_vins_row()
+        log_visual_row()
         rate.sleep()
 
 
@@ -717,8 +718,12 @@ def build_telemetry(read_ground_clearance=None):
           "yaw": _f(yaw), "vx": _f(v[0]), "vy": _f(v[1]), "vz": _f(v[2]),
           "ax": _f(a[0]), "ay": _f(a[1]), "az": _f(a[2])}
     h, vl = get_envelope(F.phase_ref[0])
+    now = rospy.Time.now()
     payload = {
-        "t": rospy.Time.now().to_sec(),
+        "t": now.to_sec(),
+        "localization": F.tele.localization_status(now),
+        "target": C.TARGET_KIND,
+        "window_live": (F.site_report or {}).get("window_live"),
         "node": rospy.get_name(),             # 网页靠它过滤 /rosout 事件
         "task": C.TASK,
         "schema": 2,
@@ -804,6 +809,9 @@ def publish_config(cpub):
             "t": rospy.Time.now().to_sec(),
             "node": rospy.get_name(),
             "task": C.TASK,
+            "localization": F.tele.localization.name,
+            "target": C.TARGET_KIND,
+            "window_live": rep.get("window_live"),
             "src": rep.get("src", "（flight_profile.py 不在，未经校验）"),
             "knobs": rep.get("knobs", {}),
             "lines": rep.get("lines", []),

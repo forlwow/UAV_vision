@@ -100,7 +100,7 @@ from vb09.monitor.checks import paths_info, run_checks  # noqa: E402
 from vb09.monitor.common import (HERE, SCRIPT_NODE, STATUS_TOPIC, _abs_node, clean,  # noqa: E402
                                  discover_scripts, fp, task_of_script)
 from vb09.monitor.fake import FAKE_CAM, start_fake_gate  # noqa: E402
-from vb09.monitor.launcher import (NAME_RE, _tilde, default_config, launcher_status,  # noqa: E402
+from vb09.monitor.launcher import (LaunchOptions, NAME_RE, _tilde, default_config, launcher_status,  # noqa: E402
                                    launcher_write_lock, normalize_config, preview_config,
                                    regen_launcher, save_site, script_cmd,
                                    temp_launcher)
@@ -207,7 +207,8 @@ class Handler(BaseHTTPRequestHandler):
                 since = int((q.get("since") or ["0"])[0])
                 return self._send(200, {"events": STORE.get_events(since)})
             if u.path == "/api/checks":
-                return self._send(200, {"checks": run_checks(a), "t": time.time()})
+                expected = {key: q[key][0] for key in ("localization", "target") if key in q}
+                return self._send(200, {"checks": run_checks(a, **expected), "t": time.time()})
             if u.path == "/api/paths":
                 return self._send(200, paths_info(a))
             if u.path == "/api/window/schema":
@@ -254,7 +255,15 @@ class Handler(BaseHTTPRequestHandler):
             if fp is None and u.path.startswith(("/api/schema", "/api/site")):
                 return self._send(503, {"ok": False, "error": "flight_profile.py 不在"})
             if u.path == "/api/schema":
-                return self._send(200, fp.schema_json())
+                schema = fp.schema_json()
+                try:
+                    knobs, sets, _, errors = fp.load_site("window_4m", os.path.join(HERE, "config"))
+                except (OSError, UnicodeError) as exc:
+                    schema["window_preset_error"] = str(exc)
+                else:
+                    if not errors and knobs and knobs.get("target") == "窗户" and not sets:
+                        schema["window_preset"] = knobs
+                return self._send(200, schema)
             if u.path == "/api/launcher":
                 return self._send(200, launcher_status(a))
             if u.path == "/api/sites":
@@ -267,6 +276,7 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         item = {"name": n, "mtime": os.path.getmtime(p)}
                         knobs, _, _, _ = fp.load_site(n, a.sites_dir)
+                        item["target"] = (knobs or {}).get("target")
                         if patrol.enabled(knobs or {}):
                             item["patrol_enabled"] = True
                         items.append(item)
@@ -316,7 +326,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True, "settings": asdict(settings)})
             if u.path == "/api/select":                    # 网页选点 (2026-11-08, PLAN_dot_v2 §4)
                 status = STORE.snapshot()
-                if (status.get("gate") or {}).get("kind") == "window":
+                if ((status["script_alive"] and (status["telemetry"] or {}).get("target") == "window")
+                        or status.get("window_bridge") or (status.get("window") or {}).get("fresh")
+                        or (status.get("gate") or {}).get("kind") == "window"):
                     return self._send(409, {"ok": False, "error": "请在地面检测窗口选窗"})
                 if status["script_alive"] and (status["telemetry"] or {}).get("patrol"):
                     return self._send(409, {"ok": False, "error": "当前巡逻会话不接受网页选点，请查看终端状态"})
@@ -327,9 +339,10 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/preview":
                 try:
                     knobs, sets = normalize_config(body)
+                    options = LaunchOptions.parse(body, knobs)
                 except ValueError as e:
                     return self._send(200, {"ok": False, "errors": [str(e)]})
-                return self._send(200, preview_config(a, knobs, sets))
+                return self._send(200, preview_config(a, knobs, sets, options))
             if u.path == "/api/save":
                 with launcher_write_lock:
                     code, res = save_site(a, body)

@@ -13,12 +13,21 @@ if ! uav_parse_args "$@"; then
     usage
     exit 0
 fi
+if (( ${#UAV_EXTRA_ARGS[@]} )); then usage >&2; exit 2; fi
 
-if uav_window_exists "vins"; then
-    echo "[uav] 窗口 'vins' 已存在（session: ${UAV_SESSION}），不做任何操作。"
+uav_source_ros || exit 1
+uav_lock_localization || exit 1
+python3 -Bu "$SCRIPT_DIR/micovio.py" --vins-guard || exit $?
+nodes="$(timeout 5 rosnode list)" || exit 1
+if grep -Fxq /vins_estimator <<<"$nodes"; then
+    echo "[uav] 已有 VINS 节点，保留现有实例。"
     exit 0
+fi
+if uav_window_exists vins; then
+    echo "[uav] 已有 vins 窗口但没有节点，请核对旧窗口及双目输入。" >&2
+    exit 1
 fi
 
 CMD="roslaunch vins stereo120.launch"
 
-uav_launch_window "vins" "$HOME" "$CMD" || true
+uav_launch_window "vins" "$HOME" "$CMD" 9>&-

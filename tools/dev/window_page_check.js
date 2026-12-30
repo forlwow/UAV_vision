@@ -49,11 +49,11 @@ async function check() {
       S.gate = {kind:"reddot"};
       await dotPost({mode:"none"});
     });
-    assert.equal(await $("#win-form label").count(), 48);
+    assert.equal(await $("#win-form label").count(), 49);
     assert.equal(await $("#win-form label:visible").count(), 6);
     assert.equal(await $("#win-form details").count(), 7);
     assert.equal(await $("#win-form details[open]").count(), 0);
-    assert.equal(await $("#win-form label small:not(:empty)").count(), 48);
+    assert.equal(await $("#win-form label small:not(:empty)").count(), 49);
     const recovery = $("#win-form summary").filter({hasText:"刹停与复核"});
     await recovery.click();
     assert.equal(await $("#win-brake_recovery_s").inputValue(), "1.8");
@@ -119,7 +119,7 @@ async function check() {
     assert.equal(data.target_m, 4.5);
     assert.equal(data.fit_frames, 16);
     assert.equal(data.mode, "visual");
-    assert.equal(Object.keys(data).length, 48);
+    assert.equal(Object.keys(data).length, 49);
     assert.equal(data.coarse_spread_m, .75);
     assert.equal(data.recheck_sigma_deg, 1.7);
     assert.equal(data.hover_speed_mps, .07);
@@ -164,6 +164,24 @@ async function check() {
     await open();
     assert.equal(await $("#win-log").isDisabled(), true);
     assert.equal((await fetch(url + "/api/window/log.zip")).status, 404);
+    await $("#win-close").click();
+    await $('[data-pick="target"][data-v="窗户"]').click();
+    await $('[data-localization="micovio"]').click();
+    await $("#pv-verdict.ok").filter({hasText:"MicoVIO · 窗户 check"}).waitFor();
+    assert.equal(await $('[data-k="dock_dist"]').inputValue(), "4");
+    await $('[data-window-live="drive"]').click();
+    await $("#pv-verdict.ok").filter({hasText:"窗户 drive"}).waitFor();
+    await page.reload();
+    await $('[data-tab="cfg"]').click();
+    await $("#pv-verdict.ok").filter({hasText:"MicoVIO · 窗户 check"}).waitFor();
+    await $('[data-tab="help"]').click();
+    await $("#hp-c-start").filter({hasText:"--target window --localization micovio -y"}).waitFor();
+    assert.match(await $("#hp-c-tunnel").textContent(), /8080.*5568/);
+    assert.match(await $("#hp-c-bridge").textContent(), /gcs_gate.py --target window --mode 2/);
+    await $('[data-tab="cfg"]').click();
+    await $('[data-pick="target"][data-v="红点"]').click();
+    assert.equal(await $('[data-window-live]').count(), 0);
+    assert.ok(posts.every(p => ["/api/preview", "/api/window/preview"].includes(p)), JSON.stringify(posts));
     assert.deepEqual(errors, []);
     console.log("window settings OK, no flight or selection requests", out);
   } finally {

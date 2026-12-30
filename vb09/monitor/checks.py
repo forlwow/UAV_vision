@@ -217,10 +217,51 @@ def _static_limits(snapshot, settings):
     return C.STATIC_CHECK_S, C.STATIC_XY_STD_MAX, C.STATIC_Z_STD_MAX, "默认参考，未核实当前档案"
 
 
-def run_checks(args):
+def localization_checks(add, s, requested=None):
+    startup = s.get("startup_localization")
+    loc = ((s.get("telemetry") or {}).get("localization") or {}) if s.get("script_alive") else {}
+    active = loc.get("source")
+    labels = {"vins": "VINS", "micovio": "MicoVIO"}
+    sources = {v for v in (requested, startup, active) if v}
+    mismatch = len(sources) > 1 or bool(sources - set(labels))
+    value = "网页 %s · 启动 %s · 任务 %s" % tuple(labels.get(v, "未核实") for v in (requested, startup, active))
+    if mismatch:
+        add("定位源", "fail", value, "定位源不一致或记录无效，落地上锁后核对机载服务。")
+    elif loc:
+        ok = loc.get("valid") is True and not loc.get("fault")
+        add("定位源", "ok" if ok else "fail", value,
+            loc.get("fault") or loc.get("reason") or ("任务遥测有效" if ok else "等待任务核对视觉和局部定位"))
+    else:
+        add("定位源", "info" if startup else "warn", value, "等待 SSH 任务预检核对实时定位。")
+    # 单独监控时缺少启动记录，仍可核对原生 VINS 的输入频率。
+    source = active or startup or requested or "vins"
+    if source == "micovio":
+        conflict = any(s["rates"].get(k) for k in ("vins", "vision_pose"))
+        add("MicoVIO / UART2", "fail" if conflict else "info",
+            "检测到竞争视觉输入" if conflict else "由飞控接收，独立于 ROS VINS",
+            "须由任务预检核对 UART2 对端、视觉回传和融合，局部位姿有数据不足以证明定位有效。")
+    return source
+
+
+def window_checks(add, s):
+    row = s.get("window") or {}
+    if not row.get("fresh"):
+        add("窗户 /window/status", "fail", "无新鲜有效回执",
+            "核对窗户桥、5568 端口转发、地面检测窗口、双端版本和采集时间。")
+        return
+    value = "%s · 帧 %s · %.1f Hz" % (row["stage"] if row["active"] else "待命", row["seq"], s["rates"]["window"])
+    if row.get("plane_m") is not None:
+        value += " · 垂距 %.2f m" % row["plane_m"]
+    add("窗户 /window/status", "ok", value, "请在检测窗口点选，切回 SSH 授权。")
+
+
+def run_checks(args, localization=None, target=None):
     s = STORE.snapshot()
     now = time.time()
     out = []
+    running = (s.get("telemetry") or {}).get("target") if s["script_alive"] else None
+    bridge_window = s.get("window_bridge") or (s.get("window") or {}).get("fresh")
+    window = "window" in (running, target) or bridge_window
 
     def add(name, status, value="", detail=""):
         out.append({"name": name, "status": status, "value": value, "detail": detail})
@@ -276,7 +317,11 @@ def run_checks(args):
             add("版本配套", "ok",
                 "话题前缀 %s/" % SCRIPT_NODE + ("  vision_bridge 已订阅" if bridges else ""))
 
-        camera_check(add, g, s, bridges, args)
+        if window:
+            if bridges or g.get("det_cam_pubs"):
+                add("识别相机", "fail", "窗户与旧图传或抓帧节点冲突")
+        else:
+            camera_check(add, g, s, bridges, args)
 
     # ---- MAVROS
     mv = s["mavros"]
@@ -300,12 +345,20 @@ def run_checks(args):
         else:
             add(name, "fail", val, hint)
 
-    rate_check("位姿 local_position", "pose", 15, 5, "VINS 没起 → 没有位置, 无法 OFFBOARD")
-    rate_check("VINS odometry", "vins", 8, 3,
-               "VINS 自启会崩, 需手动: tmux 里 roslaunch vins stereo120.launch (见帮助页)")
-    rate_check("vision_pose → 飞控", "vision_pose", 15, 5, "VINS 到 mavros 的桥")
+    rate_check("位姿 local_position", "pose", 15, 5, "核对飞控局部估计及 MAVROS")
+    if localization_checks(add, s, localization) == "vins":
+        rate_check("VINS odometry", "vins", 8, 3, "核对 VINS 进程和原生视觉里程计")
+        rate_check("vision_pose → 飞控", "vision_pose", 15, 5, "VINS 到 MAVROS 的桥")
 
-    gate_checks(add, s)                  # 视觉链路: /gate/status (原 /track/target 的检查并进这里)
+    if window:
+        window_checks(add, s)
+    else:
+        gate_checks(add, s)
+    gate = s.get("gate") or {}
+    actual = "window" if bridge_window else gate.get("kind") if gate.get("age", 3) < 2 else None
+    if len({v for v in (target, running, actual) if v}) > 1:
+        add("目标类型", "fail", "网页 %s · 任务 %s · 图传 %s" % (target or "—", running or "—", actual or "—"),
+            "核对机载和地面检测目标。")
     px4_check(add, s)
 
     # ---- 电池

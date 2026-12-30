@@ -249,45 +249,77 @@ def air(rig, folder):
         return rospy.Time.now().to_sec()
 
     with socket.create_server(ADDRESS) as server:
+        server.settimeout(.5)
         print("等待 SSH 转发的地面检测窗口", ADDRESS, flush=True)
-        sock, _ = server.accept()
-        with sock:
-            session = Session(sock, handshake(sock), rig, folder)
-            rospy.Subscriber("/window/control", String, session.on_control, queue_size=1)
-            previous, seq = None, 0
+        while not rospy.is_shutdown():
             try:
-                while not rospy.is_shutdown():
-                    if not cam.event.wait(.2):
-                        continue
-                    cam.event.clear()
-                    item = cam.take()
-                    if item is None:
-                        continue
-                    raw, bgr, stamp = item
-                    t = stamp.to_sec()
-                    if cam.actual_wh != (3840, 1080) or not 0. <= clock() - t <= .2:
-                        continue
-                    end = time.monotonic() + .09
-                    pose, _ = poses.at(t)
-                    while pose is None and time.monotonic() < end:
-                        time.sleep(.005)
-                        pose, _ = poses.at(t)
-                    if pose is None:
-                        continue
-                    if bgr is None:
-                        bgr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
-                    if bgr is None or bgr.shape != (1080, 3840, 3):
-                        raise ValueError("机载双目尺寸不匹配")
-                    left, right = rig.rectify(*rig.split(bgr))
-                    if previous and t - previous["t"] > .5:
-                        session.interrupt()
-                        previous = None
-                    sensors = sample(pose @ T_BC, rig.R1, t, previous)
-                    row = session.process(left, right, sensors, seq, clock)
-                    pub.publish(encode(row))
-                    previous, seq = sensors, seq + 1
-            finally:
-                session.close()
+                sock, _ = server.accept()
+            except socket.timeout:
+                continue
+            with sock:
+                try:
+                    # 每次连接使用新桥 ID。已有任务不会接受重连后的指令。
+                    session = Session(sock, handshake(sock), rig, folder)
+                    control = rospy.Subscriber("/window/control", String, session.on_control, queue_size=1)
+                    _serve(session, cam, poses, T_BC, rig, clock, pub, control, rospy)
+                except (EOFError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                    rospy.logwarn("检测连接结束，原授权作废，需重开任务 " + str(exc))
+
+
+def _serve(session, cam, poses, T_BC, rig, clock, pub, control, rospy):
+    deadline = time.monotonic() + 5.
+    previous, seq = None, 0
+    try:
+        while not rospy.is_shutdown():
+            if time.monotonic() > deadline:
+                raise TimeoutError("超过 5 秒没有同步双目和位姿")
+            if not cam.event.wait(.2):
+                continue
+            cam.event.clear()
+            item = cam.take()
+            if item is None:
+                continue
+            raw, bgr, stamp = item
+            t = stamp.to_sec()
+            if cam.actual_wh != (3840, 1080) or not 0. <= clock() - t <= .2:
+                continue
+            end = time.monotonic() + .09
+            pose, _ = poses.at(t)
+            while pose is None and time.monotonic() < end:
+                time.sleep(.005)
+                pose, _ = poses.at(t)
+            if pose is None:
+                continue
+            if bgr is None:
+                bgr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+            if bgr is None or bgr.shape != (1080, 3840, 3):
+                raise ValueError("机载双目尺寸不匹配")
+            left, right = rig.rectify(*rig.split(bgr))
+            if previous and t - previous["t"] > .5:
+                session.interrupt()
+                previous = None
+            sensors = sample(pose @ T_BC, rig.R1, t, previous)
+            row = session.process(left, right, sensors, seq, clock)
+            pub.publish(encode(row))
+            deadline = time.monotonic() + 5.
+            previous, seq = sensors, seq + 1
+    finally:
+        control.unregister()
+        session.close()
+
+
+def ground(plugin):
+    plugin = Path(plugin).expanduser().resolve(strict=True)
+    if not plugin.is_file():
+        raise ValueError("请提供可信的巡检组 inspection.py")
+    print("窗户链路", fingerprint()[:16], flush=True)
+    with InspectionWorker(plugin, CFG) as worker:
+        display = Display()
+        with socket.create_connection(ADDRESS, timeout=5.) as sock:
+            handshake(sock)
+            key = None
+            while True:
+                key = ground_frame(sock, worker, key, display)
 
 
 def main():
@@ -307,13 +339,7 @@ def main():
     if args.side == "air":
         air(rig, Path.home() / "uav_logs" / "window")
     else:
-        with InspectionWorker(args.plugin, CFG) as worker:
-            display = Display()
-            with socket.create_connection(ADDRESS) as sock:
-                handshake(sock)
-                key = None
-                while True:
-                    key = ground_frame(sock, worker, key, display)
+        ground(args.plugin)
 
 
 if __name__ == "__main__":

@@ -236,13 +236,14 @@ class MissionCtx:
             self._poll_operator(dash=False)
             self.wait_height_protection()
             self.check_laser()
-            if self.patrol and F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S) is None:
+            if ((self.patrol or F.tele.localization.strict)
+                    and F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S) is None):
                 raise HeightFault("estimate_invalid")
             if h.resume_laser(F.setpoint, self.laser_ref):
                 break
             status = h.laser_status()
             if status.get("restoring") and not correcting:
-                rospy.logwarn(f"[定高] VINS 复核通过，保持水平位置，缓慢恢复到 {status['target_m']:.2f} m 净空")
+                rospy.logwarn(f"[定高] 原始视觉复核通过，保持水平位置，缓慢恢复到 {status['target_m']:.2f} m 净空")
             correcting = status.get("restoring", False)
             extra = C.LaserRecovery.MAX_S if status.get("drift_recovery") else 0.
             if time.monotonic() - started > h.laser.timeout + extra + .2:

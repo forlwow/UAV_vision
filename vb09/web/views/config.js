@@ -6,7 +6,23 @@
 // =====================================================================
 let SCHEMA = null, baseKnobs = {}, baseName = "", defaults = null, lastPreviewOk = false;
 let baseSets = "";        // 载入档案时的 set. 行 (判断"改过没有")
-let patrolEditor = null;
+let patrolEditor = null, gateDraft = null;
+let localization = "vins", windowLive = "check";
+const sourceLabel = v => ({vins: "VINS", micovio: "MicoVIO"})[v] || "未核实";
+function launchOptions() {
+  return {localization, window_live: formTarget() === "window" ? windowLive : ""};
+}
+function liveSource() {
+  const el = $("#cfg-live-source");
+  if (!el) return;
+  const active = S?.script_alive ? S.telemetry?.localization : null, startup = S?.startup_localization;
+  const mismatch = [startup, active?.source].some(v => v && v !== localization);
+  el.className = "pick-desc " + (mismatch || active?.valid === false ? "bad" : "");
+  el.textContent = S?.mode === "fake" ? "模拟监控 · 不核实机载定位"
+    : `机载启动 ${sourceLabel(startup)} · 任务遥测 ${sourceLabel(active?.source)}` +
+      (mismatch ? " · 与所选定位不一致" : active?.valid ? " · 有效" : " · 待机载预检") +
+      (active?.fault || active?.reason ? " · " + (active.fault || active.reason) : "");
+}
 const isPatrolPreview = r => !!r?.derived?.patrol?.preview_only;
 
 // ---- 配置页表单状态: 存浏览器, 刷新/重开页面还在; 同时决定监控页用的参考配置 (REF) ----
@@ -23,7 +39,7 @@ function sameKnobs(a, b) {
   return true;
 }
 function formState() {
-  return {base: baseName, baseKnobs, baseSets, knobs: readKnobs(), sets: $("#cfg-sets").value};
+  return {base: baseName, baseKnobs, baseSets, localization, knobs: readKnobs(), sets: $("#cfg-sets").value};
 }
 const dirtyOf = st => !sameKnobs(st.knobs, st.baseKnobs) || normSets(st.sets) !== normSets(st.baseSets);
 const refLabel = st => st.base ? st.base + (dirtyOf(st) ? " *已改" : "")
@@ -49,7 +65,8 @@ async function restoreRef() {
       if (r.ok) { knobs = r.knobs || {}; sets = (r.sets || []).join("\n"); }
     } catch (e) {}
   }
-  const r = await previewRaw({knobs, sets});
+  const r = await previewRaw({knobs, sets, localization: st.localization || "vins",
+    window_live: knobs.target === "窗户" ? "check" : ""});
   if (!REF && r && r.ok && r.derived && !isPatrolPreview(r)) setRef(r, st);
 }
 let pvTimer = null, pvSeq = 0;
@@ -90,7 +107,7 @@ function formMode() {
 function formTarget() {
   const el = document.querySelector('[data-k="target"]');
   const t = el && el.value && (SCHEMA.targets || []).find(x => x.label === el.value);
-  return t ? t.key : ((defaults && defaults.params && defaults.params.TARGET_KIND) || "ring");
+  return t ? t.key : (defaults?.derived?.mode?.target || "ring");
 }
 const secLabel = s => ((MS().sections.find(x => x.key === s) || {}).label) || s;
 function applyTaskFilter() {
@@ -98,13 +115,16 @@ function applyTaskFilter() {
   const task = formTask(), mode = formMode(), spec = modeSpec(mode);
   const act = new Set(spec ? spec.sections : MS().sections.map(s => s.key));
   const hiddenSet = [];
+  const isWindow = formTarget() === "window";
   for (const k of SCHEMA.knobs) {
     const f = document.querySelector(`.f[data-f="${k.key}"]`);
     if (!f) continue;
     const el = f.querySelector("[data-k]");
     const offTask = Array.isArray(k.tasks) && !k.tasks.includes(task);
-    const offMode = !!k.section && !act.has(k.section);
-    f.hidden = (offTask && !(el && el.value !== "")) || offMode;
+    const offMode = (!!k.section && !act.has(k.section)) ||
+      (isWindow && (["scan", "track"].includes(k.section) || k.key === "repo_v"));
+    f.hidden = (offTask && !(el && el.value !== "")) || offMode ||
+      (isWindow && (k.key === "task" || (k.key === "dock_follow" && el.value !== "跟随红点")));
     f.classList.toggle("other-task", offTask);
     if (offMode && el && el.value !== "") hiddenSet.push(k);
   }
@@ -150,20 +170,69 @@ function renderPickers() {
     : sup[0] === "experimental" ? `<span class="sw warnn">实验性${sup[1] ? "：" + esc(sup[1]) : ""}</span>` : "";
   const shadowOld = /^\s*GATE_SHADOW\s*=\s*(True|true|1)\s*$/m.test($("#cfg-sets").value || "");
   const follow = mode === "dock" && document.querySelector('[data-k="dock_follow"]')?.value === "跟随红点";
-  box.innerHTML = `
+  const isWindow = tgt === "window";
+  const option = (key, value, current, label) =>
+    `<button type="button" class="seg${current === value ? " on" : ""}" data-${key}="${value}" aria-pressed="${current === value}">${label}</button>`;
+  const markup = `
+    <div class="pick-row"><span class="pick-l">定位</span><div class="segs">
+      ${option("localization", "vins", localization, "VINS")}
+      ${option("localization", "micovio", localization, "MicoVIO")}</div></div>
+    <div id="cfg-live-source"></div>
+    <div class="pick-desc">定位和联调方式只写入本次启动脚本。网页不会切换定位或启动飞行。</div>
     <div class="pick-row"><span class="pick-l">目标</span><div class="segs">${btns(elT, SCHEMA.targets || [], tgt, !elT.value)}
-      <button type="button" class="seg" data-window-settings aria-haspopup="dialog" aria-controls="win-settings"
-        title="独立的窗户巡检档案，不改变当前起飞配置">窗户<em>离线</em></button></div></div>
-    <div class="pick-row"><span class="pick-l">模式</span><div class="segs">${btns(elM, MS().modes, mode, !elM.value && !shadowOld)}</div></div>
+      </div><button type="button" class="btn sm" data-window-settings aria-haspopup="dialog" aria-controls="win-settings"
+        title="独立导出离线实验参数，不用于实机">窗户离线参数</button></div>
+    ${isWindow ? `<div class="pick-row"><span class="pick-l">停靠</span><div class="segs">
+      ${option("window-live", "check", windowLive, "check 拆桨联调")}
+      ${option("window-live", "drive", windowLive, "drive 实飞")}</div></div>
+      <div class="pick-desc"><span class="sw ${windowLive === "check" ? "okk" : "danger"}">
+        ${windowLive === "check" ? "不解锁，不发飞行设定点" : "SSH 输入 FLY 且预检通过后会解锁起飞"}</span>
+        单窗 4 m · 只在检测窗口点选，回 SSH 等 READY 后按 K 回车，M 撤销。重载档案会回到 check。</div>`
+    : `<div class="pick-row"><span class="pick-l">模式</span><div class="segs">${btns(elM, MS().modes, mode, !elM.value && !shadowOld)}</div></div>
     <div class="pick-desc">${follow ? "静止锁定 → 跟随移动红点 → 回手动段" : spec ? esc(spec.desc) : ""}
       ${spec ? `<span class="sw ${spec.drives ? "danger" : "okk"}">${spec.drives ? "这一趟会冲刺" : "不冲刺"}</span>` : ""}
       ${shadowOld ? `<span class="sw warnn">set.GATE_SHADOW = True（旧写法）→ 按影子飞</span>` : ""}
-      ${supTxt}</div>`;
+      ${supTxt}</div>`}`;
+  // 数字框失焦会触发 change。不要在 mousedown 和 click 之间替换同一组按钮。
+  if (box.pickerMarkup !== markup) {
+    box.pickerMarkup = markup;
+    box.innerHTML = markup;
+  }
+  liveSource();
 }
 document.addEventListener("click", e => {
+  const opt = e.target.closest("button[data-localization],button[data-window-live]");
+  if (opt) {
+    if (opt.dataset.localization) localization = opt.dataset.localization;
+    if (opt.dataset.windowLive) windowLive = opt.dataset.windowLive;
+    renderPickers(); schedulePreview();
+    return;
+  }
   const b = e.target.closest("button[data-pick]");
   if (!b) return;
   const el = document.querySelector(`[data-k="${b.dataset.pick}"]`);
+  if (b.dataset.pick === "target" && b.dataset.v !== el.value) {
+    // 窗户使用独立的室内档案，避免把红点巡逻、跟随和原始覆盖带进来。
+    if (b.dataset.v === "窗户") {
+      if (!SCHEMA.window_preset) {
+        alert("无法载入 config/window_4m.conf，请核对机载版本。" + (SCHEMA.window_preset_error || ""));
+        return;
+      }
+      gateDraft = formState();
+      baseName = ""; baseKnobs = {}; baseSets = "";
+      $("#cfg-sets").value = "";
+      setKnobs(SCHEMA.window_preset);
+      $("#cfg-base").value = "";
+      suggestName();
+    } else if (formTarget() === "window") {
+      baseName = gateDraft?.base || ""; baseKnobs = gateDraft?.baseKnobs || {}; baseSets = gateDraft?.baseSets || "";
+      $("#cfg-sets").value = gateDraft?.sets || "";
+      setKnobs(gateDraft?.knobs || {});
+      $("#cfg-base").value = baseName;
+      suggestName();
+      gateDraft = null;
+    }
+  }
   el.value = b.dataset.v;
   markChanged(); applyTaskFilter(); schedulePreview();
 });
@@ -173,8 +242,9 @@ async function initConfig() {
   catch (e) { $("#cfg-form").innerHTML = '<p class="bad">取不到旋钮表（flight_profile.py 不在？）</p>'; return; }
   MODE_INFO = SCHEMA.modes || MODE_INFO;
   if (SCHEMA.patrol) patrolEditor = createPatrolEditor($("#cfg-patrol"), SCHEMA.patrol, schedulePreview);
-  buildForm();
   const st = loadFormState();
+  localization = st?.localization || (S?.startup_localization === "micovio" ? "micovio" : "vins");
+  buildForm();
   if (st) {
     baseName = st.base || ""; baseKnobs = st.baseKnobs || {}; baseSets = st.baseSets || "";
   }
@@ -243,6 +313,7 @@ function readKnobs() {
   return out;
 }
 function setKnobs(kn) {
+  windowLive = "check";
   for (const el of $$("#cfg-form [data-k]")) el.value = kn[el.dataset.k] ?? "";   // 包括隐藏的 (别的模式的值保留)
   patrolEditor?.setFields(kn);
   // 档案里填了高级项 → 自动展开, 免得"看不见但生效"
@@ -278,6 +349,7 @@ async function refreshSites() {
 }
 async function loadSite() {
   const name = $("#cfg-base").value;
+  gateDraft = null;
   if (!name) { baseKnobs = {}; baseName = ""; baseSets = ""; $("#cfg-sets").value = ""; setKnobs({}); suggestName(); schedulePreview(0); return; }
   let r;
   try { r = await getJSON("/api/site?name=" + encodeURIComponent(name)); }
@@ -297,7 +369,7 @@ let pvKey = null;          // 上一次排进去的预览内容
 function schedulePreview(ms) {
   // 改完一个框直接点按钮时, 框的 change 事件在 mousedown 那一刻触发; 如果这里再禁用一次按钮,
   // 这一下点击就被吞了。内容和刚排过的一样 (input 事件已经排过) → 不重跑。
-  const key = JSON.stringify([readKnobs(), normSets($("#cfg-sets").value)]);
+  const key = JSON.stringify([launchOptions(), readKnobs(), normSets($("#cfg-sets").value)]);
   if (ms === undefined && key === pvKey) return;
   if (pvKey !== null && key !== pvKey && $("#sv-cmds").childElementCount) {
     $("#sv-cmds").replaceChildren();
@@ -322,7 +394,7 @@ async function previewRaw(body) {
 }
 async function runPreview(seq) {
   const st = formState();
-  const r = await previewRaw({knobs: st.knobs, sets: st.sets});
+  const r = await previewRaw({knobs: st.knobs, sets: st.sets, ...launchOptions()});
   if (seq !== pvSeq) return;            // 只显示最后一次
   try { store("fm_cfg_form", JSON.stringify(st)); } catch (e) {}
   if (r && r.ok && r.derived && !isPatrolPreview(r)) setRef(r, st);
@@ -332,6 +404,7 @@ async function runPreview(seq) {
 let LAST_PV = null;       // 最近一次预览结果, 窗口尺寸变化时重画用
 function previewNotices(r) {
   const notes = ["仅做静态校验（dry-run），未执行实机预检。"];
+  if (r.localization) notes.push(`定位 ${sourceLabel(r.localization)}${r.window_live ? " · 窗户 " + r.window_live : ""}。`);
   if (r.monitor_mode === "fake") notes.push("监控服务使用模拟数据。");
   const p = r.params || {}, cfg = r.launcher_height_sources || r.height_sources;
   const cm = v => Number((100 * v).toPrecision(6));
@@ -382,7 +455,10 @@ function renderPreview(r) {
   $("#pv-time").textContent = new Date().toLocaleTimeString();
   const v = $("#pv-verdict");
   v.className = "verdict " + (lastPreviewOk ? "ok" : "bad");
-  if (patrol) {
+  if (lastPreviewOk && r.launcher_ok === false && !patrol) {
+    v.className = "verdict warn";
+    v.textContent = "档案静态校验通过，启动选项不匹配，不能生成脚本";
+  } else if (patrol) {
     v.textContent = !lastPreviewOk ? "✗ 航线校验未通过"
       : r.launcher_ok ? "✓ 巡逻启动档案校验通过，可生成启动脚本"
       : "✓ 航线预览通过，可保存档案";
@@ -405,7 +481,9 @@ function renderPreview(r) {
   const sw = d && d.switches ? d.switches : null;
   const mi = (d && d.mode) || null;
   const dashSec = !mi || (mi.sections || []).includes("dash");
-  $("#pv-sw").innerHTML = !sw ? "" : !isGate ? "" : !dashSec ? [
+  $("#pv-sw").innerHTML = r.window_live
+    ? `<span class="sw ${r.window_live === "drive" ? "danger" : "okk"}">窗户 ${esc(r.window_live)} · ${r.window_live === "drive" ? "实飞" : "仅联调"}</span>`
+    : !sw ? "" : !isGate ? "" : !dashSec ? [
     `<span class="sw okk">${esc(mi.label)}：不冲刺</span>`,
     mi.support && mi.support[0] === "experimental" ? `<span class="sw warnn">目标 + 模式：实验性</span>` : "",
     `<span class="sw ${sw.GATE_ALLOW_SIM_DRIVE ? "danger" : "okk"}">${sw.GATE_ALLOW_SIM_DRIVE ? "SIM 识别可驱动！" : "SIM 识别拦截"}</span>`,
@@ -486,7 +564,7 @@ function dockEnvRows(d, row) {
     row("停靠", `目标前 ${fx(k.d)} m${k.d_auto ? "（自动）" : ""} · ${k.follow ? "跟随红点" : "悬停"} ${fx(k.hold, 0)} s`),
     k.follow ? row("跟随限制", `指令 ≤ ${fx(k.follow_v, 2)} m/s · 丢失即定点，${fx(k.follow_loss_s, 1)} s 后退出`) : "",
     fitTxt ? row("停靠点", esc(fitTxt)) : "",
-    k.z_scan ? row("上下扫描", `高度 ${fx(k.z_scan[0])} → ${fx(k.z_scan[1])} m · 视角跨度 ` +
+    d.mode?.target === "window" ? row("自动抵近指令上限", "0.30 m/s · 8°/s") : k.z_scan ? row("上下扫描", `高度 ${fx(k.z_scan[0])} → ${fx(k.z_scan[1])} m · 视角跨度 ` +
         (k.span_deg < k.span_min ? `<b class="warn">${fx(k.span_deg, 1)}°</b>（要 ≥ ${fx(k.span_min, 0)}°）`
                                  : `${fx(k.span_deg, 1)}°（要 ≥ ${fx(k.span_min, 0)}°）`))
              : row("上下扫描", "不扫（没有法向时按视线停靠）"),
@@ -536,7 +614,7 @@ let _lastPatrolFlag = null;
 function setSaveEnabled(en) {
   const patrol = !!patrolEditor?.enabled();
   const canSave = en && $("#cfg-armed").hidden;
-  const canLaunch = canSave && (!patrol || LAST_PV?.launcher_ok);
+  const canLaunch = canSave && LAST_PV?.launcher_ok !== false && (!patrol || LAST_PV?.launcher_ok);
   if (_lastPatrolFlag !== patrol) {
     _lastPatrolFlag = patrol;
     $("#sv-cmds").replaceChildren();
@@ -544,6 +622,12 @@ function setSaveEnabled(en) {
     if (patrol) $("#sv-more").open = true;
   }
   $("#pv-flight").hidden = false;
+  const suffix = SCHEMA && formTarget() === "window" ? windowLive : "";
+  if ($("#sv-temp").launchMode !== suffix) {
+    $("#sv-temp").launchMode = suffix;
+    $("#sv-temp").textContent = suffix ? `生成窗户 ${suffix} 脚本（不存档案）` : "生成启动脚本（不存档案）";
+    $("#sv-go").textContent = suffix ? `保存并生成窗户 ${suffix} 脚本` : "保存并生成启动脚本";
+  }
   $("#sv-btn").disabled = !canSave;
   $("#sv-go").disabled = $("#sv-temp").disabled = !canLaunch;
 }
@@ -554,6 +638,21 @@ function dangerOk(sets, verb) {
   if (/GATE_CONFIRM_DASH\s*=\s*(False|false|0)\b/.test(sets)) danger.push("冲刺前不再等 G 确认");
   return !danger.length || confirm("这次配置包含危险开关：\n\n· " + danger.join("\n· ") + "\n\n确定" + verb + "？");
 }
+function launcherCommands(launcher) {
+  const win = launcher.target === "window";
+  const ip = store("fm_uav_ip") || "192.168.2.20";
+  const host = /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) ? ip : "192.168.2.20";
+  const tunnel = win ? " -L 5568:127.0.0.1:5568" : "";
+  const ground = win ? "--window-stage /path/inspection.py" : `--drone ${host}`;
+  const live = launcher.window_live;
+  return cmdRow("终端 1 · 普通 SSH。已有相同转发时复用原终端，不要重复连接",
+      `ssh -o ExitOnForwardFailure=yes -L 8080:127.0.0.1:8080${tunnel} visbot@${host}`) +
+    cmdRow("终端 2 · 笔记本检测窗口，需要同版代码" + (win ? "，替换插件路径并与 SSH 使用同一网络环境" : "，模式 2 允许实机使用结果"),
+      `python gcs_gate.py --target ${launcher.target} --mode 2 ${ground}`) +
+    cmdRow(`回终端 1 · 核对机况、${sourceLabel(launcher.localization)} 和检测画面，前台运行` +
+      (live === "check" ? "（check 联调，不起飞）" : live === "drive" ? "（drive 实飞，FLY 确认后预检起飞）" : "（可解锁起飞）"),
+      launcher.command);
+}
 // 只生成启动脚本, 不存档案 (配置进飞机上的临时文件, 每次覆盖)
 async function genTemp() {
   if ($("#sv-temp").disabled) return;
@@ -562,12 +661,13 @@ async function genTemp() {
   setSaveEnabled(false);
   const msg = $("#sv-msg");
   msg.className = "small muted"; msg.textContent = "生成中（飞机上会再跑一次完整校验）…";
-  const st = formState();
+  const st = formState(), sent = pvSeq;
   let r;
   try {
     r = await getJSON("/api/launcher_temp", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({knobs: st.knobs, sets, base: st.base ? refLabel(st) : ""})});
+      body: JSON.stringify({...launchOptions(), knobs: st.knobs, sets, base: st.base ? refLabel(st) : ""})});
   } catch (e) { r = {ok: false, error: "连不上飞机（flight_monitor.py 是旧版？要和这个网页一起更新）"}; }
+  if (sent !== pvSeq) { staleSave(msg); return; }
   setSaveEnabled(lastPreviewOk && $("#cfg-armed").hidden);
   if (!r.ok) {
     msg.className = "small bad";
@@ -576,13 +676,18 @@ async function genTemp() {
   }
   msg.className = "small ok";
   msg.textContent = `✓ 仅生成脚本，未启动飞行 ${r.launcher.command}（临时配置「${refLabel(st)}」，没有存为档案）`;
-  $("#sv-cmds").innerHTML = cmdRow("起飞：笔记本新开普通 SSH 窗口（tmux / VSCode 终端会被拒绝），登录飞机后直接运行",
-                                   r.launcher.command);
+  $("#sv-cmds").innerHTML = launcherCommands(r.launcher);
+  pollLauncher(true).then(renderLauncher);
+}
+function staleSave(msg) {
+  msg.className = "small warn";
+  msg.textContent = "提交后表单已变化，磁盘可能保留之前的配置。请重新核对。";
+  $("#sv-cmds").replaceChildren();
   pollLauncher(true).then(renderLauncher);
 }
 async function save(withLauncher) {
   if ($(withLauncher ? "#sv-go" : "#sv-btn").disabled) return;
-  const name = $("#sv-name").value.trim();
+  const name = $("#sv-name").value.trim(), sent = pvSeq;
   const knobs = readKnobs();
   const sets = $("#cfg-sets").value;
   if (!dangerOk(sets, "保存")) return;
@@ -592,9 +697,10 @@ async function save(withLauncher) {
   let r;
   try {
     r = await getJSON("/api/save", {method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({name, knobs, sets, overwrite: $("#sv-over").checked,
+      body: JSON.stringify({...launchOptions(), name, knobs, sets, overwrite: $("#sv-over").checked,
                             launcher: !!withLauncher})});
   } catch (e) { r = {ok: false, error: "连不上飞机"}; }
+  if (sent !== pvSeq) { staleSave(msg); return; }
   setSaveEnabled(lastPreviewOk);
   if (!r.ok) {
     msg.className = "small bad";
@@ -604,11 +710,9 @@ async function save(withLauncher) {
   msg.className = "small ok";
   msg.textContent = "✓ 已保存 " + r.path + (r.launcher ? "，已生成脚本，未启动飞行 " + r.launcher.command : "");
   $("#sv-cmds").innerHTML = r.launcher
-    ? cmdRow("起飞：笔记本新开普通 SSH 窗口（tmux / VSCode 终端会被拒绝），登录飞机后直接运行", r.launcher.command)
-    : r.patrol_enabled ? cmdRow("终端预览（dry-run）", r.dry_run_command) +
-      (r.patrol_check_command ? cmdRow("启动档案静态检查（dry-run）", r.patrol_check_command) : "")
-    : cmdRow("1. 静态核对（dry-run）", r.dry_run_command) +
-      cmdRow("2. 起飞 —— 必须在笔记本新开的普通 SSH 窗口里（tmux / VSCode 终端会被拒绝）", r.command);
+    ? launcherCommands(r.launcher)
+    : cmdRow("终端预览（dry-run）", r.dry_run_command) +
+      (r.patrol_check_command ? cmdRow("启动档案静态检查（dry-run）", r.patrol_check_command) : "");
   if (r.launcher) pollLauncher(true);
   baseName = name; baseKnobs = knobs; baseSets = sets; markChanged(); refreshSites();
   const st = formState();
@@ -666,23 +770,30 @@ function renderLauncher() {
     : "尚未通过生成时配置核对。";
   box.className = "ln " + cls;
   box.innerHTML = `<div>当前 <code>${esc(LN.command)}</code> → ${LN.temp ? "<b>临时配置</b>（没有存为档案）"
-      : "档案 <b>" + esc(LN.site) + "</b>"}${LN.patrol_live ? " · 红点搜索巡逻" : ""}，${fa(age)}前生成
+      : "档案 <b>" + esc(LN.site) + "</b>"} · ${sourceLabel(LN.localization)} · ${esc(LN.target)} ${esc(LN.window_live)}${LN.patrol_live ? " · 红点搜索巡逻" : ""}，${fa(age)}前生成
     （${new Date(LN.gen_ts * 1000).toLocaleTimeString()}）</div>
     <div>${matchNote}</div>
     <div><b class="st ${cls}">${esc(st)}</b></div>
     <div class="row"><button class="btn sm" id="ln-regen">${LN.temp ? "按这份临时配置重新生成" : "按这个档案重新生成"}</button>
       <button class="btn sm" data-copy="${esc(LN.command)}">复制命令</button></div>`;
+  const same = checked && lnDigest && lnDigest === formDigest;
+  $("#ln-regen").disabled = !same || !$("#cfg-armed").hidden;
+  box.querySelector("[data-copy]").disabled = !same || cls !== "ok";
   $("#ln-regen").onclick = regenLauncher;
 }
 async function regenLauncher() {
   if (!LN || !LN.site) return;
+  if (!LAST_PV?.ok || $("#ln-regen").disabled) return;
+  const sent = pvSeq;
   const b = $("#ln-regen"); b.disabled = true; b.textContent = "校验中…";
   let r;
   try {
     r = await getJSON("/api/launcher", {method: "POST", headers: {"Content-Type": "application/json"},
-                                        body: JSON.stringify({name: LN.site, temp: !!LN.temp})});
+                                        body: JSON.stringify({...launchOptions(), name: LN.site, temp: !!LN.temp, config_digest: LAST_PV.config_digest})});
   } catch (e) { r = {ok: false, error: "连不上飞机"}; }
+  if (sent !== pvSeq) { staleSave($("#sv-msg")); return; }
   if (!r.ok) alert("没有生成：" + (r.error || "") + ((r.errors && r.errors.length) ? "\n" + r.errors.join("\n") : ""));
+  else $("#sv-cmds").innerHTML = launcherCommands(r.launcher);
   await pollLauncher(true);
   renderLauncher();
 }

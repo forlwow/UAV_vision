@@ -36,8 +36,8 @@ BASE_DRIFT_LIM       = 0.60    # m，起飞阶段水平硬限 (descend +0.2, aut
 
 class LaserRecovery:
     """断流后复核与回高的固定保护值。档案和 --set 不允许放宽。"""
-    VINS_AGE_S = .25      # s，里程计消息年龄和相邻帧间隔上限
-    VINS_ERROR_M = .10    # m，激光净空增量和 VINS Z 增量最大差
+    VISUAL_AGE_S = .25      # s，里程计消息年龄和相邻帧间隔上限
+    VISUAL_ERROR_M = .10    # m，激光净空增量和视觉 Z 增量最大差
     DRIFT_MAX_M = .60     # m，激光与局部 Z 增量最大差，含 0.5 m 漂移的测量余量
     VZ_MAX = .15          # m/s，同时受档案定高限速约束
     ACCEL = .30           # m/s²
@@ -314,7 +314,7 @@ MONITOR_HZ           = 20
 LOG_HZ               = 10
 TIMING_LOG_HZ        = 10
 EKF_LOG_HZ           = 5
-VINS_LOG_HZ          = 30      # Hz，vins_raw.csv 轮询 (按 stamp 去重, 高于 VINS 频率即可)
+VINS_LOG_HZ          = 30      # Hz，原始视觉日志轮询，按采集时间去重，保留旧参数名
 PHASE_LOOP_HZ        = 10      # takeoff 等简单阶段
 LOG_ROOT             = "~/uav_logs"
 THROTTLE_S           = 2.0

@@ -15,6 +15,7 @@ gcs_gate.py — 地面站 格子环 + 红点 检测 (配飞机 vision_bridge _mo
          python gcs_gate.py --mode 1 --record rec/    (存上行原图)
          python gcs_gate.py --mode 1 --replay rec/    (仅离线回放)
          python gcs_gate.py --mode 1 --target ring    (格子环模式)
+         python gcs_gate.py --mode 2 --target window --window-stage inspection.py  (SSH 本地转发 5568)
          python gcs_gate.py --mode 1 --target window --dry-run --window-stage inspection.py
              --manifest clip.json --output trial01 [--params window.json]   (只读本机双目)
   老参数在 gate 版不起作用的 (传了只打一行提示, 不报错):
@@ -667,7 +668,7 @@ def _dpi_aware():
 # main
 # =============================================================================
 def parse_args(argv=None):
-    ap = argparse.ArgumentParser(description="地面站检测 (飞机 vision_bridge _mode:=gate_gcs): 格子环+红点 (--target ring) / 红点 (--target reddot)")
+    ap = argparse.ArgumentParser(allow_abbrev=False, description="地面站检测 (飞机 vision_bridge _mode:=gate_gcs): 格子环+红点 (--target ring) / 红点 (--target reddot)")
     # ---- 和 gcs_aruco_det2 相同的参数 ----
     ap.add_argument("--drone", help="飞机 IP (默认 192.168.2.20，回放时忽略)")
     ap.add_argument("--mode", type=int, required=True, choices=[0, 1, 2],
@@ -691,8 +692,8 @@ def parse_args(argv=None):
     ap.add_argument("--calib", default=os.path.join(HERE, "stereo_calib.yaml"))
     ap.add_argument("--params", help="检测配置或独立窗户联调档案 JSON")
     ap.add_argument("--target", default="reddot", choices=registry.kinds(registry.DETECTORS)
-                    + registry.kinds(registry.OFFLINE_RUNNERS), help="目标类型，window 只允许离线联调")
-    offline = ap.add_argument_group("独立窗户联调（不连接飞机）")
+                    + registry.kinds(registry.OFFLINE_RUNNERS), help="窗户用 mode 1 离线回放或 mode 2 实时检测，需显式指定插件")
+    offline = ap.add_argument_group("窗户检测与离线联调")
     offline.add_argument("--dry-run", action="store_true", help="仅限本机校正双目清单")
     offline.add_argument("--window-stage", help="本地可信的巡检组 inspection.py")
     offline.add_argument("--manifest", help="含相机、双目文件及位姿的 clip.json")
@@ -708,13 +709,22 @@ def parse_args(argv=None):
                     help="画面底部叠加「第二意见」信息条 (需 advice_overlay.py + 建议 JSON); 默认关")
     ap.add_argument("--advice-file", default=None,
                     help="建议 JSON 路径 (指定时自动启用 --advice; 默认 $TMPDIR/cpmv_advice.json; 也可用 CPMV_ADVICE)")
-    args = ap.parse_args(argv)
+    raw = sys.argv[1:] if argv is None else list(argv)
+    args = ap.parse_args(raw)
+    for name in ("--mode", "--target", "--window-stage"):
+        if sum(arg.split("=", 1)[0] == name for arg in raw) > 1:
+            ap.error(name + " 不能重复指定")
     if args.target in registry.OFFLINE_RUNNERS:
-        if not (args.dry_run and args.mode == 1 and args.window_stage and args.manifest and args.output):
-            ap.error("窗户仅支持 --mode 1 --dry-run --window-stage 文件 --manifest 清单 --output 新目录")
+        if args.mode == 2:
+            if (not args.window_stage or args.dry_run or args.manifest is not None or args.output is not None
+                    or args.params is not None or args.scale != .5
+                    or args.calib != os.path.join(HERE, "stereo_calib.yaml")):
+                ap.error("实时窗户须 --mode 2 --window-stage inspection.py，禁止混用离线档案或覆盖标定")
+        elif not (args.dry_run and args.mode == 1 and args.window_stage and args.manifest and args.output):
+            ap.error("本机窗户回放须 --mode 1 --dry-run --window-stage 文件 --manifest 清单 --output 新目录")
         if (args.replay or args.drone or args.record or args.probe or args.headless or args.show_mask
                 or args.advice or args.advice_file):
-            ap.error("窗户使用本机清单和第一人称选窗，请移除其他视频源、设备或无窗口选项")
+            ap.error("窗户使用第一人称点选，移除 --drone、其他视频源及无窗口选项。实时模式由 SSH 转发 5568")
     else:
         if args.dry_run or any(x is not None for x in (args.window_stage, args.manifest, args.output)):
             ap.error("离线窗户选项须指定 --target window")
@@ -726,6 +736,10 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     if args.target in registry.OFFLINE_RUNNERS:
+        if args.mode == 2:
+            from window_live import ground
+            print("实时窗户经 SSH 转发至本机 5568，最终授权在任务 SSH 终端。")
+            return ground(args.window_stage)
         return registry.load(registry.OFFLINE_RUNNERS, args.target)(args)
     require_msgpack("必须安装 msgpack: pip install msgpack")
     if zmq is None and not args.replay:

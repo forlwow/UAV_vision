@@ -70,6 +70,7 @@ def safety_monitor():
     deb_tilt_dash = Debounce(C.GATE_DASH_TILT_CONFIRM_S)
     warned = {}
     patrol = live_route(F.site_report)
+    provider = F.tele.localization
 
     while not rospy.is_shutdown() and not F.abort_flag.is_set():
         state, pose, pose_time, vel, batt, _, _, zf = F.tele.snap()
@@ -136,31 +137,33 @@ def safety_monitor():
                     warned[nm] = False
 
         # ---------- LAND ----------
-        if ((patrol is not None or F.window) and state is not None and state.armed
-                and F.phase_ref[0] in ("arm", "takeoff", "gate")):
+        if (state is not None and state.armed
+                and ((provider.strict and F.phase_ref[0] in ("arm", "takeoff", "gate", "descend"))
+                     or ((patrol is not None or F.window) and F.phase_ref[0] in ("arm", "takeoff", "gate")))):
             est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
-            if F.micovio and F.micovio.fault:
-                request_land(F.micovio.fault)
             if est is None or est.reset_count != F.site_report["patrol_reset_count"]:
-                handed_off = bool((F.site_report or {}).get("patrol_handed_off"))
-                reason = "定位失效或局部坐标重置（巡逻移交后）" if handed_off else "巡逻定位失效或局部坐标重置"
-                request_land("窗户定位失效或坐标重置" if F.window else reason)
+                if provider.strict:
+                    reason = F.tele.localization_status(now)["reason"] or "局部坐标重置"
+                    request_land(provider.label + " 定位失效：" + reason, direct=True)
+                else:
+                    handed_off = bool((F.site_report or {}).get("patrol_handed_off"))
+                    reason = "定位失效或局部坐标重置（巡逻移交后）" if handed_off else "巡逻定位失效或局部坐标重置"
+                    request_land("窗户定位失效或坐标重置" if F.window else reason)
         if pose_time is not None:
             age = (now - pose_time).to_sec()
             if age > C.POSE_STALE_SEC:
                 request_land(f"VIO stale {age:.2f}s")
 
         # 视觉源断供 (见 VISION_LOST_LAND_S 注释)
-        # 上面那条看的是 EKF2 的输出, VINS 死了它也不会 stale;
-        # 这条看的是 VINS 自己还发不发 odometry —— 这才是"视觉真的没了"。
+        # 视觉源断供后 EKF2 仍可继续输出，只能用原始观测的接收时间。
         # 已解锁才判: 没解锁时视觉没起来无所谓, preflight 已经报过。
         if C.VISION_LOST_ENABLE and state is not None and state.armed:
-            _, odom_time = F.tele.snap_vins()
+            _, odom_time = F.tele.snap_visual()
             if odom_time is not None:
                 odom_age = (now - odom_time).to_sec()
                 if odom_age > C.VISION_LOST_LAND_S:
                     request_land(
-                        f"视觉断供 {odom_age:.2f}s ({'MicoVIO' if F.micovio else 'VINS'} 已停止更新) — "
+                        f"视觉断供 {odom_age:.2f}s ({provider.label} 已停止更新) — "
                         f"无外部位置观测, 位置环会追惯性漂移, 主动缓降")
 
         jump = F.tele.take_jump_max()
@@ -210,7 +213,7 @@ def safety_monitor():
                 _t["tilt"] = _f(tilt_deg_from_quat(pose.pose.orientation))
             if pose_time is not None:
                 _t["pose_age"] = _f((now - pose_time).to_sec())
-            _, _ot = F.tele.snap_vins()
+            _, _ot = F.tele.snap_visual()
             if _ot is not None:
                 _t["odom_age"] = _f((now - _ot).to_sec())
             if vel is not None:

@@ -45,9 +45,10 @@ uav_source_ros() {
     do
         if [ -f "$f" ]; then
             # shellcheck disable=SC1090
-            source "$f"
+            source "$f" || return 1
         fi
     done
+    return 0
 }
 
 # 生成窗口内执行用的 ROS 加载命令串
@@ -191,17 +192,17 @@ uav_launch_window() {
     fi
 
     if tmux has-session -t "$UAV_SESSION" 2>/dev/null; then
-        tmux new-window -d -t "$UAV_SESSION" -n "$win" -c "$workdir" "$shell_cmd"
+        tmux new-window -d -t "$UAV_SESSION" -n "$win" -c "$workdir" "$shell_cmd" || return 1
     else
-        tmux new-session -d -s "$UAV_SESSION" -n "$win" -c "$workdir" "$shell_cmd"
+        tmux new-session -d -s "$UAV_SESSION" -n "$win" -c "$workdir" "$shell_cmd" || return 1
     fi
 
     # 逐条发送干净命令，保留简洁命令历史便于 Ctrl+C 后 ↑ 回车重启
     local cmd
     for cmd in "$@"; do
         if [ -n "$cmd" ]; then
-            tmux send-keys -t "${UAV_SESSION}:${win}" -l "$cmd"
-            tmux send-keys -t "${UAV_SESSION}:${win}" C-m
+            tmux send-keys -t "${UAV_SESSION}:${win}" -l "$cmd" || return 1
+            tmux send-keys -t "${UAV_SESSION}:${win}" C-m || return 1
         fi
     done
     echo "[uav] 已启动窗口 '${win}'（session: ${UAV_SESSION}）"
@@ -227,7 +228,7 @@ uav_wait_ros_master() {
         sleep 1
         i=$((i + 1))
     done
-    echo " 超时 (${timeout}s)，继续执行"
+    echo " 超时 (${timeout}s)"
     return 1
 }
 # 互斥执行两种定位入口，避免两个 SSH 终端同时切换。

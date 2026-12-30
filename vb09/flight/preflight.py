@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-vb09/flight/preflight.py —— 起飞前检查 (MAVROS / 位姿 / VINS / 视觉 / 静止漂移 / PX4 参数) + 参数摘要 + 地面预规划
+vb09/flight/preflight.py —— 起飞前检查 (MAVROS / 位姿 / 外部定位 / 视觉 / 静止漂移 / PX4 参数) + 参数摘要 + 地面预规划
 ===============================================================================
 2026-10-30 从 stage12_gate.py 原样搬来 (第 4.2 步, tools/dev/split_stage12.py 生成);
 共享状态改成 F.名字 (vb09/flight/ctx.py 的 FlightContext 单例), 参数是 C.名字。
@@ -40,7 +40,7 @@ def print_config_summary():
     route = live_route(F.site_report)
     if F.window:
         L("[窗户] %s / %s / 起飞 %.2f m / 停靠 %.2f m / 保持 %.0f s"
-          % (F.site_report["window_live"], "MicoVIO" if F.micovio else "VINS", C.TAKEOFF_HEIGHT,
+          % (F.site_report["window_live"], F.tele.localization.label, C.TAKEOFF_HEIGHT,
              C.GATE_DOCK_D, C.GATE_DOCK_HOLD_S))
         L("自动位置指令限速 0.30 m/s，转向 8°/s，按 M 或空格回到手动")
         return
@@ -354,6 +354,7 @@ def _gate_input(patrol):
 
 def preflight(param_get, set_mode, param_pull=None):
     patrol = live_route(F.site_report)
+    provider = F.tele.localization
     rospy.loginfo("=" * 64)
     rospy.loginfo("起飞前检查（飞机尚未解锁）")
     rospy.loginfo("=" * 64)
@@ -373,8 +374,8 @@ def preflight(param_get, set_mode, param_pull=None):
     if state.armed:
         rospy.logerr("    PX4 报告飞机已解锁。请先确认飞机已落地并上锁。")
         return False
-    if F.window and state.mode != "MANUAL":
-        rospy.logerr("窗户联调要求起始 MANUAL，禁止自动切回")
+    if (F.window or provider.strict) and state.mode != "MANUAL":
+        rospy.logerr("当前定位源或窗户联调要求起始 MANUAL，禁止自动切回")
         return False
     F.start_mode[0] = state.mode
     # 开局就是 OFFBOARD / AUTO.LAND = 上一次运行没正常收尾 (被强杀/断电/崩溃) 留下的,
@@ -427,34 +428,31 @@ def preflight(param_get, set_mode, param_pull=None):
     while rospy.Time.now() < t_end and F.tele.pose is None:
         rospy.sleep(0.1)
     if F.tele.pose is None:
-        rospy.logerr("    未收到 PX4 局部位姿。请检查 VINS 与 MAVROS 的定位数据。")
+        rospy.logerr("    未收到 PX4 局部位姿。请检查外部视觉与 MAVROS 的定位数据。")
         return False
     rospy.loginfo("    已收到 PX4 局部位姿。")
 
-    source = "MicoVIO / UART2" if F.micovio else "VINS"
-    rospy.loginfo("[3/6] 检查原始视觉 " + source)
-    if F.micovio:
-        from vb09.flight.micovio import check_source
-        try:
-            check_source()
-        except Exception as exc:
-            rospy.logerr("MicoVIO 单源或融合预检未通过 " + str(exc))
+    rospy.loginfo("[3/6] 检查原始视觉 " + provider.label)
+    if provider.strict:
+        state, landed = F.tele.fcu_status()
+        if state is None or state.armed or state.mode != "MANUAL" or landed != 1:
+            rospy.logerr("外部视觉预检要求新鲜的 MANUAL、未解锁、已落地状态")
             return False
+    try:
+        provider.check_source()
+    except Exception as exc:
+        rospy.logerr(provider.label + " 单源或融合预检未通过 " + str(exc))
+        return False
     t_end = rospy.Time.now() + rospy.Duration(3.0)
-    while rospy.Time.now() < t_end and F.tele.vins_odom is None:
+    while rospy.Time.now() < t_end and F.tele.snap_visual()[0] is None and not provider.fault:
         rospy.sleep(0.1)
-    if F.tele.vins_odom is None:
-        if F.window:
-            rospy.logerr(F.micovio.reason if F.micovio else "未收到 VINS 原始里程计")
+    if provider.fault or F.tele.snap_visual()[0] is None:
+        if F.window or patrol is not None or provider.strict or provider.fault:
+            rospy.logerr(provider.fault or provider.reason)
             return False
-        if patrol is not None:
-            rospy.logerr("    未收到 VINS 里程计。巡逻预检需要持续更新的定位数据。")
-            rospy.logerr("    检查: rostopic list | grep vins")
-            return False
-        rospy.logwarn("    未收到 VINS 原始里程计。此次诊断日志将缺少 VINS 原始数据。")
-        rospy.logwarn("    检查: rostopic list | grep vins")
+        rospy.logwarn(provider.reason + "。此次诊断日志将缺少原始数据。")
     else:
-        rospy.loginfo("    已收到原始视觉 " + source)
+        rospy.loginfo("    已收到原始视觉 " + provider.label)
 
     # 先确定 origin —— 目标 z 门限需要 INITIAL_Z
     p0 = F.tele.pose.pose.position
@@ -579,19 +577,18 @@ def preflight(param_get, set_mode, param_pull=None):
             return False
 
     # origin 重取一次 (静态检查期间可能微动)
-    if F.window:
+    if F.window or provider.strict:
         state, landed = F.tele.fcu_status()
-    if F.window and (not F.window.fresh(rospy.Time.now().to_sec()) or state is None or landed != 1
-                     or state.armed or state.mode != "MANUAL"
-                     or (F.micovio and F.micovio.fault)):
-        rospy.logerr("窗户实时链路或机况变化 " + (F.micovio.fault if F.micovio else ""))
-        return False
-    if patrol is not None or F.window:
+        if (state is None or landed != 1 or state.armed or state.mode != "MANUAL" or provider.fault
+                or (F.window and not F.window.fresh(rospy.Time.now().to_sec()))):
+            rospy.logerr("预检结束时机况、定位或窗户链路变化 " + provider.fault)
+            return False
+    if patrol is not None or F.window or provider.strict:
         now = rospy.Time.now()
         est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
         if est is None:
             issues = F.tele.diagnose_estimate(now, C.VISION_LOST_LAND_S)
-            detail = "；".join(issues) if issues else "请检查 /mavros/local_position、/mavros/estimator_status 与 VINS"
+            detail = "；".join(issues) if issues else "请检查 /mavros/local_position、/mavros/estimator_status 与原始视觉"
             rospy.logerr(f"    预检未通过：定位估计不可用（{detail}）")
             return False
         F.INITIAL_X, F.INITIAL_Y, F.INITIAL_Z = est.position
