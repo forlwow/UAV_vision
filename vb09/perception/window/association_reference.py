@@ -1,6 +1,9 @@
 """单窗关联参考。点选、投影、暂存和复核共享同一份曝光位姿与角点。"""
+from functools import partial
+
 import numpy as np
 
+from .association_edges import check_boundary
 from .guidance_boxes import _box, _contains, _iou, _pane_quad
 
 
@@ -76,7 +79,9 @@ class PaneReference:
                 edges = np.multiply(pane["edge_confidence"], pane["edge_polarity"])
             if pane.get("edge_recovered"):
                 out["edge_recovered"] = True
-        self._pending = previous, pane.get("followed_edges", False), edges, pane.get("inner_margin")
+        recovered = any(pane.get(k) for k in ("temporary_seed", "hint_remeasured", "boundary_restored", "native_retry"))
+        self._pending = (previous, pane.get("search_seed", False), edges, pane.get("inner_margin"),
+                         pane.get("temporary_seed", False), recovered)
         self._stereo_only = out["via"] == "stereo"
         if self._stereo_only:
             out["stereo_only"] = True
@@ -87,8 +92,9 @@ class PaneReference:
             out["partial_review"] = True
         if pane.get("background_cut"):
             out["background_cut"] = True
-        if pane.get("temporary_seed"):
-            out["temporary_seed"] = True
+        for name in ("temporary_seed", "hint_remeasured", "boundary_restored", "native_retry"):
+            if pane.get(name):
+                out[name] = True
         if "disputed_index" in pane:
             out["disputed_index"] = pane["disputed_index"]
         if "keyframe_age_s" in pane:
@@ -114,13 +120,19 @@ class PaneReference:
         """在写入深度和三维锚点前，复核本拍暂存的二维跟踪参考。"""
         if self._pending is None or self.stamp != stamp:
             return False
-        (previous, followed, edges, margin), self._pending = self._pending, None
-        self._hint = None
+        (previous, search_seed, edges, margin, temporary, recovered), self._pending = self._pending, None
+        # 复搜本身不能制造下一次复搜的依据，原种子仅保留到原来的截止时刻。
+        if not temporary or self._hint is None or stamp-self._hint[0] > .40+1.e-9:
+            self._hint = None
         if limited:
             # 弱票只允许保留本次复测的短时图，不能凭它建立或续期原窗参考。
             self.seed, self.seed_z, self.seed_age = previous[6:9]
             self.update_depth = False
-        if fit_reason in ("fit", "collect"):
+        # 已有同框实测、四边双目同极性的完整拟合可保留当拍图。受限时仍不能
+        # 改写身份、极性、射线和深度，单纯积累或新来源补测也不能替换原图。
+        keep_image = not (recovered and limited) or (temporary and fit_reason == "fit")
+        if fit_reason in ("fit", "collect") and keep_image:
+            self._hint = None
             # 初始化候选所关联的图像已经替换。只有经深度复核的换边可保留其内沿位置。
             self._boundary_candidates.clear()
             if self.update_depth and not self._stereo_only:
@@ -137,9 +149,14 @@ class PaneReference:
             return True
         # 同一圈边短暂测距/投影不一致时，只保留光流搜索种子。它不含
         # 深度、位姿和三维锚。下次搜索仍由最后可信观测投影，时限也从该拍算。
-        if (followed and self.update_depth and not self._stereo_only
-                and fit_reason in ("disparity_conflict", "current_view_conflict")):
+        if (search_seed and not self._stereo_only and not recovered
+                and (fit_reason == "stereo_bias" or self.update_depth and fit_reason in
+                     ("disparity_conflict", "current_view_conflict"))):
             self._hint = stamp, self.outline_image, np.float32(self.quad)
+        elif (temporary and self._hint is not None and self.update_depth
+              and fit_reason in ("disparity_conflict", "current_view_conflict")):
+            # 当前独立框和同极性四边都已实测。允许换光流起点，不能重置首次复搜的时刻。
+            self._hint = self._hint[0], self.outline_image, np.float32(self.quad)
         # 角点冲突不能改写可信图像、曝光位姿、点选参考及其计数。
         (self.box, self.quad, self.p, self.rot, self.stamp, self.outline_image,
          self.seed, self.seed_z, self.seed_age, self.misses, self.without_quad) = previous
@@ -148,6 +165,26 @@ class PaneReference:
         self.prev = self.flow_box = None
         self.update_depth = False
         return False
+
+    def boundary_check(self, sensors, cfg):
+        """只给投影重搜比较同框实体边。光流、弱票和被拒的深度都不能写入极性参考。"""
+        # 首次精解之后由原有世界锚与当前视角复核，不再以等深近似判断内外沿。
+        if (self.quad is None or self.world_quad is not None or len(self._edge_history) < 2 or self._identity_hits < 2
+                or self.seed_z is None or self.stamp is None):
+            return None
+        p, rot, origin = _pose(sensors)
+        t = sensors.get("t")
+        if origin != self.origin or t is None or not self.stamp < t:
+            return None
+        projected = self._project_points(self.quad, p, rot)
+        if projected is None:
+            return None
+        (s, a), (_, b) = self._edge_history[:2]
+        prior = np.where(a*b > 0., np.sign(a)*np.minimum(abs(a), abs(b)), 0.)
+        recent = (self.stamp == self._last_supported == s and self._edge_prior(t, cfg) is not None
+                  and self.without_quad <= 2 and self._guard(np.r_[projected.min(0), projected.max(0)],
+                                                             p, rot, strict=True))
+        return partial(check_boundary, projected=projected, prior=prior, cfg=cfg, recent=recent)
 
     def _edge_prior(self, t, cfg):
         """仅记录连续两次经几何复核、有检测支持的同格四边，按边分别保留极性。"""

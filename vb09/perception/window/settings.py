@@ -69,6 +69,9 @@ class WindowSettings:
     max_disp_residual_px: float = _param(WindowConfig.max_disp_residual_px, "双目匹配", "视差残差", "限制双目实测视差与拟合预测视差的差值。", "px", .01, 20.)
     max_fb_px: float = _param(WindowConfig.max_fb_px, "双目匹配", "往返误差", "从左图匹配到右图再回到左图时，允许的像素偏移。", "px", .01, 100.)
     max_y_px: float = _param(WindowConfig.max_y_px, "双目匹配", "垂直误差", "双目校正后，左右同名角点允许的行坐标差。", "px", .01, 100.)
+    corner_refit: str = _param("selected", "巡检组插件", "线段补角",
+                               "默认关闭全图自动改框，仅在选中格缺角时用投影检索实测框，补角须再经双目验证。插件原设置用于对照，可能改变点选边界。关闭时仍保留宿主双目找边。",
+                               choices={"selected": "仅选中格", "plugin": "插件原设置", "off": "关闭插件补角"})
 
     def __post_init__(self):
         for item in fields(self):

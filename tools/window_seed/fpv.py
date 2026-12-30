@@ -15,7 +15,7 @@ from vb09.perception.window.mission import WindowMission, _CONFLICTS, _VALID_FIT
 from vb09.perception.window.pane_lines import stereo_pane
 from vb09.perception.window.settings import WindowSettings
 from .inspection_worker import InspectionWorker, OperatorInterrupt
-from .track_hint import TrackHint
+from .track_hint import TrackHint, checked_hint
 from .trial_log import TrialLog
 
 
@@ -128,6 +128,10 @@ class WindowTrial:
                     waypoint_id="offline", sector_index=0)
         hint = self.hint.request(self.association, sensors) if self.hint else {}
         meta.update(hint)
+        # 建立三维锚点后走原有精锁复核，已不会使用兼容补角。原投影仍交给插件。
+        if ("projected_box" in hint and self.association.world_quad is not None
+                and isinstance(self.detector, InspectionWorker)):
+            meta["_skip_selected_refit"] = True
         result = self.detector.detect(left, meta)
         pairs = [(b, s) for b, s in zip(result["boxes"], result["scores"])
                  if min(b[2]-b[0], b[3]-b[1]) >= self.settings.min_box_px and s >= self.settings.conf]
@@ -141,9 +145,16 @@ class WindowTrial:
         if self.association is None:
             frame["panes"], frame["blocked_grids"] = _selection_panes(eligible)
         else:
+            if self.settings.corner_refit != "off" and result.get("hint_candidates"):
+                quad = checked_hint(hint, eligible, result["hint_candidates"])
+                frame["hint_eligible"] = quad is not None
+                if quad is not None:
+                    eligible["hint_quad"] = quad
+
             def local_pane(predicted):
-                return stereo_pane(left, right, self.camera, eligible, projected_box=predicted,
-                                   cfg=self.observer.fit.cfg)
+                cfg = self.observer.fit.cfg
+                return stereo_pane(left, right, self.camera, eligible, projected_box=predicted, cfg=cfg,
+                                   boundary_check=self.association.boundary_check(sensors, cfg))
 
             # K 后等待交接时允许在当前候选框内重测双目边，但仍不接受无框启动。
             guiding = self.mission.stage in ("APPROACH", "DOCKED")

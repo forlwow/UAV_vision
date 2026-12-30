@@ -66,11 +66,11 @@ def _corners(gray, rough, *, color=None):
     return q if np.linalg.norm(q-rough, axis=1).max() < 5. else None
 
 
-def _track(old, q, gray, guess, cfg, allow_retry=False):
+def _track(old, q, gray, guess, cfg, allow_retry=False, *, native=False):
     """重复窗棂在粗金字塔上易混叠。失败时单独用细尺度复测，不能拼接两次的投票。"""
     import cv2
     retry = None
-    for level, size in ((2, 25), (1, 17)):
+    for level, size in (((0, 25),) if native else ((2, 25), (1, 17))):
         opts = dict(winSize=(size, size), maxLevel=level, flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
         cur, ok, _ = cv2.calcOpticalFlowPyrLK(old, gray, q, guess.copy(), **opts)
         back, valid, _ = cv2.calcOpticalFlowPyrLK(gray, old, cur, q.copy(), **opts)
@@ -83,9 +83,10 @@ def _track(old, q, gray, guess, cfg, allow_retry=False):
         reliable = good & ((_patches(gray, cur, 19)*_patches(old, q, 19)).sum(1) > .68)
         if reliable.sum() < 3:
             continue
-        uv = _corners(gray, cur)
-        if uv is not None:
-            return uv
+        if not native:
+            uv = _corners(gray, cur)
+            if uv is not None:
+                return uv
         # 单角可能吸到同窗的另一条平行边。其余三角的位移只能重置搜索中心，
         # 仍须重新测得四条边并通过后续右目独立检查，不能填入预测角。
         if allow_retry:
@@ -96,14 +97,14 @@ def _track(old, q, gray, guess, cfg, allow_retry=False):
 
 
 def follow_pane(previous, gray, left, right, projected, camera, cfg, allow_retry=False, diagnostics=None,
-                edge_prior=None):
+                edge_prior=None, *, native=False):
     """需有上一帧实测角、当前四边、右目对应及一致性验证，不使用预测点充数。"""
     import cv2
     old, q = previous
     guess = np.float32(projected)
     try:
         _check_quad(guess, gray.shape, cfg.min_edge_px)
-        uv = _track(old, q, gray, guess, cfg, allow_retry)
+        uv = _track(old, q, gray, guess, cfg, allow_retry, native=native)
         if uv is None:
             return None
         _check_quad(uv, gray.shape, cfg.min_edge_px)

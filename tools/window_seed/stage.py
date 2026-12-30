@@ -48,14 +48,22 @@ def make_stage_reply(meta, items):
     if not isinstance(items, list) or len(items) > MAX_WINDOWS:
         raise ValueError("插件必须按单窗返回列表，至多 %d 项" % MAX_WINDOWS)
     w, h = meta["size"]
-    candidates = []
+    candidates, hints = [], []
     seen_ids = set()
-    for idx, item in enumerate(items):
+    for item in items:
         if not isinstance(item, dict):
             raise ValueError("每个候选须为字典")
         if meta.get("four_corners") and (
                 "bbox" in item or "mask" in item or np.shape(item.get("polygon")) != (4, 2)):
             raise ValueError("连续四角模式须返回单格窗的四点 polygon，缺角请略过该窗")
+        # 投影引导的补角没有独立身份。即使插件给了编号，也不进入巡逻、
+        # 点选、普通四角或编号续期。只有双目宿主会消费这组单独的提示。
+        if item.get("source") == "hint_box":
+            if meta.get("four_corners") and "projected_box" in meta:
+                hint = make_reply(meta, [item])["candidates"][0]
+                hints.append(dict(polygon=hint["polygon"], boundary=hint["boundary"]))
+            continue
+        idx = len(candidates)
         if "mask" in item or "polygon" in item:
             candidate = make_reply(meta, [item])["candidates"][0]
             candidate["idx"] = idx
@@ -81,7 +89,10 @@ def make_stage_reply(meta, items):
             seen_ids.add(track_id)
             candidate["track_id"] = track_id
         candidates.append(candidate)
-    return dict(meta=deepcopy(meta), candidates=candidates)
+    reply = dict(meta=deepcopy(meta), candidates=candidates)
+    if hints:
+        reply["hint_candidates"] = hints
+    return reply
 
 
 def _load(spec):

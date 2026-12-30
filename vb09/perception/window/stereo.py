@@ -275,8 +275,52 @@ def coarse_range_measurement(quad, right_quad, candidates, camera, cfg, slant, *
     return None
 
 
-def match_window(left, right, quad, cfg, camera, *, conflicts=None):
-    """返回 TL/TR/BR/BL 的水平视差。可用空集合接收 NCC 与光流明确冲突的角序号。"""
+def review_single_corner(gray, peer, quad, right_quad, ds, wide_flow, camera, cfg):
+    """宽条唯一离群时复测同一角。只保存旁证，不补角、不替换原始测量。"""
+    from .locate import estimate
+    q = np.asarray(quad, float)
+    right = np.asarray(right_quad, float)
+    d, lk = np.asarray(ds, float), np.asarray(wide_flow, float)
+    if (q.shape != (4, 2) or right.shape != q.shape or d.shape != (4,) or lk.shape != d.shape
+            or not all(np.isfinite(a).all() for a in (q, right, d, lk))):
+        return None
+    dx, dy = (q - right).T
+    # 要求另外三角的宽条、二维光流、右目交点全部相容。整条边错位不能拆开处理。
+    good = ((abs(d - lk) <= cfg.disparity_sigma_px) &
+            (abs(d - dx) <= min(.8, cfg.max_disp_residual_px)))
+    if good.sum() != 3 or np.min(dx) < cfg.min_disp_px or np.max(abs(dy)) > min(1., cfg.max_y_px):
+        return None
+    i = int(np.flatnonzero(~good)[0])
+    if (not cfg.max_disp_residual_px < abs(d[i] - lk[i]) <= 1.5 * cfg.max_disp_residual_px
+            or not .8 < abs(d[i] - dx[i]) <= 1.6
+            or abs(lk[i] - dx[i]) > min(.5, cfg.max_disp_residual_px)):
+        return None
+    sizes = np.linalg.norm(np.roll(q, -1, axis=0) - q, axis=1)
+    if min(sizes[::2]) < 40. or min(abs(q[:2, 1] - q[[3, 2], 1])) < 64.:
+        return None
+    try:
+        single = estimate(dict(quad=q, disp=d), camera, cfg)
+        if single["matches"] != 3 or i in single["inlier_indices"]:
+            return None
+        # 沿原竖边重新搜完整极线。只借用相对深度比，不使用拟合尺度选峰。
+        z = np.asarray(single["corners_rect_m"])[:, 2]
+        ry = min(8, max(2, int(min(sizes[1::2]) / 24)))
+        limit = min(gray.shape[1], math.ceil(2 * camera[2] * camera[5] / cfg.position_min_m) + 3)
+        j = 3 - i
+        narrow = _edge_disparity(gray, peer, q[i], q[j], z[i] / z[j], 5, ry, limit, cfg)
+        if (narrow is None or max(abs(narrow-lk[i]), abs(narrow-dx[i])) > cfg.disparity_sigma_px):
+            return None
+        trial = d.copy()
+        trial[i] = narrow
+        if estimate(dict(quad=q, disp=trial), camera, cfg)["matches"] != 4:
+            return None
+    except (ValueError, np.linalg.LinAlgError):
+        return None
+    return dict(corner=i, wide_px=float(d[i]), lk_px=float(lk[i]), peer_px=float(dx[i]), narrow_px=narrow)
+
+
+def match_window(left, right, quad, cfg, camera, *, conflicts=None, wide_flow=None):
+    """返回 TL/TR/BR/BL 视差。可另取冲突角序号及原四角均有宽条实测时的光流。"""
     import cv2
     q = np.ascontiguousarray(quad, dtype=np.float32)
     if q.shape != (4, 2) or not np.isfinite(q).all():
@@ -322,6 +366,9 @@ def match_window(left, right, quad, cfg, camera, *, conflicts=None):
         out.append(d)
     if agreed < 2:
         return [None] * 4
+    if wide_flow is not None and all(d is not None for d in out):
+        # 交点或 LK 补出的视差不能再由同一来源证明宽条误配。
+        wide_flow.extend(lk)
     # 仅在两角通过互检、仍凑不齐三个角时检查交点。已有或相互冲突的测量均不覆盖。
     radius = min(12, int(min(sizes) // 4))
     if sum(d is not None for d in out) < 3 and radius >= 5:

@@ -36,9 +36,24 @@ def _peer_conflict(views, stamps, disp, sensitivity, cfg):
     return False
 
 
-def _segment_review(views, stamps, expected, fit, corner, cfg):
+def _corner_rechecks(views, expected, corner, cfg):
+    """新拟合逐次核对同一曝光的窄条。分段有异议时保留原反证。"""
+    checked = np.zeros(len(views), dtype=bool)
+    for j, view in enumerate(views):
+        if view.corner_review is None or view.corner_review[0] != corner:
+            continue
+        narrow = view.corner_review[1]
+        if view.segment_disp is not None:
+            segment = view.segment_disp[corner]
+            if np.isfinite(segment) and abs(segment - narrow) > cfg.disparity_sigma_px:
+                continue
+        checked[j] = abs(narrow - expected[j, corner]) <= cfg.disparity_sigma_px
+    return checked
+
+
+def _segment_review(views, stamps, expected, fit, corner, cfg, excluded):
     """分段复测未参与拟合，要求有足够多当拍实测覆盖争议角及另一竖边。"""
-    independent = [i for i, v in enumerate(views) if v.segment_disp is not None]
+    independent = [i for i, v in enumerate(views) if not excluded[i] and v.segment_disp is not None]
     if len(independent) < cfg.min_hits:
         return None
     segments = np.array([views[i].segment_disp for i in independent])
@@ -90,14 +105,29 @@ def fit_evidence(views, fit, camera, cfg):
         rejected = np.array([np.nan if v.rejected_disp is None else v.rejected_disp[i] for v in views])
         delta = rejected - expected[:, i]
         measured = np.isfinite(rejected)
+        checked = _corner_rechecks(views, expected, i, cfg)
+        # 粗估将同一偏差分摊到四个角产生的深度变化，不将其直接加到估计值。
+        large = (abs(delta) > cfg.disparity_sigma_px) & (abs(delta) * sensitivity / 4. > cfg.max_center_sigma_m)
+        # 至少两次不同曝光独立复现同向的宽条误配。只抵消各自那一票，
+        # 不把窄条转成内点，也不让重叠的分段再次背书。
+        resolved = np.zeros(len(views), dtype=bool)
+        for direction in (delta < 0., delta > 0.):
+            confirmed = large & direction & checked
+            if confirmed.sum() >= 2:
+                resolved |= confirmed
+        if resolved.any():
+            # 也要从另一方向的分母剔除，避免误配稀释剩余的强反证。
+            measured &= ~resolved
+            large &= ~resolved
+            evidence["corner_review"] = dict(corner=int(i), stamps=stamps[resolved].tolist(),
+                                              remaining=int(large.sum()))
         # 若该角仍缺测，等反证退出原滚动历史。连续两次重新成为内点也可解除警告。
         for sign in (-1., 1.):
             offset = sign * delta
-            # 粗估将同一偏差分摊到四个角产生的深度变化，不将其直接加到估计值。
-            bad = (offset > cfg.disparity_sigma_px) & (offset * sensitivity / 4. > cfg.max_center_sigma_m)
+            bad = large & (offset > 0.)
             if (_coherent(stamps, bad, max(3, .75 * measured.sum()), cfg)
                     and np.median(offset[bad]) > 2. * cfg.disparity_sigma_px and not support[-2:, i].all()):
-                check = _segment_review(views, stamps, expected, fit, i, cfg)
+                check = _segment_review(views, stamps, expected, fit, i, cfg, resolved)
                 evidence.update(corner=int(i), disputed=int(bad.sum()),
                                 median_offset_px=float(np.median(delta[bad])), segment_offset_m=check)
                 if check is None or abs(check) > cfg.max_center_sigma_m:

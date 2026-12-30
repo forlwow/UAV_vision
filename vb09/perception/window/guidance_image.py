@@ -10,7 +10,7 @@ from .guidance_boxes import _iou
 from .edges import refine_corners
 from .edge_alignment import measure_segments, review_segments
 from .edge_review import review_crossbar
-from .stereo import coarse_range_measurement, match_window, remeasure_sides
+from .stereo import coarse_range_measurement, match_window, remeasure_sides, review_single_corner
 from .plugin import _match
 from .pane_rim import RimReview
 from .temporal import CornerHistory, _link
@@ -243,8 +243,10 @@ class GuidanceObserver:
                 else:
                     uv, stats = self.history.measure(left, np.asarray(quad, np.float32), obs["t"],
                                                      locked=locked, identified=True)
-                conflicts = set()
-                ds = match_window(left, right, uv, self.fit.cfg, self.camera, conflicts=conflicts)
+                conflicts, wide_flow = set(), []
+                corner_review = None
+                ds = match_window(left, right, uv, self.fit.cfg, self.camera, conflicts=conflicts,
+                                  wide_flow=wide_flow)
                 independent = None
                 if (quad is not None and not conflicts and disputed_index is None and stats["refined_edges"] >= 3
                         and (corner_source != "stereo_lines" or right_quad is not None)):
@@ -301,6 +303,12 @@ class GuidanceObserver:
                         detail["initial_disp"] = ds
                         ds = revised
                         independent = None  # 两种窄条算法采样区重叠，不能相互解除共偏反证。
+                    elif wide_flow and followed_edges and not (locked or docked_plugin or conflicts):
+                        check = review_single_corner(gray, other, uv, right_quad, ds, wide_flow,
+                                                     self.camera, self.fit.cfg)
+                        if check is not None:
+                            detail["corner_review"] = check
+                            corner_review = (check["corner"], check["narrow_px"])
                 else:
                     # 独立双目跟边已在上面核验，不用插件的错边修复替换它。
                     # 引导的局部世界系 Y 向上，与纯定位记录的 Z 向上不同。
@@ -330,6 +338,7 @@ class GuidanceObserver:
                 try:
                     fit = self.fit.add(obs["t"], p, rot, uv, ds,
                                        require_all_disp_for_translation=translation,
+                                       review_corner=corner_review,
                                        review_segments=independent,
                                        review_slant_deg=obs["angle"] if review or translation else None,
                                        review_peer=right_quad if review and disputed_index is None else None)

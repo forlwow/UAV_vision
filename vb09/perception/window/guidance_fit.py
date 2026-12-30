@@ -234,7 +234,7 @@ class GuidanceFit:
         return int(np.argmax(scores))
 
     def add(self, stamp, p, rotation, quad, disp, *, review_slant_deg=None, review_peer=None,
-            require_all_disp_for_translation=False, review_segments=None):
+            require_all_disp_for_translation=False, review_segments=None, review_corner=None):
         """p 是校正左目光心，rotation 将相机右下前转至局部右上前。"""
         self.pose_review = None
         cfg = self.cfg
@@ -270,6 +270,11 @@ class GuidanceFit:
                 good = (segments >= cfg.min_disp_px) & (segments <= uv[:, 0])
                 current.segment_disp = np.where(good, segments, np.nan)
         peer_dx = _check_peer(current, review_peer, cfg)
+        if review_corner is not None and peer_dx is not None and current.rejected_disp is not None:
+            i, narrow = review_corner
+            if (np.isfinite(current.rejected_disp[i]) and cfg.min_disp_px <= narrow <= uv[i, 0]
+                    and abs(narrow - current.veto_dx[i]) <= cfg.disparity_sigma_px):
+                current.corner_review = (i, narrow)
         if self.views and stamp - self.views[-1].stamp > cfg.lost_timeout:
             self.views = []
         # 高频相机也要留足跨度。替换最新的临时帧，避免前端 30 Hz 时

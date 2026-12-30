@@ -2,6 +2,7 @@
 import numpy as np
 
 from . import association_rows as rows
+from .association_edges import same_shape, single_support
 from .association_reference import PaneReference, _pose
 from .guidance_boxes import _box, _iou, _pane_quad, pane_candidates, projected_match, spans_row
 from .pane_competition import inner_outline, partial_outline, projected_row, supported_divider
@@ -73,6 +74,8 @@ class Association(PaneReference):
 
     def _verify_local(self, pane, detections, predicted, p, rot):
         """局部双目测量只能补原窗，不能借邻窗、合框或预测框重选。"""
+        if pane.get("boundary_veto"):
+            return "ambiguous", None, None
         try:
             b = _box(pane["box"])
             q = _pane_quad(pane["raw_quad"], self.size)
@@ -104,6 +107,8 @@ class Association(PaneReference):
         if via != "yolo" or index != pane["index"]:
             return None
         local = local_pane(predicted.copy())
+        if local and local.get("boundary_veto"):
+            return "ambiguous", None, None
         if not local or local.get("index") != index:
             return None
         via, box, measured = self._verify_local(local, detections, predicted, p, rot)
@@ -213,12 +218,16 @@ class Association(PaneReference):
                     return "ambiguous", None, None
                 match["keyframe_age_s"] = t - stamp
                 break
-        if (match is None and allow_stereo_follow and self._hint is not None and via != "ambiguous"
-                and self.seed is not None and self.seed_z is not None
+        if (match is None and self._hint is not None and via != "ambiguous"
+                and self._last_supported == self.stamp and not diagnostics.get("measured_stereo")
+                and self._trusted(predicted, predicted, p, rot)
                 and 0. < t - self._hint[0] <= .40 + 1.e-9):
-            match = follow_pane(self._hint[1:], gray, left, right, projected, self.camera, cfg)
-            if match is not None:
-                match["temporary_seed"] = True
+            seed = follow_pane(self._hint[1:], gray, left, right, projected, self.camera, cfg)
+            if (seed is not None and "disputed_index" not in seed and min(seed["edge_confidence"]) >= .70
+                    and same_shape(seed["raw_quad"], projected, cfg)
+                    and np.min(self._edge_history[0][1]*seed["edge_polarity"]) >= .70
+                    and single_support(detections, predicted, np.asarray(seed["box"]), self.size) is not None):
+                match = dict(seed, temporary_seed=True)
         # 色差复测只填补当前整格缺失。_identify 已有唯一同格四角时，保留原有的
         # 跟边和插件顺序，不让额外一次换边覆盖实测轮廓或躲过双目冲突。
         if (match is None and allow_stereo_follow and allow_partial and via in ("lost", "tentative")
@@ -244,6 +253,22 @@ class Association(PaneReference):
                                             (world-p) @ rot[:, 2], prior, self.camera, cfg)
                     except (ValueError, np.linalg.LinAlgError):
                         match = None
+        if (match is None and allow_stereo_follow and allow_partial and self.world_quad is None
+                and 0 < self.without_quad <= 2
+                and via in ("lost", "tentative") and "tracked_quad" not in diagnostics
+                and self._last_supported == self.stamp and self._trusted(predicted, predicted, p, rot)):
+            prior = self._edge_prior(t, cfg)
+            if (prior is not None and min(abs(prior)) >= .70
+                    and single_support(detections, predicted, predicted, self.size) is not None):
+                # 金字塔混叠时只在原分辨率重试。三角往返一致才定位搜索带，左右四线均重测。
+                retry = follow_pane((self.outline_image, np.float32(self.quad)), gray, left, right,
+                                    projected, self.camera, cfg, True, native=True)
+                if (retry is not None and "disputed_index" not in retry
+                        and same_shape(retry["raw_quad"], projected, cfg)
+                        and np.min(prior*retry["edge_polarity"]) >= .70
+                        and np.count_nonzero(np.asarray(retry["edge_confidence"]) >= .70) >= 3
+                        and single_support(detections, predicted, np.asarray(retry["box"]), self.size) is not None):
+                    match = dict(retry, native_retry=True)
         if match is None:
             return None
         b = np.asarray(match["box"])
@@ -342,6 +367,15 @@ class Association(PaneReference):
                 return None
         if not review_partial:
             match["index"] = max(support)[1]
+        if (trusted and not row and not review_partial and via != "ambiguous"
+                and "disputed_index" not in match and not match.get("temporary_seed")
+                and self.stamp == self._last_supported and min(match["edge_confidence"]) >= .70):
+            # 只让直接跟住已确认四边的当前检测图参与短时复搜。是否保存由三维复核决定。
+            prior = self._edge_prior(t, cfg)
+            if (prior is not None and np.min(prior*match["edge_polarity"]) >= .70
+                    and same_shape(match["raw_quad"], self._project_points(self.quad, p, rot), cfg)
+                    and single_support(detections, predicted, b, self.size) == match["index"]):
+                match["search_seed"] = True
         return self._verify_pane(b, match, p, rot)
 
     def match(self, left, detections, sensors, *, local_pane=None, right=None, cfg=None,

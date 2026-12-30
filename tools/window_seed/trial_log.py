@@ -65,6 +65,9 @@ class TrialLog:
             weight = settings.weight or os.getenv("GLASS_WEIGHT")
             meta = dict(dry_run=True, task_id=task_id, camera=camera, calib_id=self.calib,
                         plugin_sha256=_sha(plugin), weight_sha256=_sha(Path(weight).expanduser() if weight else None))
+            # 巡检插件的入口可能未变，线段策略在同目录的辅助文件中更新。
+            if plugin and Path(plugin).is_file():
+                meta["quad_extract_sha256"] = _sha(Path(plugin).with_name("quad_extract.py"))
             for filename, data in (("config.json", asdict(settings)), ("run.json", meta)):
                 self._open(filename).write(encode(data) + "\n")
             for name in ("detection", "pose", "geometry", "events"):

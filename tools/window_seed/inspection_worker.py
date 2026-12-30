@@ -8,8 +8,12 @@ import numpy as np
 
 if __package__:
     from .stage import StageWorker, _identifier, _load
+    from .track_hint import hint_support
 else:
     from stage import StageWorker, _identifier, _load
+    from track_hint import hint_support
+
+from vb09.perception.window.contract import MAX_WINDOWS
 
 
 def _raw_boxes(values, size):
@@ -30,9 +34,12 @@ def _raw_boxes(values, size):
 class _Inspection:
     """仅在 StageWorker 子进程内使用，退出时不会影响宿主或其他目标的环境。"""
 
-    def __init__(self, spec, *, env):
+    def __init__(self, spec, *, env, selected=False, min_box_px=0.):
         os.environ.update(env)
         self.module, self.fn, _ = _load(spec)
+        self.selected = selected
+        self.min_box_px = min_box_px
+        self.conf = float(env["GLASS_CONF"])
         if not callable(self.fn):
             raise ValueError("需要 observe(left_bgr, meta)")
 
@@ -48,6 +55,7 @@ class _Inspection:
         # 巡检组交付版仅从 observe 返回有角点的格子。旁听同一次 detect_boxes
         # 的原始结果保留缺角框，每帧只推理一次，不改动巡检组源码或权重。
         self.raw = None
+        skip_refit = meta.pop("_skip_selected_refit", False)
         detect = getattr(self.module, "detect_boxes", None)
         if not callable(detect):
             return self.fn(left, meta)
@@ -55,26 +63,53 @@ class _Inspection:
         def capture(image):
             if self.raw is not None:
                 raise ValueError("observe 重复调用 detect_boxes")
-            self.raw = detect(image)
-            return self.raw
+            result = detect(image)
+            # observe 可能就地合并或过滤列表。独立支持只认后处理前的检测快照。
+            self.raw = _raw_boxes(result, meta["size"])
+            return result
 
         self.module.detect_boxes = capture
         try:
-            return self.fn(left, meta)
+            items = self.fn(left, meta)
         finally:
             self.module.detect_boxes = detect
+        if self.selected and not skip_refit and self.raw is not None and "projected_box" in meta:
+            return self._suggest(left, meta, items)
+        return items
+
+    def _suggest(self, left, meta, items):
+        """兼容只导出 qx.lsd_box_to_quad 的插件。已有原生提示时不再调用。"""
+        fit = getattr(getattr(self.module, "qx", None), "lsd_box_to_quad", None)
+        # 该版辅助函数按 960×540 裁剪线段，其他尺寸只接受插件原生输出。
+        if (not callable(fit) or tuple(meta["size"]) != (960, 540)
+                or not isinstance(items, list) or len(items) >= MAX_WINDOWS
+                or any(not isinstance(x, dict) or x.get("source") == "hint_box" for x in items)):
+            return items
+        boxes, scores = self.raw
+        pairs = [(b, s) for b, s in zip(boxes, scores) if s >= self.conf
+                 and min(b[2] - b[0], b[3] - b[1]) >= self.min_box_px]
+        box = hint_support(meta, [b for b, _ in pairs], [s for _, s in pairs], items)
+        if box is None:
+            return items
+        import cv2
+        gray = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        quad = fit(gray, box.tolist(), *meta["size"])
+        if quad is None:
+            return items
+        return items + [dict(source="hint_box", boundary="frame_outer", polygon=quad)]
 
     def add_boxes(self, reply):
         raw = self.raw
         if raw is None:
             # 只有标准 observe 的插件，从真实四角派生外接框，绝不逆向补角。
+            reply.pop("hint_candidates", None)
             boxes, scores = [], []
             for c in reply["candidates"]:
                 q = np.asarray(c["polygon"])
                 boxes.append(np.r_[q.min(0), q.max(0)].tolist())
                 scores.append(c["score"] if c["score"] is not None else 0.)
-            raw = boxes, scores
-        reply["boxes"], reply["scores"] = _raw_boxes(raw, reply["meta"]["size"])
+            raw = _raw_boxes((boxes, scores), reply["meta"]["size"])
+        reply["boxes"], reply["scores"] = raw
 
 
 class OperatorInterrupt(Exception):
@@ -95,7 +130,12 @@ class InspectionWorker(StageWorker):
             if not weight.is_file():
                 raise ValueError("未找到本地模型权重 %s" % weight)
             env["GLASS_WEIGHT"] = str(weight)
-        super().__init__(path, timeout_s, startup_s, adapter=partial(_Inspection, env=env))
+        if settings.corner_refit != "plugin":
+            # 禁止全图自动扩框改变点选区域。仅本次独立巡检子进程生效。
+            env["GLASS_LSD_REFIT"] = "0"
+        adapter = partial(_Inspection, env=env, selected=settings.corner_refit == "selected",
+                          min_box_px=settings.min_box_px)
+        super().__init__(path, timeout_s, startup_s, adapter=adapter)
         self._bound = False
         self.interrupt = None
         self.interrupted = False
@@ -152,5 +192,8 @@ class InspectionWorker(StageWorker):
         if meta.get("four_corners") is not True or not self.submit(meta, left):
             raise RuntimeError("巡检输入须为当前尝试的递增帧且标定一致")
         reply = self._wait(detecting=True)
-        return dict(boxes=reply["boxes"], scores=reply["scores"],
-                    items=reply["candidates"], inference_ms=self.inference_ms)
+        result = dict(boxes=reply["boxes"], scores=reply["scores"],
+                      items=reply["candidates"], inference_ms=self.inference_ms)
+        if "hint_candidates" in reply:
+            result["hint_candidates"] = reply["hint_candidates"]
+        return result

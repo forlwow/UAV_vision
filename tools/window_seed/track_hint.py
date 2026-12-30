@@ -1,7 +1,55 @@
 """给巡检插件的单向检索提示。编号、预测框和强度都不作为定位观测。"""
 import numpy as np
 
-from vb09.perception.window.guidance_boxes import _iou, _pane_quad
+from vb09.perception.window.guidance_boxes import (
+    _box, _iou, _pane_quad, projected_match, spans_grid, spans_row,
+)
+
+
+def hint_support(meta, boxes, scores, items):
+    """提示只检索当帧单格框。没有独立 YOLO 支持、已有同格轮廓或有竞争都不补角。"""
+    confidence = meta.get("tracking_confidence")
+    if (len(boxes) == 0 or "projected_box" not in meta or type(confidence) not in (int, float)
+            or not 0. < confidence <= 1.):
+        return None
+    try:
+        ref = _box(meta["projected_box"])
+    except (ValueError, TypeError):
+        return None
+    rectangles = np.asarray(boxes, dtype=float)
+    index, _ = projected_match(rectangles, scores, ref)
+    if index is None:
+        return None
+    support = rectangles[index]
+    if (_iou(support, ref) < .70
+            or any(i != index and _iou(b, ref) >= .70 for i, b in enumerate(rectangles))
+            or spans_row(rectangles, support[:2], support[2:]) or spans_grid(rectangles, support)):
+        return None
+    for candidate in items:
+        points = np.asarray(candidate.get("polygon"), float)
+        if points.shape == (4, 2) and _iou(np.r_[points.min(0), points.max(0)], ref) >= .35:
+            return None
+    return support
+
+
+def checked_hint(meta, eligible, suggestions):
+    """只允许一个同尺度左目初值。此处拒绝放大到邻格的轮廓，不授予身份或距离。"""
+    if len(suggestions) != 1 or suggestions[0].get("boundary") != "frame_outer":
+        return None
+    support = hint_support(meta, eligible["boxes"], eligible["scores"], eligible["items"])
+    if support is None:
+        return None
+    try:
+        q = _pane_quad(suggestions[0]["polygon"], eligible["size"])
+    except (KeyError, ValueError, TypeError):
+        return None
+    box = np.r_[q.min(0), q.max(0)]
+    ref = _box(meta["projected_box"])
+    ratio = np.ptp(q, axis=0) / (ref[2:] - ref[:2])
+    if (ratio.min() < .85 or ratio.max() > 1. / .85 or _iou(box, ref) < .78
+            or _iou(box, support) < max(.60, eligible["box_iou"])):
+        return None
+    return q.tolist()
 
 
 def _same_pane(raw, candidates, size, previous=None):

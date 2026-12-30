@@ -24,6 +24,7 @@ class View:
     veto_dx: np.ndarray = None  # 仅保留极线有效的原始交点以否决同向偏差，禁止用于拟合。
     rejected_disp: np.ndarray = None  # 单帧几何剔除的有效视差，仅供复核，绝不进优化。
     segment_disp: np.ndarray = None  # 未入拟合的独立分段复测，仅用于核对视差分歧。
+    corner_review: tuple = None  # (被剔除的角序号, 当拍窄条视差)，只核对本次宽条反证。
 
 
 def _skew(x):

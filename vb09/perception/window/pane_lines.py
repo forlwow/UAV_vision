@@ -3,9 +3,10 @@ from itertools import product
 
 import numpy as np
 
+from .association_edges import same_box_alternatives, single_support
 from .config import WindowConfig
 from .edges import refine_corners
-from .guidance_boxes import _aligned_neighbor, _box, _iou, spans_row
+from .guidance_boxes import _aligned_neighbor, _box, _iou, _pane_quad, spans_row
 from .plugin import _match
 from .tracker import _check_image, _check_quad
 
@@ -187,11 +188,34 @@ def _initial_identity(best, boxes, support, xy, groups):
     return bool(np.all(paired[expands]))
 
 
-def stereo_pane(left, right, camera, eligible, *, click_px=None, projected_box=None, cfg=None):
+def _hint_candidate(left, eligible, ref, indices, cfg):
+    """插件提示只给左图拟合初值。四边必须实测，不能把提示框的顶点交给双目。"""
+    size = left.shape[1::-1]
+    try:
+        guess = _pane_quad(eligible["hint_quad"], size)
+        q, count = refine_corners(left, guess)
+        if count != 4:
+            return None
+        _check_quad(q, left.shape[:2], cfg.min_edge_px)
+    except (ValueError, TypeError, OverflowError, np.linalg.LinAlgError):
+        return None
+    b = np.r_[q.min(0), q.max(0)]
+    if (_iou(ref, b) < .80 or np.min(b[2:]-b[:2]) < eligible.get("min_box_px", 12.)
+            or np.max(np.linalg.norm(q-guess, axis=1)) > cfg.max_reprojection_px):
+        return None
+    index = single_support(eligible, ref, b, size)
+    if index is None or index not in indices:
+        return None
+    return 0., int(np.flatnonzero(indices == index)[0]), b, q
+
+
+def stereo_pane(left, right, camera, eligible, *, click_px=None, projected_box=None, cfg=None,
+                boundary_check=None):
     """点击和投影提示二选一。返回独立实测候选或 None，不能用作跨帧确认。
 
     与 pick_pane 同样返回左目 box、raw_quad、index、track，另有右目实测
     right_quad、corner_source 和诊断用 stereo_depth_m。深度及平面仍由宿主重算。
+    传入原边检查时，明确的竞争或换边以 boundary_veto 区别于无测量。
     """
     if (click_px is None) == (projected_box is None):
         raise ValueError("invalid_selection")
@@ -225,8 +249,14 @@ def stereo_pane(left, right, camera, eligible, *, click_px=None, projected_box=N
     groups = _segments(left, xy, radius)
     cfg = cfg or WindowConfig()
     candidates = _left_candidates(left, xy, groups, boxes, eligible, ref, cfg)
+    hint = False
     if not candidates:
-        return None
+        if ref is None or boundary_check is None or eligible.get("hint_quad") is None:
+            return None
+        candidate = _hint_candidate(left, eligible, ref, indices, cfg)
+        if candidate is None:
+            return None
+        candidates, hint = [candidate], True
     # 左右图独立提线。双向角点 LK 只用于确定右图搜索中心和检查交点对应。
     max_y = min(2., cfg.max_y_px)
     points = np.float32([c[3] for c in candidates]).reshape(-1, 2)
@@ -251,9 +281,10 @@ def stereo_pane(left, right, camera, eligible, *, click_px=None, projected_box=N
         offsets = np.abs(disp - lk)
         # 首选不忽略有结果的异议角；跟踪可剔除唯一一个离群角，
         # 其余三角仍须来自右目真实线段且通过 LK 往返。
-        dx = (np.nanmax(offsets, axis=1) if ref is None else
+        dx = (np.nanmax(offsets, axis=1) if ref is None or hint else
               np.partition(offsets, 2, axis=1)[:, 2])
-        good = ((dy <= max_y) & (dx <= 1.6) & (disp.min(1) >= cfg.min_disp_px)
+        good = ((dy <= max_y) & (dx <= (min(1.6, cfg.max_disp_residual_px) if hint else 1.6))
+                & (disp.min(1) >= cfg.min_disp_px)
                 & (np.ptp(disp, axis=1) <= np.maximum(2., .25*np.nanmedian(lk))))
         if not good.any():
             continue
@@ -269,7 +300,7 @@ def stereo_pane(left, right, camera, eligible, *, click_px=None, projected_box=N
             stereo_depth_m=float(f*baseline / np.nanmedian(lk)))))
     # 黑色窗棂上 LSD 有时只找出一段。已有同窗投影时，用双向 LK 中值
     # 引导右图逐边回归，必须四条都测得，绝不将初始平移量填作缺边。
-    if not results and ref is not None:
+    if not results and ref is not None and not hint:
         for (score, i, box, quad), lk in zip(candidates[:8], ds):
             if np.isfinite(lk).sum() < 3:
                 continue
@@ -289,7 +320,12 @@ def stereo_pane(left, right, camera, eligible, *, click_px=None, projected_box=N
     results.sort(key=lambda a: -a[0])
     score, box, best = results[0]
     if any(score-other < .10 and _iou(box, b) < .7 for other, b, _ in results[1:]):
-        return None
+        return dict(boundary_veto=True) if ref is not None and boundary_check is not None else None
+    if ref is not None and boundary_check is not None:
+        if hint:
+            best["hint_remeasured"] = True
+        alternatives = same_box_alternatives(results, eligible, ref, (w, h))
+        return boundary_check(left, right, best, alternatives) or dict(boundary_veto=True)
     support = np.asarray(eligible["boxes"][best["index"]])
     if ref is None and not _initial_identity(best, boxes, support, xy, groups):
         return None
