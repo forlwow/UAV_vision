@@ -2,6 +2,8 @@
 
 窗户联调进度见[当前交接](../tools/window_seed/APPROACH.md#下一轮联调)。竞赛历史记录见下文。
 
+2026-12-29，单窗离线候选已在 E 版基础上增加单角反证复测、原格二维复搜和插件补角隔离。[九组原录像回放](validation/2026-12-29-window-e-hint.md)中，原六组通过轨迹的指令不变。J4 开始侧移后仍停止，J2 保住外沿但与玻璃内框的偏差增大。随后本机闭环候选 6/9 到位，5/9 严格通过，早期 E 版基线 6/9。下轮[横移优先和世界窗位方案](../tools/window_seed/ALIGNMENT.md)拟分开验证速度平滑、横移与推进解耦、缺图短时横移。尚未实现。J3 小窗暂缓。巡检组的 [J2、J4 双目与实测提示](https://github.com/forlwow/UAV_vision/issues/46#issuecomment-8184522719) 已交付。
+
 2026-12-16，巡逻与冲刺复核、降落按键和离线 CI 已通过 [#30](https://github.com/forlwow/UAV_vision/pull/30) 合并。移动红点跟随在 `feat/dock-follow` 上验证（`9b6fa0f`）。[项目索引](../AGENTS.md) · [本次验证记录](validation/2026-12-15.md)
 
 ## 开发与同步边界

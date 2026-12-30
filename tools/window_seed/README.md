@@ -6,7 +6,9 @@
 
 以一格大窗为目标时，在第一人称窗口点玻璃内部，避开横档和上下分格线。选到上方气窗时按 C 重选。系统不会根据尺寸自行切到下方另一格。按 K 交接后若出现「远距短侧移补充视角」，这里只在收集视角，尚未精锁。导出的 `geometry.jsonl` 用 `source_seq` 回查实际消费的图像，`evidence.source_far_baseline` 标出远距粗解，`edge_confidence` 依次记录上、右、下、左四边的支持度。
 
-本轮使用[巡检组 glass_window](https://github.com/Van1145141919810/MiniCPM-V-Van/tree/77f363e1d1e9048197b2bcf697ab5f600fe9844b/glass_window)。把 `inspection.py`、`quad_extract.py` 和 `onnx_detect.py` 放在同一目录，插件入口指向该版本的 `inspection.py`。本轮对照设置 `GLASS_ENGINE=torch`、`GLASS_OVERLAP=1` 和 `GLASS_WEIGHT=/实际路径/yolo26_dsE1280.pt`，插件和权重独立存放。已在运行的插件进程需要重启才能切换版本。
+原 E 版使用[巡检组插件 77f363e1](https://github.com/Van1145141919810/MiniCPM-V-Van/tree/77f363e1d1e9048197b2bcf697ab5f600fe9844b/glass_window)，[本轮回放](../../docs/validation/2026-12-29-window-e-hint.md)使用 [e51caf38](https://github.com/Van1145141919810/MiniCPM-V-Van/tree/e51caf38a3ac91d5204af04d964bdb8b5d3e3848/glass_window)。把同版 `inspection.py`、`quad_extract.py` 和 `onnx_detect.py` 放在同一目录，插件入口指向 `inspection.py`。对照设置 `GLASS_ENGINE=torch`、`GLASS_OVERLAP=1` 和 `GLASS_WEIGHT=/实际路径/yolo26_dsE1280.pt`，切换版本后重启插件。日志 `run.json` 分别记录入口、同目录四角模块和指定权重的校验值。
+
+网页「巡检组插件 → 线段补角」默认选择「仅选中格」(`corner_refit=selected`)。它只在巡检子进程内设 `GLASS_LSD_REFIT=0`，避免全图自动扩框改变点击的窗格。选中后允许用本帧独立检测框补角。选「插件原设置」(`plugin`) 可对照插件自身的全图策略，选「关闭插件补角」(`off`) 则保留宿主双目找边，忽略插件的补角建议。三种模式都需手动点选和按 K 交接。
 
 只有检测窗口可以选窗。点击时优先使用巡检组单格四角，缺角时尝试左右图分别找边。无插件编号的当帧实测格会显示 `CV`，只点到检测框时提示“暂选”。两者都必须等就绪，再到终端按 K 确认。网页可分别调整确认等待时限、单帧有效期、身份丢失时限。新档案按 K 后最多等 4 s，远、中、近距同格等待默认 3、2、1.5 s，到位复核默认 5 s。单帧仍须在 0.45 s 内到达。明确冲突可以提前停车，旧档案中已设置的时限按原值生效。
 
@@ -197,6 +199,10 @@ def observe(left_bgr, meta):
 | `tracking_confidence` | 与区域一起出现。近期可信实测的时效权重 `1 − 年龄 / 有效期`，范围 0–1。有效期为 1 s 和 `lost_timeout` 中较短者。它不表示检测得分或正确概率。 |
 
 编号和区域分别到期。初选的假定深度不生成区域。局部框、纯双目短时跟踪、粗引导、身份专用复核和歧义帧不能更新提示。宿主会用投影和独立实测检查换号，插件仍须按本帧图像实测每一格。禁止将提示直接复制到四角、同窗复核或飞行指令。日志 `geometry.jsonl` 的 `plugin_hint` 为该拍请求，`hint_rebound` 记录新确认的编号。具体约定见 [Issue #46](https://github.com/forlwow/UAV_vision/issues/46#issuecomment-8141344501)。
+
+**选中格缺角时的可选返回。** 在普通列表末尾额外给出一项带 `source="hint_box"`、`boundary="frame_outer"` 和四点 `polygon` 的实测建议，总数仍不超过 32。无须 `selected_track_id`，也不要覆盖原候选。没有唯一同格检测框、存在跨格风险或边线不足就省略。宿主保留一次 `detect_boxes` 的原始框，单独记录 `detection.jsonl` 的 `hint_candidates`。建议不会获得跟踪号，也不能用来巡逻、点选或直接量距。只有普通左图找边缺测、有近期同窗边界且尚未建立三维锚点时，才允许拿它作找边起点。两眼须分别重新测量。日志中 `hint_eligible` 表示通过输入筛选，`hint_remeasured` 才表示被用作复测起点，最终结果还要看 `fit_reason` 和运动授权。
+
+旧版插件可忽略上述扩展。对只提供 `qx.lsd_box_to_quad` 的 e51caf38，宿主在 960×540 左图上兼容调用该函数，建立三维锚点后停用。不同分辨率不调用这个旧辅助函数。见[逐帧提示、反例与接口约定](https://github.com/forlwow/UAV_vision/issues/46#issuecomment-8184522719)。
 
 - 可选的 `start(context)` 在每次尝试开始时调用一次。context 含 `v=1, task_id, attempt_id`。在此初始化模型或复用常驻服务。可选的 `cancel()` 用于释放连接。卡死时进程会被终止，清理回调不保证执行。
 - 输入是本次的**校正左图**，H×W×3、uint8、BGR，无叠字。meta 包含上述任务标识、`seq, t_cap, view=left_rect, size=[W,H], calib_id, waypoint_id, sector_index`。采集时间用秒，朝向序号从 0 开始。模型缩放、裁剪和补边后请映射回输入像素。
