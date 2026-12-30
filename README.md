@@ -12,6 +12,8 @@ OWL2 / VB09 自主视觉识别与飞行控制代码（PX4 v1.12.3 + ROS Noetic +
 
 ## 单窗定位与抵近
 
+**[手持测试](docs/validation/2026-12-30-window-handheld.md)** 可在笔记本选窗、看左右目角点和 7–15 m 抵近试算。机载只读相机与位姿，全程不发控制指令。
+
 **实验性实机入口见[单窗 4 m、MicoVIO 预检与接管](docs/validation/2026-12-30-window-live.md)。** 目前仅完成离线验证。网页「起飞配置」选择目标与定位源，生成自动加载 ROS 的 `~/fly.sh`。MicoVIO 仅飞前读取控制台，MAV_ODOM_LP=0 时空中无法独立判定原始视觉断流。[笔记本依赖与插件离线自检](docs/validation/2026-12-30-window-live.md#笔记本端准备)。笔记本一端运行 `gcs_gate.py`，另一端用普通 SSH 转发 8080、5568 并执行脚本。窗户先做拆桨 check，只有重新选择 drive 并确认 FLY 才进入飞行流程。VINS 仍为默认，MicoVIO 要求 UART2 已可用，启动流程不改飞控参数。用 `git worktree list` 找到 `feat/window-localization` 所在目录，再从该目录运行。巡检组插件独立加载，飞行比赛仍走红点或圆环流程。
 
 | 任务 | 入口与配置 |
