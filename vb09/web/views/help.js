@@ -49,15 +49,13 @@ function renderHelp() {
   const target = SCHEMA ? formTarget() : S?.window_bridge ? "window" : S?.gate?.kind === "ring" ? "ring" : "reddot";
   const start = `bash scripts/start_all.sh --gcs ${gcs} --target ${target} --localization ${source}`;
   row("#hp-c-vins", `cd ${monDir} && ${start} --dry-run`);
-  row("#hp-c-start", `cd ${monDir} && source scripts/_common.sh && uav_source_ros && ${start} -y`);
+  row("#hp-c-start", `cd ${monDir} && ${start} -y`);
   row("#hp-c-tunnel", `ssh -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -L 8080:127.0.0.1:8080 -L 5568:127.0.0.1:5568 visbot@${ip}`);
   row("#hp-c-bridge", target === "window"
     ? "python gcs_gate.py --target window --mode 2 --window-stage /path/inspection.py"
     : `python gcs_gate.py --target ${target} --mode 2 --drone ${ip}`);
-  $("#hp-c-ssh").textContent = "复用上方开启端口转发的普通 SSH 终端。";
   const entry = (h.sites || []).find(s => s.name === site);
   const flags = entry?.target === "窗户" ? " --window-live check" : entry?.patrol_enabled ? " --patrol-live" : "";
   row("#hp-c-dry", `${run}${siteArg} --localization ${source}${flags} --dry-run`);
-  $("#hp-c-fly").textContent = "请在起飞配置页核对定位源、目标和档案，生成脚本后在原 SSH 终端运行。";
   row("#hp-c-fly2", h.launcher || "~/fly.sh");
 }

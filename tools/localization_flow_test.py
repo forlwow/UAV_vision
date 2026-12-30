@@ -50,6 +50,13 @@ class FlowTest(unittest.TestCase):
             if name == "vins":
                 self.assertEqual(old["params"], data["params"])
 
+    def test_preview_reports_limited_raw_coverage_only_for_mico(self):
+        for name in ("micovio", "vins"):
+            out = self.command(sys.executable, "stage14_mission.py", "--sites-dir", "config",
+                               "--site", "window_4m", "--window-live", "check", "--localization", name)
+            self.assertEqual("MAV_ODOM_LP=0 无法独立判断原始视觉断流" in out, name == "micovio")
+            self.assertEqual("视觉断供 0.50s 后缓降" in out, name == "vins")
+
     def test_refuse_cross_mode_and_unsafe_overrides(self):
         for extra in (("--localization", "vins"), ("--micovio",), ("--window-live", "drive"),
                       ("--set", "VISION_LOST_LAND_S=1"), ("--set", "VISION_LOST_ENABLE=false"),

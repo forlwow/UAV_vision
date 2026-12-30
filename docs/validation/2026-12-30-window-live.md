@@ -1,6 +1,6 @@
 # 单窗 4 m 实验入口与现场检查
 
-本轮基于 PR #47 的 `1c632ea` 将定位、预检和双终端入口整合。只做单扇大窗、手动选窗和授权、自动抵近、悬停、回键盘。没有自动航线、冲刺、近距盲飞或独立的玻璃避障。本次只完成离线验收，未连接飞机。网页生成的实机启动脚本与离线回放 JSON 分开。回放始终使用 mode 1 和 `--dry-run`。
+PR #47 在 `70a0b08` 的基础上采用方案 B。MicoVIO 仅在地面预检时读取 PX4 控制台。只做单扇大窗、手动选窗和授权、自动抵近、悬停、回键盘。没有自动航线、冲刺、近距盲飞或独立的玻璃避障。本次只完成离线验收，未连接飞机。网页生成的实机启动脚本与离线回放 JSON 分开。回放始终使用 mode 1 和 `--dry-run`。
 
 ## 1. 两端准备同一版本
 
@@ -35,13 +35,34 @@ python3 window_live.py air --dry-run
 python3 stage14_mission.py --sites-dir config --site window_4m --window-live check --micovio --dry-run
 ```
 
+### 笔记本端准备
+
+本机 WSL 已有可用环境，见第 3 节终端 B。换笔记本时需要 OpenSSH 客户端、浏览器和支持图形显示的 Python 环境。推荐 Python 3.11。只在本机运行 GCS 时无需 ROS、MAVROS、PX4、VINS、Unity 或 MicoVIO 串口驱动。WSL 需要可用的 WSLg 或其他图形显示服务。中文字体缺失时可安装 Noto Sans CJK。
+
+1. 在独立 Python 环境按 [PyTorch 安装页](https://pytorch.org/get-started/locally/) 选择匹配系统和驱动的 torch 与 torchvision。现有 WSL 记录为 torch 2.11.0+cu128、torchvision 0.26.0+cu128。尚未验收 CPU 推理时延。
+2. 在项目根目录执行 `python -m pip install -r requirements-window-gcs.txt`。使用桌面版 OpenCV，避免与 headless 包共用环境。该清单包含原红点和环需要的 pyzmq 与 msgpack。此处使用 [Ultralytics](https://docs.ultralytics.com/quickstart/) 加载本地 .pt，无需 ONNX Runtime。
+3. 把可信的巡检组 `e51caf38` 版本的 `inspection.py`、`quad_extract.py`、`onnx_detect.py` 和 `yolo26_dsE1280.pt` 放入同一目录。复制实际权重文件，避免复制指向旧机器的软链接。插件和权重独立于本项目 Git 仓库，只放笔记本。可用以下命令离线自检。
+
+```bash
+kit="$HOME/window_plugin"
+export GLASS_ENGINE=torch GLASS_OVERLAP=1 GLASS_WEIGHT="$kit/yolo26_dsE1280.pt"
+python window_live.py ground --plugin "$kit/inspection.py" --dry-run --check-plugin
+```
+
+`--check-plugin` 会执行指定插件并用 960×540 空白帧验证预热与推理，不启动相机、地面连接或 ROS。只用 `--dry-run` 不执行插件。实际使用时在同一环境运行 `python gcs_gate.py --target window --mode 2 --window-stage "$kit/inspection.py"`。
+
 ## 2. 定位源与边界
 
 - 巡逻、红点、环和窗户共用 [定位源接口](../../vb09/flight/localization.py)。起飞前选择一次，飞行中不自动换源。默认 VINS 订阅原有里程计。MicoVIO 直连飞控 UART2，不依赖原生 VINS 节点或其旧双目。**用于选窗、测距的前向 STYT 双目仍需连接。**
-- 控制始终使用 PX4 局部位姿、速度与估计状态。独立视觉用于断供、跳变和高度增量复核。MicoVIO 原点和水平航向独立，不能用原始 XY 替换飞控坐标。保留原来的高度源和激光保护。原生和外接分别记入 `vins_raw.csv`、`micovio_raw.csv`。
-- **不用改 MAV_ODOM_LP。** 按[本机 PX4 1.12.3 的回传实现](https://github.com/PX4/PX4-Autopilot/blob/2e8918da66af37922ededee1cc2d2efffec4cfb2/src/modules/mavlink/streams/ODOMETRY.hpp#L69-L106)，当该值为 0，回传是融合结果，后台通过 MAVROS 的 PX4 控制台只读采样 `vehicle_visual_odometry`。已有值为 1 时检查 VISION 回传。两路都用 LOCAL_POSITION_NED 的开机时间核对曝光年龄。勿同时运行 QGC MAVLink 控制台、姿态诊断或其他占用该通道的程序。
+- 控制始终取 PX4 局部位姿、速度与估计状态。两种定位源不自动互换。MicoVIO 的原点和水平航向独立，不能直接拿原始 XY 替换飞控坐标。VINS 仍按原流程监测并写 `vins_raw.csv`。
+- **不用改 MAV_ODOM_LP。** 依据[本机 PX4 1.12.3 的回传实现](https://github.com/PX4/PX4-Autopilot/blob/2e8918da66af37922ededee1cc2d2efffec4cfb2/src/modules/mavlink/streams/ODOMETRY.hpp#L69-L106)，任务仅在 MANUAL、落地、未解锁时通过 MAVROS 访问控制台。检查通过前先发释放包、注销控制台收发，再允许后续流程。释放没有飞控端 ACK，已知连接丢失或清理异常均拒绝放行。勿同时运行 QGC 控制台或姿态诊断。任务持有本地定位互斥锁直到退出。
+- **飞行中不轮询 PX4 控制台。** 两种 LP 值都检查 ROS 单源冲突和 MAVROS 位姿、速度、EKF 状态。切 OFFBOARD 和解锁前再核对有效性与坐标重置。失效锁存，飞行阶段请求降落，不自动切源或恢复。降落请求仍需飞控响应，请保留飞手接管。
+- **LP=0** 时 #331 为融合里程计。原始视觉只参与地面 uORB 检查，之后停止订阅。飞行中没有独立的原始视觉断供计时，若 PX4 继续惯推，无法立即辨认断流、停融或缓慢漂移。`micovio_raw.csv` 无空中样本。缺少独立视觉 Z 时不得用融合 Z 代替，依赖该项复核的激光漂移恢复不能放行。
+- **LP=1** 时额外被动接收已有的 VISION #331，以 #32 飞控开机时间校验曝光，可用于视觉断流和独立高度复核。回传丢失不会自动降级为 LP=0。
 - 本机适配 FMUv4 固件 `2e8918da`。MicoVIO 要求 UART2 当前实际为 921600、系统 1 组件 197 报文持续前进、单一视觉源、位置与航向融合有效。上次台架曾实测运行 921600、保存 57600，断电后有可能恢复到 57600。**若当前条件不满足，停止联调。** 这条启动流程不写串口、融合、安装偏移等飞控参数，也不重启飞控。未改原厂自启，冷启动须重新核实。VINS 模式检查 57600 且无模组对端。
-- MicoVIO 在任务预检中实测至少 4 秒、有效采样至少 4 Hz，检查有效样本年龄不超过 250 ms。重复曝光不续期。室内示例断供时限 0.5 秒，其他场景默认超过 0.6 秒会自动收紧并提示，显式放宽超过 0.6 秒会被拒绝。启动失败不回退到另一源，飞行中严格定位失效请求降落。网页的定位记录只代表后台选择，不能替代任务预检。
+- **地面允许读回较慢。** 在输入 FLY 前订阅飞控状态，首次等待着陆状态最多 3 秒。已明确解锁、模式不符或未落地时拒绝继续。LP=0 不再卡控制台 4 Hz。在 15 秒采样窗口内取得至少 17 条不同的新鲜样本（不含预热两帧和末次复查），覆盖至少 4 秒。单次读回最长间隔按 0.75 秒判断，超过就重新累计，首尾核对 UART2 计数、视觉融合与采样推进。采样年龄上限仍为 250 ms，重复曝光不续期。整个来源检查等待上限 25 秒，失败后的控制台清理另计。
+- LP=1 直接监听被动视觉回传，地面仍要求至少 4 秒、4 Hz。室内档视觉时限 0.5 秒，其他场景默认最多 0.6 秒，显式放宽会被拒绝。网页分别显示启动选择、来源预检和当前定位状态。上述控制台读回频率不代表模组输出频率。
+- MicoVIO 融合监测用单调时钟检查断流。默认位姿接收上限 0.15 秒，位姿和速度消息年龄上限 0.35 秒，EKF 状态 2 秒，ROS 图核查 1.5 秒。位姿、四元数和线速度同时精确不变达 1 秒，或发生时间倒退、非法数据、坐标变化或越限跳变均应复查。不能用这些检查证明真实视觉仍在更新。
 
 ## 3. 网页与两个笔记本终端
 
@@ -52,11 +73,10 @@ python3 stage14_mission.py --sites-dir config --site window_4m --window-live che
 ```bash
 ssh -o ExitOnForwardFailure=yes -L 8080:127.0.0.1:8080 -L 5568:127.0.0.1:5568 visbot@192.168.2.20
 cd ~/UAV_window
-source scripts/_common.sh && uav_source_ros
 bash scripts/start_all.sh --target window --localization micovio -y
 ```
 
-后台用 tmux 管理 MAVROS、图传、网页和测距。MicoVIO 启动会核对并停止原生 VINS 和竞争的原厂规划控制节点。检查失败时核对报错和实际运行节点。若有旧版本或其他目标的 bridge、web，先落地上锁，核实并关闭对应旧窗口后重启服务。不要直接重跑历史 roslaunch。更换目标时同步修改后台、网页和 GCS。红点巡逻仍用 `--target reddot`，环用 `--target ring`，原生定位用 `--localization vins`。
+新生成的 `~/fly.sh` 会自行加载机载 ROS 环境。更新后请重新生成。后台用 tmux 管理 MAVROS、图传、网页和测距。MicoVIO 启动会核对并停止原生 VINS 和竞争的原厂规划控制节点。检查失败时核对报错和实际运行节点。若有旧版本或其他目标的 bridge、web，先落地上锁，核实并关闭对应旧窗口后重启服务。不要直接重跑历史 roslaunch。更换目标时同步修改后台、网页和 GCS。红点巡逻仍用 `--target reddot`，环用 `--target ring`，原生定位用 `--localization vins`。
 
 **终端 B 跑地面 GCS。** 本机 WSL 的巡检组 e51caf38 插件示例如下。换电脑须替换路径并安装桌面 OpenCV、巡检组插件和权重。等首帧预热后确认画面持续刷新。红点和环仍按原流程使用 `python gcs_gate.py --drone 192.168.2.20 --target reddot --mode 2` 或将目标改成 ring。
 
@@ -91,8 +111,10 @@ export GLASS_ENGINE=torch GLASS_OVERLAP=1 GLASS_WEIGHT="$kit/yolo26_dsE1280.pt"
 
 ## 5. 本轮离线证据
 
+- 方案 B 的 ROS 替身覆盖释放命令、控制台注销、空中无查询、单源冲突、定位失效和接管。两种 LP 下均复测单帧侧倾后位置跳变并回正、持续侧倾和冻结。新鲜的倾角样本独立计时，拒绝位置跳变不会让旧角度持续累计到停桨。位置故障仍锁存并请求降落。
+- 模拟 LP=0 读回 3.39 Hz，4.72 秒收齐 17 帧。用本机 `rec_view/micovio-*/stream.jsonl` 的三份 12 月 29 日手持记录做独立回放。截取开头 14 秒，按记录时序用 #32 和控制台 ev 文本跑地面样本累计。正常绕行、补偿后绕行和同圈对比三段分别取得 17 帧，最大读回间隔 0.566、0.677、0.643 秒。0.5 秒间隔对照在该片段内均未收齐。记录中有其他台架查询和手持运动，UART 与融合复查用替身，仅验证读回时序。不能据此报告实机预检成功率。
 - 窗户入口、定位源、MicoVIO 监测、双终端和网页启动脚本均用替身或离线预览验证。覆盖静态参数隔离、错误授权顺序、接管优先、旧图失效、联调不发设定点、定位停更和跳变。原红点严格闭环 12/12 通过。
 - 用 J6 存档的前 45 帧双目、估计位姿和既有点击，真实插件通过本机套接字交换 JPEG、检测与画面回执。序号 5 就绪，7 进入抵近，8 首次产生非零建议。试验使用模拟时钟和点击，未测机上计算预算、真实网络、实机停靠或保持 60 s。
 - 可选历史快照 `tools/baseline/run_all.py` 在改前和改后同样有五个脚本失败，涉及 det_replay、onboard_replay、judge_replay、sim_check、runtime_dump。包含浮点末位、预览帧数、旧仿真输出和配置快照差异，未重写基线。
-- 用本机 12 月 29 日三份台架记录核对了解析。805 条视觉样本可读，但旧采样中，下一次采样到达前上一条的年龄有 249/802 次超过 0.5 秒，115/802 次超过 0.6 秒。旧诊断同时执行额外查询。新只读线程的吞吐、CPU 负载、控制台时延与飞控日志写入需在拆桨条件下重新验收，不能据此判定具备起飞条件。
+- 用本机 12 月 29 日三份台架记录核对了解析。805 条视觉样本可读，但旧采样中，下一次采样到达前上一条的年龄有 249/802 次超过 0.5 秒，115/802 次超过 0.6 秒。旧诊断同时执行额外查询。旧诊断不保证通过整套预检。地面采样吞吐、控制台退出后不再查询、融合消息间隔、失效接管与 ULog 写入均需拆桨复测，不能据此判定具备起飞条件。
 - 复测入口为 `python3 -m unittest discover -s tools/window_seed -p 'test_*.py'` 和 `python3 tools/reddot_mission_test.py --strict`。仅用本地替身和模拟时钟，没有连接飞机。

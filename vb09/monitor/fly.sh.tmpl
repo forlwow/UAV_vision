@@ -3,7 +3,7 @@
 # 飞行启动脚本 —— 由 flight_monitor 网页生成于 @@GEN_STR@@，不要手改 (改了也会被下次生成覆盖)
 #   档案       @@SITE@@   (@@CONF@@)
 #   飞行脚本   @@SCRIPT_PATH@@
-# 用法: 笔记本上新开的**普通** SSH 终端 (不要 tmux / VSCode 终端), 运行
+# 用法: 复用启动后台的普通 SSH 终端 (不要 tmux / VSCode 终端)，前台运行
 #       @@LAUNCHER@@
 # 生成超过 @@MAX_AGE@@ 秒、档案或飞行脚本在生成后被改过 → 先警告, 输入 yes 才继续。
 # =============================================================================
@@ -80,13 +80,17 @@ else
 fi
 
 cd "$SCRIPT_DIR" || exit 1
-# exec: python 直接接管这个终端 —— SSH 断开时它要收到 stdin EOF 才能自动降落
 if [[ "$REQUIRE_SOURCE" == 1 || -e "$HOME/.uav_localization" ]]; then
   if [[ ! -f "$HOME/.uav_localization" || "$(cat "$HOME/.uav_localization")" != "$LOCALIZATION" ]]; then
     echo "${R}机载定位记录缺失或与 $LOCALIZATION 不匹配，拒绝启动。请核对机载服务。${N}"; exit 1
   fi
 else
   echo "${Y}没有机载定位记录，须由任务预检核实 VINS。${N}"
+fi
+# start_all.sh 在子进程中加载的 ROS 环境不会传回当前 SSH。
+if ! source "$SCRIPT_DIR/scripts/_common.sh" || ! uav_source_ros; then
+  echo "${R}加载 ROS 环境失败，拒绝启动。请核对项目目录和 ROS 安装。${N}" >&2
+  exit 1
 fi
 args=(--sites-dir "$SITES_DIR" --site "$SITE" --localization "$LOCALIZATION")
 if [ -n "$WINDOW_LIVE" ]; then
@@ -97,4 +101,5 @@ if [ "$PATROL_LIVE" = "1" ]; then
   echo "任务：红点搜索巡逻。起飞后在 A 点悬停，按 T 开始巡逻。"
   args+=(--patrol-live)
 fi
+# exec: python 直接接管这个终端 —— SSH 断开时它要收到 stdin EOF 才能自动降落
 exec python3 "$SCRIPT" "${args[@]}"

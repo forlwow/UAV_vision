@@ -228,7 +228,9 @@ sensor_to_body_quat_xyzw: [0.0, 0.70710678, 0.0, 0.70710678]
 
 `height_protection.latest.laser_hold` 上报阶段、目标净空、滤波净空、速度、原因、故障及 `paused`、`ready`、`wait_s`、`remaining_s`、`resumes`。复核期间即使 `ready=true` 也必须等任务线程确认。`latest.effective.mode=LASER_VZ` 时保留 XY 与偏航，只给 Z 速度。`LASER_WAIT` 固定局部 XYZ 和航向，屏蔽所有速度前馈。`LASER_RESTORE` 仍然暂停任务，保持原 XY 和航向，仅给竖直速度。`drift_recovery` 从首次通过大偏差复核保持到本次暂停结束，`restoring` 表示当前正在修正。两次等待共用首次修正起算的硬时限。`wait_s` 为整个暂停时长，`remaining_s` 为当前阶段的有效剩余时间。
 
-`laser_minus_local_m` 和 `laser_minus_visual_m` 分别记录激光净空增量减去局部 Z 或原始视觉 Z 增量，缺少对照时为 `null`。MicoVIO 使用 `micovio_local` 同一连续段内向上为正的增量。VINS 模式保留 `laser_minus_vins_m` 兼容字段。VINS 来源为 `/vins_estimator/odometry` 的 `pose.pose.position.z`，仅使用连续、时间匹配的 `world` 坐标系样本。启用独立净空保护时，允许短时等待的缺测可见 `decision.state=range_wait`。`height_control.jsonl` 的 `laser_resumed` 事件记录位置、净空、暂停前的 `target_m` 和是否经过 `drift_recovery`。`patrol.summary.laser_wait_s` 单列巡逻中已恢复的暂停时长，含原地修正，不计入航行、扫视和复核用时。
+`laser_minus_local_m` 和 `laser_minus_visual_m` 分别记录激光净空增量减去局部 Z 或原始视觉 Z 增量，缺少对照时为 `null`。MicoVIO 仅在 MAV_ODOM_LP=1 有视觉回传时使用 `micovio_local` 同一连续段内向上为正的增量。LP=0 时无独立视觉 Z，不能使用融合值填充。VINS 模式保留 `laser_minus_vins_m` 兼容字段。VINS 来源为 `/vins_estimator/odometry` 的 `pose.pose.position.z`，仅使用连续、时间匹配的 `world` 坐标系样本。启用独立净空保护时，允许短时等待的缺测可见 `decision.state=range_wait`。`height_control.jsonl` 的 `laser_resumed` 事件记录位置、净空、暂停前的 `target_m` 和是否经过 `drift_recovery`。`patrol.summary.laser_wait_s` 单列巡逻中已恢复的暂停时长，含原地修正，不计入航行、扫视和复核用时。
+
+遥测 `localization` 中 `preflight_checked` 仅表示 MicoVIO 来源检查已通过，`mav_odom_lp` 为预检读到的 0 或 1。飞行中不访问 PX4 控制台。LP=0 时 `visual_valid=false`，两个视觉年龄均为 `null`，仍可有有效的融合定位。`valid` 包含当前模式的全部定位检查，`px4_valid` 只描述融合估计。LP=1 另需视觉回传有效。
 
 遥测 `mission` 给出任务状态，`land` 表示收到 LAND 请求，正常 J 不设置该标志。`landing_handoff` 取值为未开始（null）、请求中（requested）、模式已确认（confirmed）、未确认（unconfirmed）或飞手接管（pilot_takeover）。网页和终端显示交接状态，实际触地上锁另查飞控状态。L 不能保证避障、立即刹停或模式切换成功。
 

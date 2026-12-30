@@ -352,6 +352,24 @@ def _gate_input(patrol):
     return True
 
 
+def _ready_for_source_check():
+    """首次连接后可能还缺 EXTENDED_SYS_STATE。仅在此处等首个着陆状态。"""
+    deadline = time.monotonic() + 3.
+    while not rospy.is_shutdown():
+        state, landed = F.tele.fcu_status()
+        if state is None or state.armed or state.mode != "MANUAL":
+            return False
+        if landed is not None:
+            if landed != 1:
+                return False
+            state, landed = F.tele.fcu_status(preflight=True)
+            return state is not None and not state.armed and state.mode == "MANUAL" and landed == 1
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.05)
+    return False
+
+
 def preflight(param_get, set_mode, param_pull=None):
     patrol = live_route(F.site_report)
     provider = F.tele.localization
@@ -433,26 +451,28 @@ def preflight(param_get, set_mode, param_pull=None):
     rospy.loginfo("    已收到 PX4 局部位姿。")
 
     rospy.loginfo("[3/6] 检查原始视觉 " + provider.label)
-    if provider.strict:
-        state, landed = F.tele.fcu_status()
-        if state is None or state.armed or state.mode != "MANUAL" or landed != 1:
-            rospy.logerr("外部视觉预检要求新鲜的 MANUAL、未解锁、已落地状态")
-            return False
+    if provider.strict and not _ready_for_source_check():
+        rospy.logerr("外部视觉预检要求新鲜的 MANUAL、未解锁、已落地状态")
+        return False
     try:
         provider.check_source()
     except Exception as exc:
         rospy.logerr(provider.label + " 单源或融合预检未通过 " + str(exc))
         return False
-    t_end = rospy.Time.now() + rospy.Duration(3.0)
-    while rospy.Time.now() < t_end and F.tele.snap_visual()[0] is None and not provider.fault:
-        rospy.sleep(0.1)
-    if provider.fault or F.tele.snap_visual()[0] is None:
-        if F.window or patrol is not None or provider.strict or provider.fault:
-            rospy.logerr(provider.fault or provider.reason)
-            return False
-        rospy.logwarn(provider.reason + "。此次诊断日志将缺少原始数据。")
+    if not provider.raw_required:
+        rospy.logwarn("    MAV_ODOM_LP=0，控制台预检已结束。飞行中监测 PX4 融合定位，"
+                      "无原始视觉断流告警或独立视觉高度复核，无法直接识别视觉停融或漂移。")
     else:
-        rospy.loginfo("    已收到原始视觉 " + provider.label)
+        t_end = rospy.Time.now() + rospy.Duration(3.0)
+        while rospy.Time.now() < t_end and F.tele.snap_visual()[0] is None and not provider.fault:
+            rospy.sleep(0.1)
+        if provider.fault or F.tele.snap_visual()[0] is None:
+            if F.window or patrol is not None or provider.strict or provider.fault:
+                rospy.logerr(provider.fault or provider.reason)
+                return False
+            rospy.logwarn(provider.reason + "。此次诊断日志将缺少原始数据。")
+        else:
+            rospy.loginfo("    已收到原始视觉 " + provider.label)
 
     # 先确定 origin —— 目标 z 门限需要 INITIAL_Z
     p0 = F.tele.pose.pose.position
@@ -578,7 +598,7 @@ def preflight(param_get, set_mode, param_pull=None):
 
     # origin 重取一次 (静态检查期间可能微动)
     if F.window or provider.strict:
-        state, landed = F.tele.fcu_status()
+        state, landed = F.tele.fcu_status(preflight=True)
         if (state is None or landed != 1 or state.armed or state.mode != "MANUAL" or provider.fault
                 or (F.window and not F.window.fresh(rospy.Time.now().to_sec()))):
             rospy.logerr("预检结束时机况、定位或窗户链路变化 " + provider.fault)

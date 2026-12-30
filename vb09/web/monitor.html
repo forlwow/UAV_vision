@@ -355,7 +355,7 @@
         请在同一网络环境运行 SSH 和地面检测，例如使用同一 WSL 发行版。</p>
     </div></div>
     <div class="hp-step"><div class="n">2</div><div>
-      <b class="t">预览目标和定位源</b>
+      <b class="t">预览目标和定位源（可选）</b>
       <div class="hp-in"><span class="small muted">地面站（QGC）IP</span>
         <input type="text" id="hp-gcs" spellcheck="false" placeholder="192.168.2.179"></div>
       <div id="hp-c-vins"></div>
@@ -373,7 +373,7 @@
     <div class="card-h"><h3>第二步 · 网页与地面检测</h3></div>
     <div class="hp-step"><div class="n">4</div><div>
       <b class="t">浏览器打开 <code>http://localhost:8080</code></b>
-      <p class="sub">核对页头的飞机主机名、机载启动源和任务目标。只有操作员生成脚本，机上只有一份 <code>~/fly.sh</code>。
+      <p class="sub">核对页头的飞机主机名和「起飞配置」中的机载启动源、任务目标。只有操作员生成脚本，机上只有一份 <code>~/fly.sh</code>。
         ROS 主站重启后须重启监控并重新检查实时状态。</p>
     </div></div>
     <div class="hp-step"><div class="n">5</div><div>
@@ -458,6 +458,8 @@
     <div class="hp-step"><div class="n">6</div><div>
       <b class="t">「机况检查」页：所有「不通过」都处理掉</b>
       <p class="sub">重点看 geometric_controller、设定点话题、MAVROS、定位源、静止漂移（飞机放平别碰）、电池。</p>
+      <p class="sub">MicoVIO 的启动记录只表示选择了该源。SSH 任务预检结束后会关闭 PX4 控制台。
+        MAV_ODOM_LP 为 0 时，飞行中依据 MAVROS 回传的 PX4 融合定位进行保护，无法独立确认原始视觉流是否持续更新。</p>
     </div></div>
     <div class="hp-step"><div class="n">7</div><div>
       <b class="t">在「起飞配置」校验档案并生成启动脚本</b>
@@ -468,27 +470,18 @@
 
   <div class="card">
     <div class="card-h"><h3>第四步 · 回终端 1 核对并执行脚本</h3></div>
-    <div class="hp-in">
-      <span class="small muted">档案</span>
-      <select id="hp-site"></select></div>
     <div class="hp-step"><div class="n">8</div><div>
-      <b class="t">登录飞机（不要进 tmux）</b>
-      <div id="hp-c-ssh"></div>
-    </div></div>
-    <div class="hp-step"><div class="n">9</div><div>
-      <b class="t">先核对：打印生效包络，不起飞（这一步在哪都能跑）</b>
-      <div id="hp-c-dry"></div>
-    </div></div>
-    <div class="hp-step"><div class="n">10</div><div>
-      <b class="t">起飞</b>
-      <p class="sub">推荐：在「起飞配置」点「生成启动脚本」（不存档案 / 或存为档案再生成），然后直接运行它（生成超过 60 秒、
-        或配置 / 飞行脚本在生成后被改过，会先列出配置内容并要求输入 <kbd>yes</kbd>；临时配置每次都会先把内容打出来）：</p>
+      <b class="t">复用原普通 SSH 终端，前台运行刚生成的脚本</b>
+      <p class="sub">先核对启动脚本摘要、定位源和任务方式。生成失败时不要运行旧脚本。
+        脚本自动加载 ROS 环境。脚本过期、档案或飞行脚本有变更时，须核对内容并输入 <kbd>yes</kbd> 才会继续。</p>
       <div id="hp-c-fly2"></div>
-      <p class="sub">所选档案的终端启动方式：</p>
-      <div id="hp-c-fly"></div>
       <p class="sub">窗户 check 只做联调。窗户 drive 另须输入 FLY。实飞脚本通过预检后会切 OFFBOARD、解锁、起飞。
         起飞前 <kbd>Ctrl</kbd>+<kbd>C</kbd> 可以中止；空中 <kbd>Ctrl</kbd>+<kbd>C</kbd> 会交给 PX4 自动降落（不停桨）。
         之后在本网页「监控」页看实时状态。</p>
+      <details><summary>可选 · 单独预览已保存的档案（不执行机载预检或起飞）</summary>
+        <div class="hp-in"><span class="small muted">档案</span><select id="hp-site"></select></div>
+        <div id="hp-c-dry"></div>
+      </details>
     </div></div>
   </div>
 

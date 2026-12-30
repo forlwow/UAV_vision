@@ -41,7 +41,7 @@ def _land(reason):
 
 
 def navigation_estimate(now):
-    """巡逻使用原始视觉和 PX4 局部估计，姿态和速度也必须有效。"""
+    """巡逻使用 PX4 局部估计，按定位源检查可用的原始视觉回传。"""
     return F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
 
 

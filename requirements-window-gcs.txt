@@ -1,0 +1,10 @@
+# 笔记本窗户 GCS，配套巡检组 e51caf38 的 .pt 权重。先安装匹配机器的 torch 和 torchvision。
+# 说明与本地插件自检见 docs/validation/2026-12-30-window-live.md
+numpy
+opencv-python>=4.7
+PyYAML
+Pillow
+ultralytics==8.4.259
+# 兼容原有红点、环与标定流程
+pyzmq
+msgpack

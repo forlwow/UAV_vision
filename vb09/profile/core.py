@@ -727,7 +727,7 @@ def setup(argv, g, default_sites_dir=None):
     if (report.get("localization") == "micovio" and "VISION_LOST_LAND_S" not in sets
             and ov.get("VISION_LOST_LAND_S", g.get("VISION_LOST_LAND_S", 0.)) > .6):
         ov["VISION_LOST_LAND_S"] = .6
-        report["warnings"].append("MicoVIO 将场景默认视觉断流上限收紧到 0.60 s")
+        report["warnings"].append("MicoVIO 在 MAV_ODOM_LP=1 时的被动视觉断流上限收紧到 0.60 s")
     if sets:
         ov.update(sets)                       # set 优先级最高
         if conf_ov:
@@ -888,9 +888,13 @@ def finalize(report, g):
                     )
     window = report.get("window_live")
     mico = report.get("localization") == "micovio"
+    if mico:
+        report["warnings"].append(
+            "MicoVIO 仅飞前读取 PX4 控制台。飞行监测 MAVROS 融合定位，"
+            "MAV_ODOM_LP=0 无法独立判断原始视觉断流，只有 LP=1 才额外检查视觉回传。")
     if mico and (not g.get("VISION_LOST_ENABLE") or not 0 < g.get("VISION_LOST_LAND_S", 0) <= .6
                  or g.get("GATE_ALLOW_SIM_DRIVE")):
-        report["errors"].append("MicoVIO 必须开启视觉断流保护且上限不超过 0.6 s，禁止模拟驱动")
+        report["errors"].append("MicoVIO 必须保留被动视觉回传保护配置（上限 0.6 s），禁止模拟驱动")
     if window or g.get("TARGET_KIND") == "window":
         if (not window or g.get("TARGET_KIND") != "window" or g.get("MISSION_MODE") != "dock"
                 or g.get("GATE_DOCK_D_STOP") != 4 or report.get("patrol_live") or "patrol_plan" in report

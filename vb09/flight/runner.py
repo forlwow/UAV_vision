@@ -60,7 +60,7 @@ def _verify_arm():
         return
     now = rospy.Time.now()
     if provider.strict:
-        state, landed = F.tele.fcu_status()
+        state, landed = F.tele.fcu_status(preflight=True)
         if F.land_flag.is_set() or state is None or state.armed or state.mode != "OFFBOARD" or landed != 1:
             raise RuntimeError("解锁前飞控状态未确认")
     if F.window and not F.window.fresh(now.to_sec()):
@@ -129,6 +129,10 @@ def _run(provider):
     rospy.Subscriber("/mavros/setpoint_raw/target_local",
                      PositionTarget, F.tele.set_target_local)
     report = F.site_report or {}
+    rospy.Subscriber("/mavros/estimator_status", EstimatorStatus,
+                     F.tele.set_estimator_status)
+    rospy.Subscriber("/mavros/extended_state", ExtendedState,
+                     F.tele.set_extended_state)
     provider.subscribe(F.tele)
     if report.get("window_live"):
         from vb09.flight.window_link import Link, fingerprint
@@ -139,10 +143,6 @@ def _run(provider):
         if report["window_live"] == "drive":
             if input("将执行解锁和起飞。已确认飞手、场地及接管，输入 FLY 后回车继续 > ") != "FLY":
                 return 1
-    rospy.Subscriber("/mavros/estimator_status", EstimatorStatus,
-                     F.tele.set_estimator_status)
-    rospy.Subscriber("/mavros/extended_state", ExtendedState,
-                     F.tele.set_extended_state)
     rospy.Subscriber(C.GATE_STATUS_TOPIC, String, F.gate_in.on_status, queue_size=5)
     rospy.Subscriber("/flight_ctrl/select", String, F.gate_in.on_web_select, queue_size=5)   # 网页选点 (2026-11-08)
     F.gate_in.init_select()            # /gate/select 发布器先连上; 跟踪类目标清掉桥里上一次的选点 (2026-11-09)
@@ -256,13 +256,14 @@ def _run(provider):
 
         check_startup(provider.name)
         if F.window or provider.strict:
-            state, landed = F.tele.fcu_status()
+            state, landed = F.tele.fcu_status(preflight=True)
             now = rospy.Time.now()
             est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
             if (state is None or state.armed or state.mode != "MANUAL" or landed != 1 or est is None
                     or (F.window and not F.window.fresh(now.to_sec()))
                     or (provider.strict and (F.land_flag.is_set() or est.reset_count != report["patrol_reset_count"]))):
-                raise RuntimeError("切 OFFBOARD 前机况、定位或窗户链路变化，取消起飞 " + provider.fault)
+                reason = F.tele.localization_status(now)["reason"] if provider.strict else provider.fault
+                raise RuntimeError("切 OFFBOARD 前机况、定位或窗户链路变化，取消起飞 " + reason)
         set_phase("offboard_switch")
         rospy.loginfo("[offboard] switching")
         r = set_mode(custom_mode="OFFBOARD")
@@ -284,9 +285,10 @@ def _run(provider):
         arm_with_confirm(arm_srv, verify=_verify_arm)
         rospy.logwarn("*** ARMED ***")
         if provider.strict:
-            est = F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S)
+            now = rospy.Time.now()
+            est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
             if est is None or est.reset_count != report["patrol_reset_count"]:
-                raise RuntimeError("解锁后定位失效或坐标重置，取消起飞 " + provider.fault)
+                raise RuntimeError("解锁后定位失效或坐标重置，取消起飞 " + F.tele.localization_status(now)["reason"])
 
         # ---------------- 飞行序列 ----------------
         z_top = phase_takeoff()

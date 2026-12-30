@@ -17,11 +17,11 @@ function liveSource() {
   if (!el) return;
   const active = S?.script_alive ? S.telemetry?.localization : null, startup = S?.startup_localization;
   const mismatch = [startup, active?.source].some(v => v && v !== localization);
-  el.className = "pick-desc " + (mismatch || active?.valid === false ? "bad" : "");
+  const view = localizationView(active);
+  el.className = "pick-desc " + (mismatch ? "bad" : view.cls);
   el.textContent = S?.mode === "fake" ? "模拟监控 · 不核实机载定位"
-    : `机载启动 ${sourceLabel(startup)} · 任务遥测 ${sourceLabel(active?.source)}` +
-      (mismatch ? " · 与所选定位不一致" : active?.valid ? " · 有效" : " · 待机载预检") +
-      (active?.fault || active?.reason ? " · " + (active.fault || active.reason) : "");
+    : `机载启动 ${sourceLabel(startup)} · 任务遥测 ${sourceLabel(active?.source)} · ` +
+      (mismatch ? "与所选定位不一致" : view.detail);
 }
 const isPatrolPreview = r => !!r?.derived?.patrol?.preview_only;
 
@@ -405,6 +405,8 @@ let LAST_PV = null;       // 最近一次预览结果, 窗口尺寸变化时重�
 function previewNotices(r) {
   const notes = ["仅做静态校验（dry-run），未执行实机预检。"];
   if (r.localization) notes.push(`定位 ${sourceLabel(r.localization)}${r.window_live ? " · 窗户 " + r.window_live : ""}。`);
+  if (r.localization === "micovio")
+    notes.push("MAV_ODOM_LP=0 时只监测 MAVROS 融合定位，无法独立确认原始视觉流。回传模式由 SSH 任务预检核实。");
   if (r.monitor_mode === "fake") notes.push("监控服务使用模拟数据。");
   const p = r.params || {}, cfg = r.launcher_height_sources || r.height_sources;
   const cm = v => Number((100 * v).toPrecision(6));
@@ -502,8 +504,7 @@ function renderPreview(r) {
                            lim: d.phase_envelope && d.phase_envelope.takeoff ? d.phase_envelope.takeoff[0] : null,
                            marks: pvw.marks ? pvw.marks(d) : null});
     drawHeight($("#pv-h"), {d, z: d.takeoff_height});
-    const pe = d.phase_envelope || {};
-    const t = d.timeouts || {}, s = d.speeds || {}, sf = d.safety || {};
+    const sf = d.safety || {};
     const row = (k, val) => `<dt>${k}</dt><dd class="num">${val}</dd>`;
     const hc = d.height_protection;
     const heightRows = hc ? [
@@ -520,7 +521,9 @@ function renderPreview(r) {
         ? row("起飞净空上限", `${fx(hc.agl_takeoff_max_m, 2)} m`) : "",
       hc.agl_landing === "激光辅助" ? row("降落交接净空", `${fx(hc.agl_land_handoff_m, 2)} m`) : "",
     ].join("") : "";
-    $("#pv-env").innerHTML = pvw.rows(d, row) + heightRows;
+    $("#pv-env").innerHTML = pvw.rows(d, row) + row("安全", `倾角停桨 ${fx(sf.MAX_TILT_DEG, 0)}° · ` +
+      (r.localization === "micovio" ? "仅 MAV_ODOM_LP=1 时监测原始视觉断供 " : "视觉断供 ") +
+      `${fx(sf.VISION_LOST_LAND_S)} s`) + heightRows;
   } else { $("#pv-env").innerHTML = ""; prep($("#pv-top")); prep($("#pv-h")); }
   $("#pv-applied").innerHTML = (r.applied || []).map(([k, v]) => `<div>${esc(k)} = ${esc(v)}</div>`).join("") || '<span class="muted">（无，全是代码默认值）</span>';
   $("#pv-lines").innerHTML = (r.lines || []).map(l => `<li>${esc(l)}</li>`).join("");
@@ -553,7 +556,7 @@ function takeoffTimeoutText(d) {
   return active ? `等待离地 ${timeout} s · 爬升 ${climb} s` : `起飞 ${timeout} s`;
 }
 function dockEnvRows(d, row) {
-  const k = d.dock || {}, pe = d.phase_envelope || {}, sf = d.safety || {}, t = d.timeouts || {};
+  const k = d.dock || {}, pe = d.phase_envelope || {}, t = d.timeouts || {};
   const fitTxt = nz(k.d) && nz(d.xy_soft)
     ? (k.d <= d.xy_soft + 1e-9 ? `目标在起飞点前 ≤ ${fx(k.d + d.xy_soft)} m 都能停到（停靠点要在水平范围内）`
                                : "") : "";
@@ -570,7 +573,6 @@ function dockEnvRows(d, row) {
              : row("上下扫描", "不扫（没有法向时按视线停靠）"),
     row("速度硬限", `gate ${fx(pe.gate && pe.gate[1])} m/s（按摆位速度）`),
     row("时间", `${takeoffTimeoutText(d)} · 降落 ${fx(t.DESCEND_TIMEOUT, 0)} s`),
-    row("安全", `倾角停桨 ${fx(sf.MAX_TILT_DEG, 0)}° · 视觉断供 ${fx(sf.VISION_LOST_LAND_S)} s`),
     `<dt></dt><dd class="small muted">俯视图：目标画在起飞点正前方停靠距离处（示意），此时停靠点就是起飞点</dd>`,
   ].join("");
 }
@@ -581,7 +583,7 @@ function dockMarks(d) {
 }
 // ★2026-10-19 穿环 (stage12) 的包络核对表。字段见 flight_profile._derived_gate
 function gateEnvRows(d, row) {
-  const g = d.gate || {}, st = d.site || {}, pe = d.phase_envelope || {}, sf = d.safety || {};
+  const g = d.gate || {}, st = d.site || {}, pe = d.phase_envelope || {};
   const t = d.timeouts || {};
   const ch = (Array.isArray(d.speed_chain) ? d.speed_chain : []).filter(x => Array.isArray(x) && nz(x[1]));
   const m = ch.length ? ch.reduce((a, b) => (b[1] < a[1] ? b : a), ch[0]) : null;
@@ -606,7 +608,6 @@ function gateEnvRows(d, row) {
     ch.length ? row("速度上限链", ch.map(x => `${esc(x[0])} ${fx(x[1])}`).join(" · ") +
                     (m ? ` → <b class="warn">实际 ≤ ${fx(m[1])} m/s（瓶颈：${esc(m[0])}）</b>` : "")) : "",
     row("时间", `${takeoffTimeoutText(d)} · 降落 ${fx(t.DESCEND_TIMEOUT, 0)} s`),
-    row("安全", `倾角停桨 ${fx(sf.MAX_TILT_DEG, 0)}° · 视觉断供 ${fx(sf.VISION_LOST_LAND_S)} s`),
     `<dt></dt><dd class="small muted">以上按"正对进入"估算；起飞后按环的实际位置重新规划，场地放不下会自动降速</dd>`,
   ].join("");
 }

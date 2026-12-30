@@ -329,12 +329,23 @@ def main():
     group.add_argument("--dry-run", action="store_true")
     group.add_argument("--live", action="store_true")
     parser.add_argument("--plugin", type=Path)
+    parser.add_argument("--check-plugin", action="store_true",
+                        help="仅 ground --dry-run。执行可信本地插件，预热并检测一张空白图，不连接飞机")
     args = parser.parse_args()
+    if args.check_plugin and (not args.dry_run or args.side != "ground"):
+        parser.error("--check-plugin 仅用于 ground --dry-run")
     rig = StereoRig.from_file(str(ROOT / "stereo_calib.yaml"), (1920, 1080), .5)
     print("窗户链路", fingerprint()[:16], rig.size, "基线", rig.B, flush=True)
     if args.side == "ground" and (not args.plugin or not args.plugin.is_file()):
         parser.error("ground 需要 --plugin 指定巡检组 inspection.py")
     if args.dry_run:
+        if args.check_plugin:
+            with InspectionWorker(args.plugin, CFG) as worker:
+                worker.detect(np.zeros((540, 960, 3), np.uint8), dict(
+                    v=1, task_id="offline-check", attempt_id=1, calib_id="offline",
+                    seq=1, t_cap=1., size=[960, 540], view="left_rect", four_corners=True,
+                    waypoint_id="offline", sector_index=0))
+            print("巡检插件已完成预热和单帧推理。未检查显示器、通信或检测精度。")
         return
     if args.side == "air":
         air(rig, Path.home() / "uav_logs" / "window")

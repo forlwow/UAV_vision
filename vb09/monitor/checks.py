@@ -225,21 +225,37 @@ def localization_checks(add, s, requested=None):
     sources = {v for v in (requested, startup, active) if v}
     mismatch = len(sources) > 1 or bool(sources - set(labels))
     value = "网页 %s · 启动 %s · 任务 %s" % tuple(labels.get(v, "未核实") for v in (requested, startup, active))
+    # 启动记录只表示选择。MAVROS 的局部位姿和 LP=0 的融合回传均不能证明原始视觉正在更新。
+    source = active or startup or requested or "vins"
+    checked = active == "micovio" and loc.get("preflight_checked") is True
+    lp = loc.get("mav_odom_lp") if checked else None
     if mismatch:
         add("定位源", "fail", value, "定位源不一致或记录无效，落地上锁后核对机载服务。")
+    elif source == "micovio" and not checked:
+        add("定位源", "fail" if loc.get("fault") else "warn", value,
+            loc.get("fault") or loc.get("reason") or "等待 SSH 任务核实 MicoVIO 定位源。")
     elif loc:
         ok = loc.get("valid") is True and not loc.get("fault")
+        if source == "micovio":
+            ok = ok and loc.get("px4_valid") is True and (
+                lp == 0 or (lp == 1 and loc.get("visual_valid") is True))
+        good = "MAVROS 融合定位有效" if source == "micovio" else "任务遥测有效"
         add("定位源", "ok" if ok else "fail", value,
-            loc.get("fault") or loc.get("reason") or ("任务遥测有效" if ok else "等待任务核对视觉和局部定位"))
+            loc.get("fault") or loc.get("reason") or (good if ok else "定位状态未核实"))
     else:
         add("定位源", "info" if startup else "warn", value, "等待 SSH 任务预检核对实时定位。")
-    # 单独监控时缺少启动记录，仍可核对原生 VINS 的输入频率。
-    source = active or startup or requested or "vins"
     if source == "micovio":
-        conflict = any(s["rates"].get(k) for k in ("vins", "vision_pose"))
-        add("MicoVIO / UART2", "fail" if conflict else "info",
-            "检测到竞争视觉输入" if conflict else "由飞控接收，独立于 ROS VINS",
-            "须由任务预检核对 UART2 对端、视觉回传和融合，局部位姿有数据不足以证明定位有效。")
+        if any(s["rates"].get(k) for k in ("vins", "vision_pose")):
+            add("MicoVIO / UART2", "fail", "检测到竞争视觉输入", "落地上锁后排查 VINS 和视觉桥。")
+        elif not checked:
+            add("MicoVIO / UART2", "info", "来源预检未核实", "启动记录和局部位姿不能证明 UART2 视觉输入有效。")
+        elif lp == 0:
+            add("MicoVIO / UART2", "info", "来源预检通过 · MAV_ODOM_LP=0",
+                "预检后关闭 PX4 控制台。飞行中使用 MAVROS 融合定位保护，无法独立确认原始视觉流。")
+        elif lp == 1 and loc.get("visual_valid") is True:
+            add("MicoVIO / UART2", "ok", "来源预检通过 · MAV_ODOM_LP=1", "任务收到有效的原始视觉回传。")
+        else:
+            add("MicoVIO / UART2", "fail", "原始视觉回传未核实", "请核对任务遥测和回传模式。")
     return source
 
 

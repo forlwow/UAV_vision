@@ -300,6 +300,25 @@ function monitorSource(s) {
   return s.script_alive && s.telemetry ? "ROS 脚本遥测" : "ROS · 无新鲜脚本遥测";
 }
 
+// 启动选择、来源预检、飞行中的融合定位与原始回传是不同的证据。
+function localizationView(loc) {
+  if (!loc) return {cls: "dim", detail: "等待任务预检"};
+  if (loc.fault) return {cls: "bad", detail: loc.fault};
+  if (loc.source === "micovio") {
+    if (loc.preflight_checked !== true)
+      return {cls: "warn", detail: "来源预检未核实" + (loc.reason ? " · " + loc.reason : "")};
+    if (loc.valid !== true || loc.px4_valid !== true)
+      return {cls: "bad", detail: loc.reason || "融合定位未核实"};
+    if (loc.mav_odom_lp === 0)
+      return {cls: "info", detail: "仅 MAVROS 融合定位 · 无法独立确认原始视觉流"};
+    if (loc.mav_odom_lp === 1 && loc.visual_valid === true)
+      return {cls: "ok", detail: "融合定位和原始视觉回传有效"};
+    return {cls: "bad", detail: "原始视觉回传未核实"};
+  }
+  return {cls: loc.valid === false ? "bad" : loc.valid ? "ok" : "dim",
+          detail: loc.reason || (loc.valid ? "任务遥测有效" : "等待任务预检")};
+}
+
 function onState() {
   const t = tel();
   // 飞机主机名: 同时开两条隧道 (8080 / 8081) 时一眼看出这一页是哪架
@@ -341,9 +360,9 @@ function onState() {
   }
   const loc = t?.localization;
   const mismatch = loc && S.startup_localization && S.startup_localization !== loc.source;
-  setChip("#c-z", loc ? sourceLabel(loc.source) : "未核实",
-    mismatch || loc?.fault || loc?.valid === false ? "bad" : loc?.valid ? "ok" : "dim",
-    mismatch ? "启动与任务定位不一致" : loc?.fault || loc?.reason || (loc?.valid ? "任务遥测有效" : "等待任务预检"));
+  const view = localizationView(loc);
+  setChip("#c-z", sourceLabel(loc?.source), mismatch ? "bad" : view.cls,
+    mismatch ? "启动与任务定位不一致" : view.detail);
   liveSource();
   // 飞控
   const mv = S.mavros || {};

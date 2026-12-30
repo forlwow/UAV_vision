@@ -20,7 +20,7 @@ import rospy
 
 import window_live as live
 from tools.window_seed.fpv_ui import render
-from vb09.flight import config as C, runner
+from vb09.flight import config as C, preflight, runner
 from vb09.flight.ctx import F
 from vb09.flight.micovio import VisualStream
 from vb09.flight.mission import MissionCtx
@@ -37,6 +37,39 @@ def row(**values):
 
 
 class Permissions(unittest.TestCase):
+    def test_first_landed_message_wait_is_bounded_and_ground_only(self):
+        state = NS(armed=False, mode="MANUAL")
+        with patch.object(F, "tele", Mock()) as tele, patch.object(preflight.time, "sleep") as sleep:
+            tele.fcu_status.side_effect = [(state, None), (state, 1), (state, 1)]
+            self.assertTrue(preflight._ready_for_source_check())
+            tele.fcu_status.assert_called_with(preflight=True)
+            sleep.assert_called_once()
+            sleep.reset_mock()
+            for bad in ((state, 2), (None, None), (NS(armed=True), None), (NS(armed=False, mode="OFFBOARD"), None)):
+                tele.fcu_status.side_effect = [bad]
+                self.assertFalse(preflight._ready_for_source_check())
+            sleep.assert_not_called()
+            tele.fcu_status.side_effect = [(state, None)]
+            with patch.object(preflight.time, "monotonic", side_effect=[0., 3.]):
+                self.assertFalse(preflight._ready_for_source_check())
+
+
+    def test_plugin_smoke_requires_explicit_offline_ground(self):
+        argv = ["window_live.py", "ground", "--plugin", __file__]
+        with patch.object(live, "InspectionWorker") as create, patch.object(live, "ground") as ground, \
+                patch.object(live, "air") as air:
+            with patch.object(sys, "argv", argv + ["--dry-run"]):
+                live.main()
+            for args in (argv + ["--live"], ["window_live.py", "air", "--dry-run"]):
+                with patch.object(sys, "argv", args + ["--check-plugin"]), self.assertRaises(SystemExit):
+                    live.main()
+            create.assert_not_called()
+            with patch.object(sys, "argv", argv + ["--dry-run", "--check-plugin"]):
+                live.main()
+            create.return_value.__enter__.return_value.detect.assert_called_once()
+            ground.assert_not_called()
+            air.assert_not_called()
+
     def test_profile_requires_pair_and_protections(self):
         base = [sys.executable, "stage14_mission.py", "--sites-dir", "config", "--dry-run", "--json"]
         site = ["--site", "window_4m"]

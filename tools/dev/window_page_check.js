@@ -168,6 +168,40 @@ async function check() {
     await $('[data-pick="target"][data-v="窗户"]').click();
     await $('[data-localization="micovio"]').click();
     await $("#pv-verdict.ok").filter({hasText:"MicoVIO · 窗户 check"}).waitFor();
+    assert.match(await $("#pv-verdict").textContent(), /无法独立确认原始视觉流/);
+    assert.match(await $("#pv-env").textContent(), /仅 MAV_ODOM_LP=1 时监测原始视觉断供/);
+    // 同步渲染模拟的飞行遥测。旧遥测、预检中及 LP=0 都不能显示原始流有效。
+    const states = await page.evaluate(() => {
+      const prev = S;
+      function read(change, alive=true) {
+        const loc = {source:"micovio", valid:true, px4_valid:true, visual_valid:false,
+                     preflight_checked:true, mav_odom_lp:0, ...change};
+        S = {...prev, mode:"ros", startup_localization:"micovio", script_alive:alive,
+             telemetry:{...prev.telemetry, localization:loc}};
+        onState();
+        renderSafety(tel());
+        return {source:$("#cfg-live-source").textContent, chip:$("#c-z").title,
+                cls:chipCls("#c-z"), safety:$("#saf-rows").textContent};
+      }
+      try {
+        return {pending:read({preflight_checked:undefined}), stale:read({}, false),
+                fused:read({}), fault:read({valid:false, fault:"融合定位故障"}),
+                raw:read({mav_odom_lp:1, visual_valid:true})};
+      } finally { S = prev; onState(); }
+    });
+    assert.match(states.pending.source, /来源预检未核实/);
+    assert.match(states.stale.source, /等待任务预检/);
+    assert.match(states.fused.chip, /仅 MAVROS 融合定位.*无法独立确认原始视觉流/);
+    assert.match(states.fused.source, /无法独立确认原始视觉流/);
+    assert.match(states.fused.safety, /无法独立确认原始流/);
+    for (const state of [states.pending, states.stale, states.fused]) {
+      assert.notEqual(state.cls, "ok");
+      assert.doesNotMatch(state.safety, /视觉断供/);
+    }
+    assert.equal(states.fault.cls, "bad");
+    assert.match(states.fault.source, /融合定位故障/);
+    assert.match(states.raw.chip, /原始视觉回传有效/);
+    assert.match(states.raw.safety, /视觉断供/);
     assert.equal(await $('[data-k="dock_dist"]').inputValue(), "4");
     await $('[data-window-live="drive"]').click();
     await $("#pv-verdict.ok").filter({hasText:"窗户 drive"}).waitFor();
@@ -176,6 +210,9 @@ async function check() {
     await $("#pv-verdict.ok").filter({hasText:"MicoVIO · 窗户 check"}).waitFor();
     await $('[data-tab="help"]').click();
     await $("#hp-c-start").filter({hasText:"--target window --localization micovio -y"}).waitFor();
+    assert.doesNotMatch(await $("#hp-c-start").textContent(), /source|_common/);
+    assert.equal(await $("#hp-c-fly2 code").textContent(), "~/fly.sh");
+    assert.equal(await $("#hp-c-start code").evaluate(el => el.scrollWidth <= el.clientWidth), true);
     assert.match(await $("#hp-c-tunnel").textContent(), /8080.*5568/);
     assert.match(await $("#hp-c-bridge").textContent(), /gcs_gate.py --target window --mode 2/);
     await $('[data-tab="cfg"]').click();

@@ -648,7 +648,7 @@ def _start_line(gt):
     return "起跑点        动态: 离环 [%.2f, %.2f] m 就地起跑, 近了后退 / 远了前进" % (lo, hi)
 
 
-def _gate_lines(g, d):
+def _gate_lines(g, d, localization=None):
     """穿环包络核对表 (dry-run 文本 / site_config.txt 共用)。"""
     gt = d.get("gate") or {}
     pe = d.get("phase_envelope") or {}
@@ -706,9 +706,11 @@ def _gate_lines(g, d):
     if "gate" in pe:
         L.append("阶段包络      gate %.2f m / %.2f m/s" % tuple(pe["gate"]))
     s = d["safety"]
-    L.append("安全          倾角停桨 %.0f°  去抖 %.2fs  (冲刺段 %s° / %ss)  视觉断供 %.2fs 后缓降"
+    visual = ("融合定位保护，只有 MAV_ODOM_LP=1 时另查视觉断供 %.2fs"
+              if localization == "micovio" else "视觉断供 %.2fs 后缓降")
+    L.append("安全          倾角停桨 %.0f°  去抖 %.2fs  (冲刺段 %s° / %ss)  %s"
              % (s["MAX_TILT_DEG"], s["FATAL_CONFIRM_S"], _c._fmt(s.get("GATE_DASH_TILT_DEG")),
-                _c._fmt(s.get("GATE_DASH_TILT_CONFIRM_S")), s["VISION_LOST_LAND_S"]))
+                _c._fmt(s.get("GATE_DASH_TILT_CONFIRM_S")), visual % s["VISION_LOST_LAND_S"]))
     sw = d["switches"]
     if "dash" in act:
         L.append("开关          影子 %s  假数据驱动 %s  冲刺前按 G %s  虚拟环 %s m  必须有法向 %s"
@@ -754,7 +756,7 @@ def _print_envelope_gate(report, g, d):
             print("      %-22s = %s" % (k, _c._fmt(v)))
     print("-" * 78)
     print("生效包络核对表:")
-    for l in _gate_lines(g, d):
+    for l in _gate_lines(g, d, report.get("localization")):
         print("    " + l)
     if report["warnings"]:
         print("-" * 78)
@@ -782,7 +784,7 @@ def _site_config_text_gate(report, g, d, extra=None):
         L.append("  %-22s = %s" % (k, _c._fmt(v)))
     L.append("")
     L.append("[生效包络]")
-    L += ["  " + x for x in _gate_lines(g, d)]
+    L += ["  " + x for x in _gate_lines(g, d, report.get("localization"))]
     L.append("")
     L.append("[全部生效参数]")
     for k, v in _c._params_dict(g).items():

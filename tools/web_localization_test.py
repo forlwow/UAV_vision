@@ -33,8 +33,13 @@ class WebLocalization(unittest.TestCase):
                                     task="gate", task_src="test", launcher=str(self.script), launcher_max_age=60, fake=True)
         self.window = launcher.fp.load_site("window_4m", str(ROOT / "config"))[0]
         self.body = dict(knobs=self.window, localization="micovio", window_live="check")
+        # 由真实 uav_source_ros 加载临时 overlay。替身验证 exec 保持原 SSH 进程号。
+        self.overlay = self.home / "program/UAV/devel/setup.bash"
+        self.overlay.parent.mkdir(parents=True)
+        self.overlay.write_text('export TEST_ROS_PID=$$\nexport PATH="$HOME:$PATH"\n', encoding="utf-8")
         stub = self.home / "python3"
-        stub.write_text('#!/bin/sh\nprintf "arg=%s\\n" "$@"\n', encoding="utf-8")
+        stub.write_text('#!/bin/sh\n[ "$TEST_ROS_PID" = "$$" ] || exit 42\nprintf "arg=%s\\n" "$@"\n',
+                        encoding="utf-8")
         stub.chmod(0o755)
 
     def post(self, path, body):
@@ -76,6 +81,18 @@ class WebLocalization(unittest.TestCase):
                     if mode:
                         self.assertEqual(argv[argv.index("--window-live") + 1], mode)
 
+    def test_ros_setup_failure_and_changed_profile_stop_before_exec(self):
+        self.record.write_text("micovio")
+        self.assertEqual(self.post("launcher_temp", self.body)[0], 200)
+        self.overlay.write_text("return 1\n")
+        self.assertEqual(self.run_stub(expected=1), [])
+        self.overlay.write_text("export TEST_ROS_PID=$$\n")
+        config = Path(launcher.TEMP_DIR) / (launcher.TEMP_SITE + ".conf")
+        with config.open("a") as stream:
+            stream.write("# changed after preview\n")
+        self.assertTrue(launcher.launcher_status(self.args)["conf_changed"])
+        self.assertEqual(self.run_stub(expected=1), [])
+
     def test_saved_window_profile_requires_fresh_choice(self):
         code, result = self.post("save", dict(self.body, name="single", launcher=True))
         self.assertEqual(code, 200, result)
@@ -97,7 +114,8 @@ class WebLocalization(unittest.TestCase):
             self.assertEqual(self.post("launcher_temp", dict(self.body, **changes))[0], 422)
         self.assertFalse(self.script.exists())
 
-    def test_mismatch_at_preview_generation_and_execution(self):
+    @patch("vb09.monitor.launcher.shutil.which", return_value=None)
+    def test_mismatch_at_preview_generation_and_execution(self, _which):
         self.args.fake = False
         self.record.write_text("vins")
         _, preview = self.post("preview", self.body)
@@ -123,6 +141,38 @@ class WebLocalization(unittest.TestCase):
         self.assertIn("MicoVIO / UART2", [row["name"] for row in rows])
         rows = checks.run_checks(self.args, localization="vins")
         self.assertEqual(next(row["status"] for row in rows if row["name"] == "定位源"), "fail")
+
+    def test_micovio_preflight_fusion_and_raw_evidence(self):
+        def query(loc, alive=True, conflict=False):
+            state = dict(startup_localization="micovio", script_alive=alive,
+                         telemetry={"localization": loc}, rates={"vins": 8 if conflict else 0})
+            rows = {}
+            checks.localization_checks(
+                lambda name, status, value, detail: rows.update({name: (status, value + " " + detail)}),
+                state, "micovio")
+            return rows["定位源"], rows["MicoVIO / UART2"]
+
+        fused = dict(source="micovio", valid=True, px4_valid=True, visual_valid=False,
+                     preflight_checked=True, mav_odom_lp=0)
+        for loc, alive in ((fused, False), (dict(fused, preflight_checked=False), True),
+                           (dict(source="micovio", valid=True), True)):
+            source, uart = query(loc, alive)
+            self.assertEqual(source[0], "warn")
+            self.assertIn("预检未核实", uart[1])
+            self.assertNotIn("预检通过", uart[1])
+        source, uart = query(fused)
+        self.assertEqual(source[0], "ok")
+        self.assertIn("融合定位有效", source[1])
+        self.assertIn("无法独立确认原始视觉流", uart[1])
+        self.assertEqual(query(fused, conflict=True)[1][0], "fail")
+        self.assertEqual(query(dict(fused, fault="定位失效"))[0][0], "fail")
+        self.assertEqual(query(dict(fused, px4_valid=False))[0][0], "fail")
+        for lp in (None, 1):
+            source, uart = query(dict(fused, mav_odom_lp=lp))
+            self.assertEqual((source[0], uart[0]), ("fail", "fail"))
+        source, uart = query(dict(fused, mav_odom_lp=1, visual_valid=True))
+        self.assertEqual((source[0], uart[0]), ("ok", "ok"))
+        self.assertIn("有效的原始视觉回传", uart[1])
 
     def test_window_receipt_is_read_only(self):
         store = Store()

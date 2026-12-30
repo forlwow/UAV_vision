@@ -7,6 +7,7 @@ vb09/flight/safety.py —— 安全监控线程 (FATAL 停桨 / LAND 缓降判�
 """
 
 import math
+import time
 
 import numpy as np
 import rospy
@@ -37,8 +38,21 @@ class Debounce:
 
     def __init__(self, hold_s):
         self.hold = float(hold_s)
-        self._since = None
+        self._since = self._last_sample = None
         self.n = 0            # 当前连续超限次数 (诊断用)
+
+    def sample(self, violated, stamp):
+        """严格定位按不同样本的时间跨度确认超限，缺测或间隔过长须重新确认。"""
+        previous, self._last_sample = self._last_sample, stamp
+        if stamp is None or not violated:
+            return self.check(False, stamp)
+        if previous is not None:
+            dt = (stamp - previous).to_sec()
+            if dt == 0:
+                return False
+            if dt < 0 or dt > C.POSE_STALE_SEC:
+                self.check(False, stamp)
+        return self.check(True, stamp)
 
     def check(self, violated, now):
         if not violated:
@@ -90,10 +104,16 @@ def safety_monitor():
             dy = pose.pose.position.y - F.INITIAL_Y
             horiz = float(np.hypot(dx, dy))
 
-            tilt = tilt_deg_from_quat(pose.pose.orientation)
+            if provider.strict:
+                tilt, attitude_stamp, fence_stamp = F.tele.safety_samples(now, pose)
+                confirm = Debounce.sample
+            else:
+                tilt = tilt_deg_from_quat(pose.pose.orientation)
+                attitude_stamp = fence_stamp = now
+                confirm = Debounce.check
 
             # 高度围栏 (去抖后 → LAND)
-            if deb_height.check(dz > C.MAX_HEIGHT, now):
+            if confirm(deb_height, dz > C.MAX_HEIGHT, fence_stamp):
                 msg = (f"height {dz:.2f}m > {C.MAX_HEIGHT}m "
                        f"(持续{C.FATAL_CONFIRM_S:.2f}s)")
                 if C.FENCE_VIOLATION_LANDS:
@@ -103,7 +123,7 @@ def safety_monitor():
                     break
 
             # 水平围栏 (去抖后 → LAND)
-            if deb_horiz.check(horiz > horiz_lim, now):
+            if confirm(deb_horiz, horiz > horiz_lim, fence_stamp):
                 msg = (f"horiz drift {horiz:.2f}m > {horiz_lim:.2f}m "
                        f"(phase={F.phase_ref[0]}, 持续{C.FATAL_CONFIRM_S:.2f}s)")
                 if C.FENCE_VIOLATION_LANDS:
@@ -116,8 +136,8 @@ def safety_monitor():
             # 冲刺段 (按 G 之后) 换成 GATE_DASH_TILT_DEG: 急刹 + 撞纸的短时大倾角不该停桨
             t_lim, t_hold = tilt_limit()
             db_on, db_off = (deb_tilt_dash, deb_tilt) if F.dash_tilt_on[0] else (deb_tilt, deb_tilt_dash)
-            db_off.check(False, now)
-            if db_on.check(tilt > t_lim, now):
+            confirm(db_off, False, attitude_stamp)
+            if confirm(db_on, tilt is not None and tilt > t_lim, attitude_stamp):
                 request_abort(f"tilt {tilt:.1f}deg > {t_lim:.0f}deg "
                               f"(持续{t_hold:.2f}s{', 冲刺段' if F.dash_tilt_on[0] else ''})")
                 break
@@ -133,7 +153,10 @@ def safety_monitor():
                                   f"{(t_hold if nm == '姿态' else C.FATAL_CONFIRM_S):.2f}s 观察期, 恢复则忽略")
                     warned[nm] = True
                 elif db.n == 0 and warned.get(nm):
-                    rospy.loginfo(f"[safety] {nm}已回到带内 — 观察期解除")
+                    if (attitude_stamp if nm == "姿态" else fence_stamp) is None:
+                        rospy.logwarn(f"[safety] {nm}缺少新鲜样本，停止累计超限时间")
+                    else:
+                        rospy.loginfo(f"[safety] {nm}已回到带内 — 观察期解除")
                     warned[nm] = False
 
         # ---------- LAND ----------
@@ -157,7 +180,7 @@ def safety_monitor():
         # 视觉源断供 (见 VISION_LOST_LAND_S 注释)
         # 视觉源断供后 EKF2 仍可继续输出，只能用原始观测的接收时间。
         # 已解锁才判: 没解锁时视觉没起来无所谓, preflight 已经报过。
-        if C.VISION_LOST_ENABLE and state is not None and state.armed:
+        if provider.raw_required and C.VISION_LOST_ENABLE and state is not None and state.armed:
             _, odom_time = F.tele.snap_visual()
             if odom_time is not None:
                 odom_age = (now - odom_time).to_sec()
@@ -200,7 +223,8 @@ def safety_monitor():
                   "max_height": _f(C.MAX_HEIGHT), "max_tilt": _f(tilt_limit()[0]),
                   "max_tilt_base": _f(C.MAX_TILT_DEG), "max_tilt_dash": _f(C.GATE_DASH_TILT_DEG),
                   "dash_tilt": bool(F.dash_tilt_on[0]),
-                  "pose_stale": _f(C.POSE_STALE_SEC), "vision_lost": _f(C.VISION_LOST_LAND_S),
+                  "pose_stale": _f(C.POSE_STALE_SEC),
+                  "vision_lost": _f(C.VISION_LOST_LAND_S) if provider.raw_required else None,
                   "jump_max": _f(C.POSE_JUMP_MAX), "jump": _f(jump),
                   "deb": {"height": deb_height.n, "horiz": deb_horiz.n,
                           "tilt": (deb_tilt_dash if F.dash_tilt_on[0] else deb_tilt).n},
@@ -210,7 +234,7 @@ def safety_monitor():
                 _t["dz"] = _f(_zu - F.INITIAL_Z)
                 _t["horiz"] = _f(math.hypot(pose.pose.position.x - F.INITIAL_X,
                                             pose.pose.position.y - F.INITIAL_Y))
-                _t["tilt"] = _f(tilt_deg_from_quat(pose.pose.orientation))
+                _t["tilt"] = _f(tilt)
             if pose_time is not None:
                 _t["pose_age"] = _f((now - pose_time).to_sec())
             _, _ot = F.tele.snap_visual()
@@ -225,4 +249,8 @@ def safety_monitor():
         except Exception:
             pass
 
-        rate.sleep()
+        if provider.strict:
+            # ROS 时钟冻结或回拨时仍须检查单调时钟超时。
+            time.sleep(1. / C.MONITOR_HZ)
+        else:
+            rate.sleep()
