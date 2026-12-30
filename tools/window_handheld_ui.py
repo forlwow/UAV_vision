@@ -47,6 +47,8 @@ def _mark(image, x, y, i):
 
 
 def render(left, right, state):
+    if "long" in state:
+        return _long_view(left, right, state)
     # 重用左目轮廓和测距栏。隐藏任务键、授权和离线模拟时钟的提示。
     shown = dict(state, age_ms=None)
     if state["evidence"]["source_geometry"] in ("missing", "rejected"):
@@ -119,3 +121,60 @@ def render(left, right, state):
     else:
         ui._label(side, (14, 634), "只记录结果，机体由人移动", "Move by hand only", ui._MUTED, 16)
     return np.hstack((main, side))
+
+
+_LONG_HINTS = {
+    "select": ("点左图单个高分框", "Click a single box"),
+    "lock": ("远距锁定 · 保持目标可见", "Locked / keep in view"),
+    "weak": ("弱匹配或多框 · 等待复核", "Weak / ambiguous"),
+    "coast": ("短时预测 · 不交接", "Prediction only"),
+    "lost": ("跟踪丢失 · C 重选", "Lost / C to reset"),
+    "steady": ("请停稳，等待同窗复核", "Hold steady for stereo"),
+    "pane": ("停稳后点框内目标单格", "Click pane in box"),
+    "handoff": ("已选中原格 · 等待双目测距", "Checking stereo"),
+}
+
+
+def _long_view(left, right, state):
+    info = state["long"]
+    status, box = info["status"], info["box"]
+    canvas = np.full((662, 960 + SIDE, 3), ui._INK, np.uint8)
+    scene = canvas[ui._TOP:ui._TOP+540, :960]
+    scene[:] = left
+    color = (ui._RED if status == "lost" else ui._GOLD if status in ("coast", "weak", "pane")
+             else ui._GREEN)
+    for b in info["high"]:
+        ui._box(scene, np.rint(b).astype(int), ui._GOLD)
+    if box is not None:
+        ui._box(scene, np.rint(box).astype(int), color, status == "coast")
+        center = tuple(np.rint(np.reshape(box, (2, 2)).mean(axis=0)).astype(int))
+        cv2.drawMarker(scene, center, color, cv2.MARKER_CROSS, 14, 2)
+    top = canvas[:ui._TOP, :960]
+    ui._label(top, (16, 24), "手持测试  /  不发控制指令", "HANDHELD  /  NO CONTROL", ui._GREEN, 17)
+    ui._label(top, (280, 24), "远距选窗" if status == "select" else "远距跟踪", "AdvTracker", ui._GOLD, 18)
+    hint = _LONG_HINTS[status]
+    if status == "select" and not info["high"]:
+        hint = ("暂无高分框 · 请靠近再选", "No strong box yet")
+    ui._label(top, (424, 24), *hint, color, 17)
+    ui._label(top, (727, 24), "C 重选    Esc 退出", "C reset    Esc exit", ui._MUTED, 16)
+    side = canvas[:, 960:]
+    side[:] = (46, 35, 28)
+    side[48:278] = cv2.resize(right, (SIDE, 230), interpolation=cv2.INTER_AREA)
+    ui._label(side, (14, 24), "右目  /  等待双目交接", "RIGHT  /  Waiting for stereo", size=17)
+    ui._label(side, (14, 316), "巡检组远距跟踪   AdvTracker", "Long range   AdvTracker", size=18)
+    source = info["source"].upper()
+    ui._label(side, (14, 361), "当前关联     " + source, "Match   " + source, color, 17)
+    px = "--" if box is None else "%.1f px" % (box[2]-box[0])
+    ui._label(side, (14, 405), "框宽            " + px, "Box width   " + px, size=17)
+    width = "%g m" % info["width_m"]
+    ui._label(side, (14, 449), "标称窗宽     " + width, "Window width   " + width, size=17)
+    depth = "--" if info["approx_m"] is None else "%.1f m" % info["approx_m"]
+    ui._label(side, (14, 493), "单目粗估     " + depth, "Mono estimate   " + depth, ui._GOLD, 19)
+    ui._label(side, (14, 540), "窗宽和斜视角会影响估距", "Width and angle affect range", ui._MUTED, 16)
+    ui._label(side, (14, 600), "双目测距与精锁尚未开始", "No stereo range or lock yet", size=16)
+    foot = canvas[-74:, :960]
+    ui._label(foot, (16, 20), "约 15 m 内停稳后自动复核，也可停稳按 T 尝试交接",
+              "Stop within ~15 m for review or press T while still", size=17)
+    ui._label(foot, (16, 52), "只交接当前唯一匹配的窗格。未得到双目复核前不试算抵近。",
+              "Unique pane and fresh stereo required for approach simulation", ui._MUTED, 16)
+    return canvas

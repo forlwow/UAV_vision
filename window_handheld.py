@@ -18,12 +18,13 @@ from window_live import ADDRESS, CFG, ROOT, InspectionWorker, StereoRig, WindowT
 # 手持试算单独扩展到观测计划的上限，飞行桥仍用原来的 7–10 m。
 FAR_HITS = 2
 PREVIEW_CFG = replace(CFG, handoff_max_m=WindowPlan().window_handoff_max)
+FULL_CFG = replace(PREVIEW_CFG, min_box_px=12.)
 TITLE = "Window inspection - HANDHELD / NO CONTROL"
 
 
 def version():
     digest = hashlib.sha256(fingerprint().encode())
-    for name in ("window_handheld.py", "tools/window_handheld_ui.py"):
+    for name in ("window_handheld.py", "tools/window_handheld_ui.py", "tools/window_far.py"):
         digest.update((ROOT / name).read_bytes().replace(b"\r\n", b"\n"))
     return digest.hexdigest()
 
@@ -149,19 +150,29 @@ def decode_pair(image):
 
 class Preview:
     """本地选择与抵近试算。没有 socket 或 ROS 句柄。"""
-    def __init__(self, rig, worker, folder):
+    def __init__(self, rig, worker, folder, long_range=None):
+        self.long_range = long_range
+        self.request = False
         self.camera = (*rig.size, rig.f, rig.cx, rig.cy, rig.B)
         self.worker, self.folder = worker, folder
         self.trial = self.state = None
         self.far_hits = 0
 
     def reset(self):
+        self.request = False
+        if self.long_range:
+            self.long_range.reset()
         if self.trial:
             self.trial.log.close()
         self.trial = self.state = None
         self.far_hits = 0
 
     def click(self, x, y, seq):
+        if self.long_range:
+            selected = self.long_range.select(self.trial, self.state, x, y, seq)
+            if self.trial:
+                self.trial.log.event(seq, self.trial.t, "long_select", xy=[x, y], accepted=selected)
+            return selected
         return bool(self.trial and self.trial.click(x, y, seq))
 
     def _handoff(self, state):
@@ -202,12 +213,16 @@ class Preview:
             # 跳帧后，试算时间步以两次实际处理的曝光为准。
             sensors = dict(sensors, dt=dt)
         if self.trial is None:
-            self.trial = WindowTrial(self.camera, self.worker, PREVIEW_CFG, self.folder / uuid4().hex, dry_run=True)
+            cfg = FULL_CFG if self.long_range else PREVIEW_CFG
+            self.trial = WindowTrial(self.camera, self.worker, cfg, self.folder / uuid4().hex, dry_run=True)
         # 仅在本地模拟确认。仍需等待确认后的新曝光通过原有复核。
         keys = "k" if self.state and self.state["simulate"] else ""
         state = self.trial.step(left, right, sensors, seq, keys=keys)
         state.pop("command", None)
         self._handoff(state)
+        if self.long_range:
+            self.long_range.update(self.trial, state, self.request)
+            self.request = False
         state["gap"] = gap
         self.state = state
         return state
@@ -232,22 +247,25 @@ def show(frames, preview):
         clicks.clear()
         cv2.setMouseCallback(TITLE, mouse, state["seq"])
         cv2.imshow(TITLE, render(left, right, state))
-        key = cv2.waitKey(125 if state["stage"] == "SELECT" else 8) & 255
+        selecting = state["stage"] == "SELECT" and state.get("long", {}).get("status", "select") in ("select", "pane")
+        key = cv2.waitKey(125 if selecting else 8) & 255
         if 27 in (key, queued) or cv2.getWindowProperty(TITLE, cv2.WND_PROP_VISIBLE) < 1:
             return
         if any(k in (ord('c'), ord('C')) for k in (key, queued)):
             preview.reset()
-        elif clicks and state["stage"] == "SELECT":
+        elif any(k in (ord('t'), ord('T')) for k in (key, queued)):
+            preview.request = True
+        elif clicks and selecting:
             preview.click(*clicks[-1])
 
 
-def ground(rig, plugin):
+def ground(rig, plugin, long_range=None):
     folder = Path.home() / "uav_logs" / "window_handheld"
-    with InspectionWorker(plugin, PREVIEW_CFG, timeout_s=15.) as worker, \
+    with InspectionWorker(plugin, FULL_CFG if long_range else PREVIEW_CFG, timeout_s=15.) as worker, \
             socket.create_connection(ADDRESS, timeout=5.) as sock:
         handshake(sock)
         sock.shutdown(socket.SHUT_WR)  # 握手后物理关闭发送方向，点击和试算结果都留在本机
-        preview = Preview(rig, worker, folder)
+        preview = Preview(rig, worker, folder, long_range)
         try:
             show(Latest(sock), preview)
         finally:
@@ -259,6 +277,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("side", choices=["air", "ground"])
     parser.add_argument("--plugin", type=Path)
+    parser.add_argument("--full", action="store_true", help="笔记本启用巡检组远距跟踪和近距交接")
+    parser.add_argument("--window-width", type=float, help="单个检测框对应的实体窗宽，单位 m，默认 1.5")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--live", action="store_true")
     mode.add_argument("--dry-run", action="store_true")
@@ -267,12 +287,21 @@ def main():
     print("手持双目测试，零飞控指令", version()[:16], rig.size, flush=True)
     if args.side == "ground" and (not args.plugin or not args.plugin.is_file()):
         parser.error("ground 需要 --plugin 指定本地巡检插件")
+    if args.full and args.side != "ground" or args.window_width is not None and not args.full:
+        parser.error("--full 仅用于 ground，--window-width 仅用于 --full")
+    long_range = None
+    if args.full:
+        from tools.window_far import LongRange, load_tracker
+        width = 1.5 if args.window_width is None else args.window_width
+        long_range = LongRange(load_tracker(), width, rig.f)
+        print("远距单窗跟踪，标称窗宽 %g m，50 m 预计宽 %.1f px，视差 %.2f px" %
+              (width, rig.f * width / 50., rig.f * rig.B / 50.))
     if args.dry_run:
         return
     if args.side == "air":
         air(rig)
     else:
-        ground(rig, args.plugin)
+        ground(rig, args.plugin, long_range)
 
 
 if __name__ == "__main__":

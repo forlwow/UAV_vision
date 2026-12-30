@@ -14,6 +14,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import window_handheld as hh
+from tools.window_far import CACHE, LongRange, load_tracker
 from tools.window_handheld_ui import matches, point, render
 from tools.window_seed.tests.mission.test_window_takeover import Detector
 from vb09.perception.window.guidance_image import GuidanceObserver
@@ -36,8 +37,8 @@ class HandheldTests(unittest.TestCase):
         self.preview = hh.Preview(self.rig, Detector(), Path(self.tmp.name))
         self.addCleanup(self.preview.reset)
 
-    def step(self, i, distance=8.):
-        pose = dict(t=.2*i, dt=.2, p=[0., 0., 8.-distance], yaw=0., pose_ok=True, v=[0.]*3,
+    def step(self, i, distance=8., speed=0.):
+        pose = dict(t=.2*i, dt=.2, p=[0., 0., 8.-distance], yaw=0., pose_ok=True, v=[0., 0., speed],
                     R=np.diag([1., -1., 1.]).tolist())
         return self.preview.step(self.frame, self.frame, pose, i)
 
@@ -115,6 +116,104 @@ class HandheldTests(unittest.TestCase):
             self.assertEqual(lost["far_hits"], 0)
             self.preview.worker.missing = False
             self.assertFalse(self.step(i+n+2, distance)["simulate"])
+
+    def test_long_review_needs_strong_unique_current_pane(self):
+        tracker = Mock(lost=False, box=np.array([130., 90., 190., 210.]))
+        tracker.window_width_px.return_value = 60.
+        tracker.update.return_value = (True, "high")
+        far = self.preview.long_range = LongRange(lambda box: tracker, 1.5, self.rig.f)
+        for i in range(1, 5):
+            state = self.step(i)
+        self.assertEqual(state["long"]["status"], "select")
+        self.assertFalse(self.preview.click(160, 150, 3))
+        self.assertTrue(self.preview.click(160, 150, 4))
+        for i in (5, 6):
+            self.assertEqual(self.step(i)["long"]["status"], "lock")
+        self.assertAlmostEqual(self.preview.state["long"]["approx_m"], 21.)
+        self.preview.request = True
+        self.assertEqual(self.step(7, speed=.5)["long"]["status"], "steady")
+        tracker.update.return_value = (False, "coast")
+        self.preview.request = True
+        coast = self.step(8)
+        self.assertEqual(coast["long"]["status"], "coast")
+        self.assertIsNone(coast["long"]["approx_m"])
+        self.assertEqual(render(self.frame, self.frame, coast).shape, (662, 1368, 3))
+        tracker.update.return_value = (True, "low")
+        self.preview.worker.score = .1
+        self.assertEqual(self.step(9)["long"]["status"], "weak")
+        self.preview.worker.score = .8
+        tracker.update.return_value = (True, "high")
+        self.preview.worker.extra = [[133., 91., 193., 211.]]
+        self.assertEqual(self.step(10)["long"]["status"], "weak")
+        self.preview.worker.extra = []
+        for i in (11, 12):
+            self.preview.request = True
+            state = self.step(i)
+        self.assertEqual(state["long"]["status"], "handoff")
+        self.assertTrue(far.done)
+        self.assertNotIn("long", self.step(13))
+        self.assertTrue(self.step(18)["gap"])
+        self.assertIsNone(far.track)
+
+    def test_group_needs_click_inside_current_track(self):
+        far = LongRange(Mock(), 1.5, self.rig.f)
+        far.track = Mock()
+        trial = Mock(snapshot=({}, {"t": 1.}))
+        outer = [40., 40., 160., 140.]
+        state = dict(t=1., seq=5, stage="SELECT", long=dict(status="pane", box=outer, high=[]),
+                     panes=[dict(box=[40, 40, 100, 140]), dict(box=[100, 40, 160, 140])])
+        self.assertEqual(far._bind(trial, state, outer), "pane")
+        trial.click.assert_not_called()
+        trial.preview_click.return_value = dict(raw_quad=[[0, 0]]*4, box=[40, 40, 100, 140])
+        self.assertFalse(far.select(trial, state, 190, 85, 5))
+        self.assertTrue(far.select(trial, state, 72, 85, 5))
+        trial.click.assert_called_once_with(72, 85, 5)
+
+    def test_long_loss_requires_reselection(self):
+        tracker = Mock(lost=False, box=np.array([130., 90., 190., 210.]))
+        tracker.update.return_value = (False, "coast")
+        self.preview.long_range = LongRange(lambda box: tracker, 1.5, self.rig.f)
+        for i in range(1, 5):
+            self.step(i)
+        self.assertTrue(self.preview.click(160, 150, 4))
+        for i in range(5, 11):
+            state = self.step(i)
+        self.assertEqual(state["long"]["status"], "lost")
+        tracker.update.return_value = (True, "high")
+        self.assertEqual(self.step(11)["long"]["status"], "lost")
+        self.assertFalse(self.preview.click(160, 150, 11))
+
+    @unittest.skipUnless((CACHE/"tracker_adv.py").is_file(), "需先准备巡检组 AdvTracker")
+    @patch.object(GuidanceObserver, "observe", side_effect=observe)
+    def test_full_50_to_4_one_click(self, _observe):
+        # 真实 AdvTracker、选窗、双目交接和抵近状态机。检测框、窗面和位姿为合成输入。
+        class Pane(Detector):
+            def detect(self, left, meta):
+                w = self.width
+                a, b, c, d = 160-w/2, 150-.60*w, 160+w/2, 150+.60*w
+                item = dict(boundary="frame_outer", track_id="W0", score=.8,
+                            polygon=[[a,b], [c,b], [c,d], [a,d]])
+                return dict(boxes=[[a,b,c,d]], scores=[.8], items=[item], inference_ms=1.)
+        worker = self.preview.worker = Pane()
+        self.preview.long_range = LongRange(load_tracker(), .72, self.rig.f)
+        path = [50.]*6 + [50.-.2*i for i in range(1,191)] + [12.]*8
+        path += [12.-.1*i for i in range(1,81)] + [4.]*20
+        stages = []
+        for i, d in enumerate(path, 1):
+            worker.width = self.rig.f*.72/d
+            speed = 0. if i == 1 else (path[i-2]-d)/.2
+            state = self.step(i, d, speed)
+            phase = state.get("long", {}).get("status", state["stage"])
+            if i == 4:
+                self.assertTrue(self.preview.click(160, 150, i))
+            if phase == "handoff":
+                self.assertEqual(d, 12.)
+                self.assertFalse(speed)
+            self.assertNotIn("command", state)
+            if not stages or stages[-1] != phase:
+                stages.append(phase)
+        self.assertEqual(stages, ["PATROL", "BRAKE", "select", "lock", "steady", "handoff",
+                                  "OBSERVE", "READY", "PENDING", "APPROACH", "DOCKED"])
 
     def test_frame_boundary_and_missing_matches(self):
         self.assertEqual(point(959, 587), (959, 539))
