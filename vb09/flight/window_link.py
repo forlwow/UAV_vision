@@ -7,6 +7,8 @@ import threading
 import time
 import uuid
 
+from vb09.flight import config as C
+
 AGE = .45
 SPEED = .30
 YAW = 8.
@@ -56,10 +58,60 @@ def acceptable(row, version, now):
             and (row.get("plane_m") is None or number(row["plane_m"])))
 
 
+class WindowJog:
+    """远距 SSH 辅助键。P 开始一次，方向键只能续短时运动，不能续任务截止时间。"""
+
+    def __init__(self):
+        self.deadline = self.last = self.direction = None
+        self.velocity = (0., 0.)
+
+    def handoff(self, now):
+        return self.deadline if self.deadline is not None else now + C.WINDOW_TASK_TIMEOUT
+
+    def update(self, now, flags, move, count, fresh, dt):
+        """返回机体前/左速度和事件。None 表示交还原键盘逻辑。"""
+        event = None
+        directions = flags.intersection(",./")
+        if self.deadline is not None and now >= self.deadline:
+            self.last = None
+            return (0., 0.), "timeout"
+        # 有人工输入先刹停。停后不再接受迟到的方向键。
+        takeover = move is not None or bool(flags.difference("p,./"))
+        if self.last is not None:
+            if (takeover or not fresh
+                    or now - self.last >= C.TELEOP_DEADMAN):
+                self.last = None
+                self.velocity = (0., 0.)
+                return self.velocity, "stop"
+        elif "p" in flags and not takeover and count == len(flags) and fresh:
+            if self.deadline is None:
+                self.deadline = now + C.WINDOW_TASK_TIMEOUT
+            self.last = now
+            self.velocity = (0., 0.)
+            self.direction = None
+            event = "start"
+        else:
+            return None, None
+
+        if directions:
+            self.direction = next(iter(directions))
+            self.last = now
+        if self.direction is not None:
+            side = {",": 1., ".": -1., "/": 0.}[self.direction]
+            forward = C.TELEOP_XY_SPEED / math.hypot(1., side)
+            x, y = self.velocity
+            dx, dy = forward - x, forward * side - y
+            step = C.TELEOP_XY_SPEED * min(max(dt, 0.), .06) / C.WINDOW_JOG_RAMP_S
+            scale = min(1., step / max(math.hypot(dx, dy), 1.e-9))
+            self.velocity = x + scale * dx, y + scale * dy
+        return self.velocity, event
+
+
 class Link:
     def __init__(self, version, publish):
         self.version, self.publish = version, publish
         self.lock = threading.Lock()
+        self.task_deadline = None
         self.row = self.bridge = None
         self.seq, self.stamp, self.deadline = -1, 0., 0.
         self.reset()
@@ -134,11 +186,12 @@ def target(point, yaw, row, dt, current, measured_yaw):
 def bench():
     """与驱动复用握手和观测。此处没有发布线程、解锁或模式服务调用。"""
     import rospy
-    from vb09.flight import config as C
     from vb09.flight.ctx import F
     from vb09.flight.devices import KeyReader
     link = F.window
-    rospy.logwarn("[仅联调] 不解锁，不发设定点。T 找窗，点选后 K 回车看建议，M 取消，J 退出")
+    jog = WindowJog()
+    previous = time.monotonic()
+    rospy.logwarn("[仅联调] 不解锁，不发设定点。P 预览远距，T 找窗，点选后 K 回车看建议，M 取消，J 退出")
     try:
         with KeyReader() as keys:
             while not rospy.is_shutdown():
@@ -153,12 +206,26 @@ def bench():
                     return 1
                 if eof or flags.intersection("jlx"):
                     return 0
-                if move or "m" in flags:
-                    link.reset()
-                elif flags == {"t"} and not link.epoch:
-                    link.reset(start=True)
+                clock = time.monotonic()
+                if link.epoch:
+                    if move or "m" in flags or clock >= jog.deadline:
+                        link.reset()
+                        jog = WindowJog()
+                    else:
+                        link.operator(now, flags, count)
                 else:
-                    link.operator(now, flags, count)
+                    v, event = jog.update(clock, flags, move, count, link.fresh(now) is not None,
+                                          clock - previous)
+                    if event == "timeout":
+                        jog = WindowJog()
+                    elif v is None and flags == {"t"} and count == 1 and move is None:
+                        jog.deadline = jog.handoff(clock)
+                        link.reset(start=True)
+                    if event:
+                        rospy.logwarn("[仅联调] 远距 %s", event)
+                    if v is not None:
+                        rospy.loginfo_throttle(.2, "[仅联调] 前/左速度建议 %.2f %.2f m/s" % v)
+                previous = clock
                 link.heartbeat(now)
                 row = link.fresh(now)
                 rospy.loginfo_throttle(1., "[仅联调] " + (str(row) if row else "等待新鲜回执"))

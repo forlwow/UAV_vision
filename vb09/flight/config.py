@@ -209,6 +209,8 @@ GATE_CONFIRM_DASH    = True    # 锁定后等操作员按 G 才冲刺
 GATE_MANUAL_START    = True    # False = 起飞后直接找环 (老行为)
 GATE_ABORT_TO_MANUAL = True    # 冲刺前放弃 (锁不住 / 不可行 / G 超时 / 按 M) → 回手动段; False = 降落
 GATE_MANUAL_TIMEOUT  = 120.0   # s，手动段这么久没按 T → 降落 (按任何键都重新计时)
+WINDOW_TASK_TIMEOUT  = 300.0   # s，远距 P 到近端保持结束共用；直接 T 从交接开始
+WINDOW_JOG_RAMP_S    = .25     # s，远距键平移从零到档案速度的时间
 TELEOP_XY_SPEED      = 0.4     # m/s，手动平移
 TELEOP_Z_SPEED       = 0.3     # m/s，手动升降
 TELEOP_YAW_RATE      = 0.3     # rad/s，手动转向 (VINS 怕快转)

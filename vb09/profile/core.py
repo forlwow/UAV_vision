@@ -903,6 +903,8 @@ def finalize(report, g):
                 or not 0 < g.get("VISION_LOST_LAND_S", 0) <= .6):
             report["errors"].append("窗户专用入口须 --window-live check 或 drive、窗户停靠 4 m、手动开始和接管、视觉保护≤0.6s。禁巡逻、跟随、模拟驱动和激光主定高")
         source = "MicoVIO UART2" if mico else "VINS"
+        report["lines"].append("窗户任务 P / 直接 T 起共 %g s，远距键合速度上限 %g m/s" %
+                               (g["WINDOW_TASK_TIMEOUT"], g["TELEOP_XY_SPEED"]))
         report["lines"].append("窗户 %s / %s / T 搜索，画面点选，SSH K 回车确认，M 或移动键接管" % (window, source))
     if report["errors"]:
         _die(report, g)

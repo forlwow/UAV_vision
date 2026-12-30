@@ -22,6 +22,7 @@ from vb09.flight.log import gate_queue
 from vb09.flight.steps.base import StepBack, StepFail
 from vb09.flight.devices import KeyReader, clamp, tilt_deg_from_quat, wrap_pi
 from vb09.flight.height_control import HeightFault, RestartMission
+from vb09.flight.window_link import WindowJog
 from vb09.flight.terminal_output import log_progress
 from vb09.profile.patrol import live_route
 
@@ -611,6 +612,8 @@ class MissionCtx:
             rospy.logwarn(f"[gate] 激光失效，仅限局部 Z 手动 WASD / RF / QE / 空格悬停 | {landing_keys}")
         elif F.window:
             rospy.logwarn(f"[窗户] 手动 WASD/RF/QE，空格悬停，T 找窗，M 回手动 | {landing_keys}")
+            rospy.logwarn(f"[窗户] 远距 P 开始，逗号左前 / 句号右前 / 斜杠正前，"
+                          f"合速度 ≤{C.TELEOP_XY_SPEED:g} m/s，P 或直接 T 起共 {C.WINDOW_TASK_TIMEOUT:g}s")
         elif has_paused_patrol:
             rospy.logwarn(f"[gate] ★ 手动段（巡逻已暂停于 {paused_wp}）: W前 S后 A左 D右 | R升 F降 | Q左转 E右转 | 空格悬停 | "
                           f"T = 恢复原巡逻 | N = 结束巡逻进入{mode_label} | C = 取消巡逻进度 | {landing_keys}")
@@ -632,6 +635,9 @@ class MissionCtx:
         t_key = t0
         dt = 0.0
         action = "start"
+        jog = WindowJog() if F.window and not manual_only else None
+        if F.window:
+            F.window.task_deadline = None
         if F.height is not None and F.height.config.primary_for("manual") and not manual_only:
             self.laser_ref = ("manual", self.takeoff_datum if not why and self.n_try == 0 else None)
             if self.laser_ref[1] is not None:
@@ -652,9 +658,29 @@ class MissionCtx:
                     start_label = "从新 A 点开始巡逻"
                 self.flags, self.move = set(), None
                 vbx = vby = vz = yr = 0.0
-            if F.window and (self.flags != {"t"} or self.move is not None):
+            remote = None
+            if jog is not None:
+                clock = time.monotonic()
+                remote, event = jog.update(clock, self.flags, self.move, self.nkeys,
+                                           F.window.fresh(now) is not None, dt)
+                if event == "timeout":
+                    raise GateStop("窗户任务超时")
+                if event:
+                    # 丢弃上个运动源的积分目标和前馈，保持局部 Z 和航向。
+                    tx, ty = self.pos()[:2]
+                    vbx = vby = vz = yr = 0.
+                    if event == "stop":
+                        self.flags.discard("t")
+                        rospy.logwarn("[窗户] 远距已停发，停稳后单按 T 交接，继续远距须重新 P")
+                    else:
+                        rospy.logwarn(f"[窗户] 远距已启用，任务剩余 {jog.deadline-clock:.1f}s")
+                if remote is None and self.move is None and self.flags and self.flags.issubset("p,./"):
+                    self.nkeys = 0   # 已停的自动重复键不能延长手动闲置时间
+            if F.window and (self.flags != {"t"} or self.move is not None or self.nkeys != 1):
                 self.flags.discard("t")
             if 't' in self.flags:
+                if jog is not None:
+                    F.window.task_deadline = jog.handoff(clock)
                 action = "resume" if has_paused_patrol else "start"
                 rospy.logwarn(f"[gate] ★ T → {start_label}")
                 break
@@ -685,7 +711,10 @@ class MissionCtx:
                 t_key = now
             self.manual_select()
             mv = self.move
-            if mv is not None:
+            if remote is not None:
+                vbx, vby = remote
+                vz = yr = 0.
+            elif mv is not None:
                 vbx = vby = vz = yr = 0.0
                 if mv == 'w':
                     vbx = C.TELEOP_XY_SPEED

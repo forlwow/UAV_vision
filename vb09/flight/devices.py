@@ -783,6 +783,11 @@ class KeyReader:
                 self._review_key(k, flags)
             elif k in self.MOVE_KEYS:
                 move = k
+            elif F.window and k in "p,./":
+                # 独立于 move，自动重复键不能覆盖同批人工接管，也不能触发近端移动。
+                if k != "p":
+                    flags.difference_update(",./")  # 同批切向只保留最后一个，避免逐个回放
+                flags.add(k)
             elif F.window and k in ("k", "\r", "\n"):
                 if k == "k" and "enter" in flags:
                     flags.add("invalid_order")

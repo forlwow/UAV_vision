@@ -22,7 +22,8 @@ class WindowStep(Step):
         point = ctx.pos()
         ctx.yaw_sp = F.tele.yaw_measured()
         ctx.hold(point)
-        began = time.monotonic()
+        deadline = link.task_deadline or time.monotonic() + C.WINDOW_TASK_TIMEOUT
+        link.task_deadline = None
         lost = arrived = None
         stage = None
         moving = False
@@ -33,7 +34,7 @@ class WindowStep(Step):
                 now = rospy.Time.now().to_sec()
                 link.heartbeat(now)
                 row = link.fresh(now)
-                if clock - began > 180:
+                if clock >= deadline:
                     raise StepFail("窗户任务超时")
                 if row is None:
                     arrived = None

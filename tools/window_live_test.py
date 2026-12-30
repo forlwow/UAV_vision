@@ -26,7 +26,7 @@ from vb09.flight.micovio import VisualStream
 from vb09.flight.mission import MissionCtx
 from vb09.flight.steps.base import StepBack, StepFail
 from vb09.flight.steps.window import WindowStep
-from vb09.flight.window_link import Link, WindowJudge, acceptable, target
+from vb09.flight.window_link import Link, WindowJog, WindowJudge, acceptable, target
 from vb09.perception.window.guidance_link import LIVE_OBSERVATION, Approach
 
 
@@ -210,6 +210,132 @@ class Permissions(unittest.TestCase):
                 patch("time.monotonic", side_effect=[1., 1.1, 2.4]), self.assertRaisesRegex(StepFail, "超时"):
             WindowStep().run(ctx, None)
         self.assertFalse(link.epoch)
+
+
+class RemoteKeyboard(unittest.TestCase):
+    def read(self, chars, window=True):
+        from vb09.flight.devices import KeyReader
+        reader = KeyReader.__new__(KeyReader)
+        reader.fd, reader._review_line, reader._pending_controls = 5, None, set()
+        reader._select = Mock()
+        reader._select.select.side_effect = [([5],)] * len(chars) + [([],)]
+        with patch.object(F, "window", window), patch("os.read", side_effect=[k.encode() for k in chars]):
+            return reader.poll()
+
+    def test_keys_are_isolated_and_cannot_mask_takeover(self):
+        self.assertEqual(self.read("P,./", False), (None, set(), False, 4))
+        self.assertEqual(self.read("P,./"), (None, set("p/"), False, 4))
+        self.assertEqual(self.read("a,/MLXJ"), ("a", set("/mlxj"), False, 7))
+        self.assertEqual(self.read("., "), (" ", set(","), False, 3))
+        self.assertEqual(self.read("IBOHU[]67890!@#$%^&*()")[1], set())
+        self.assertEqual(self.read("WAD")[0], "d")
+
+    def test_forward_diagonals_and_slew(self):
+        jog = WindowJog()
+        self.assertEqual(jog.update(0., {","}, None, 1, True, .05), (None, None))
+        self.assertEqual(jog.update(0., {"p"}, None, 1, False, .05), (None, None))
+        self.assertEqual(jog.update(0., {"p"}, None, 1, True, .05), ((0., 0.), "start"))
+        last = (0., 0.)
+        now = 0.
+        for key, side in (("/", 0), (",", 1), (".", -1), ("/", 0)):
+            for _ in range(10):
+                now += .05
+                v, event = jog.update(now, {key}, None, 1, True, .05)
+                self.assertIsNone(event)
+                self.assertLessEqual(math.hypot(*v), C.TELEOP_XY_SPEED + 1.e-8)
+                self.assertLessEqual(math.dist(v, last), C.TELEOP_XY_SPEED * .05 / C.WINDOW_JOG_RAMP_S + 1.e-8)
+                last = v
+            self.assertGreater(v[0], 0.)
+            self.assertAlmostEqual(v[1], side * v[0])
+            self.assertAlmostEqual(math.hypot(*v), C.TELEOP_XY_SPEED)
+
+    def test_stop_and_no_resume_from_stale_ssh(self):
+        for keys, gap, fresh in (("m/", .05, True), (" /", .05, True), ("w.", .05, True),
+                                 ("t", .05, True), ("/", .05, False), ("/", .31, True),
+                                 ("", .31, True), ("m,", .05, True)):
+            jog = WindowJog()
+            jog.update(1., {"p", "/"}, None, 2, True, .05)
+            move, flags, _, n = self.read(keys)
+            self.assertEqual(jog.update(1. + gap, flags, move, n, fresh, .05), ((0., 0.), "stop"))
+            self.assertEqual(jog.update(1.4, {","}, None, 1, True, .05), (None, None))
+
+    def test_deadline_includes_pause_and_repeated_p(self):
+        jog = WindowJog()
+        self.assertEqual(jog.handoff(5.), 305.)
+        jog.update(5., {"p"}, None, 1, True, .05)
+        jog.update(5.1, set(), " ", 1, True, .05)
+        jog.update(304.9, {"p", "/"}, None, 2, True, .05)
+        self.assertEqual(jog.handoff(304.95), 305.)
+        self.assertEqual(jog.update(305., {"/"}, None, 1, True, .05)[1], "timeout")
+
+    def test_bench_preview_does_not_publish_flight_commands(self):
+        from vb09.flight.window_link import bench
+        link = Link("v", Mock())
+        tele = Mock()
+        tele.fcu_status.return_value = NS(armed=False, mode="MANUAL"), 1
+        tele.navigation_estimate.return_value = NS(reset_count=3)
+        batches = [self.read(chars) for chars in ("p", ",", " ", "t", "j")]
+        with patch.object(F, "tele", tele), patch.object(F, "window", link), \
+                patch.object(F, "site_report", {"patrol_reset_count": 3}), \
+                patch.object(F, "setpoint", Mock()) as sp, patch.object(link, "fresh", return_value=row()), \
+                patch("vb09.flight.devices.KeyReader") as reader, patch.object(rospy, "sleep"), \
+                patch.object(rospy, "is_shutdown", return_value=False), \
+                patch.object(rospy, "loginfo_throttle", create=True) as log, \
+                patch("time.monotonic", side_effect=[1., 1.05, 1.10, 1.15, 1.20]):
+            reader.return_value.__enter__.return_value.poll.side_effect = batches
+            self.assertEqual(bench(), 0)
+        self.assertFalse(sp.mock_calls)
+        self.assertTrue(any("前/左速度建议" in c.args[1] for c in log.call_args_list))
+        self.assertTrue(any(json.loads(c.args[0])["epoch"] for c in link.publish.call_args_list))
+        self.assertFalse(link.epoch)
+
+    def test_direct_t_uses_whole_budget(self):
+        link = Link("v", Mock())
+        ctx = Mock(origin=(0., 0., 0.), flags=set(), nkeys=0)
+        ctx.pos.return_value = (0., 0., 1.5)
+        with patch.object(F, "window", link), patch.object(F, "tele", Mock(yaw_measured=lambda: 0.)), \
+                patch.object(link, "fresh", return_value=row(stage="SELECT")), \
+                patch("time.monotonic", side_effect=[10., 190., 309.9, 310.]), \
+                self.assertRaisesRegex(StepFail, "窗户任务超时"):
+            WindowStep().run(ctx, None)
+        self.assertEqual(ctx.tick.call_count, 3)
+
+    def test_manual_to_window_shared_deadline_and_yaw(self):
+        # 机头朝北时，左前方是 ENU 西北。手动打断后，残留自动键不能重新启动。
+        link = Link("v", Mock())
+        ctx = Mock(patrol=False, _manual_paused=False, _patrol_step=None, laser_ref=None,
+                   yaw_sp=math.pi/2, t_log=100., origin=(0., 0., 0.), flags=set(), move=None,
+                   nkeys=0, laser_pause_s=0.)
+        ctx.pos.return_value = (0., 0., 1.5)
+        clock = [10.]
+        inputs = iter(["p", ",", ",", " /", ".", "t"])
+        def tick():
+            clock[0] += .05
+            ctx.move, ctx.flags, _, ctx.nkeys = self.read(next(inputs))
+            return .05
+        ctx.tick.side_effect = tick
+        with patch.object(F, "window", link), patch.object(F, "height", None), \
+                patch.object(F, "setpoint", Mock()), patch.object(F, "INITIAL_X", 0.), \
+                patch.object(F, "INITIAL_Y", 0.), patch.object(link, "fresh", return_value=row()), \
+                patch.object(C, "TELEOP_XY_MAX", 8., create=True), patch.object(C, "GATE_PRE_VEL_LIM", 1.2, create=True), \
+                patch.object(C, "TELEOP_DZ_MIN", .8, create=True), patch.object(C, "TELEOP_DZ_MAX", 2.2, create=True), \
+                patch("vb09.flight.mission.set_phase"), patch("time.monotonic", side_effect=lambda: clock[0]), \
+                patch.object(rospy.Time, "now", side_effect=lambda: rospy.Time(clock[0])):
+            self.assertEqual(MissionCtx.manual(ctx), "start")
+            self.assertAlmostEqual(link.task_deadline, 310.05)
+            targets = [c.args for c in ctx.move_sp.call_args_list]
+            self.assertLess(targets[2][1], 0)
+            self.assertGreater(targets[2][2], 0)
+            self.assertTrue(all(t[0][2] == 1.5 for t in targets))
+            self.assertEqual(targets[-2:], [((0., 0., 1.5), 0., 0.)] * 2)
+            clock[0] = 310.05
+            ctx.tick.side_effect = None
+            ctx.tick.return_value = .05
+            with patch.object(F, "tele", Mock(yaw_measured=lambda: 0.)), \
+                    self.assertRaisesRegex(StepFail, "窗户任务超时"):
+                WindowStep().run(ctx, None)
+            self.assertIsNone(link.task_deadline)
+            self.assertFalse(link.epoch or link.grant)
 
 
 def mav(msgid, data):
