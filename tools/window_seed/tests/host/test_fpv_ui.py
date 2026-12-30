@@ -37,7 +37,7 @@ class EntryTest(unittest.TestCase):
         self.assertEqual(normal.target, "reddot")
         self.assertEqual(normal.drone, "192.168.2.20")
         self.assertEqual(Path(normal.params).name, "gate_params.json")
-        for table in (registry.CODECS, registry.CONFIGS, registry.DETECTORS, registry.JUDGES, registry.LOCATORS):
+        for table in (registry.CODECS, registry.CONFIGS, registry.DETECTORS, registry.LOCATORS):
             self.assertNotIn("window", table)
         with patch.object(sys, "argv", ["gcs_gate.py"] + good), \
                 patch("tools.window_seed.fpv_ui.run") as run, patch.object(gcs_gate, "require_msgpack") as wire:

@@ -678,6 +678,10 @@ class KeyReader:
                 self._review_key(k, flags)
             elif k in self.MOVE_KEYS:
                 move = k
+            elif F.window and k in ("k", "\r", "\n"):
+                if k == "k" and "enter" in flags:
+                    flags.add("invalid_order")
+                flags.add("k" if k == "k" else "enter")
             elif k in ('x', 'l', 'j', 't', 'g', 'm', 'y', 'n', 'c', 'v', '1', '2', '3', '4', '5'):    # 数字 = 选点 (2026-11-08)
                 flags.add(k)
             if n > 256:          # 极端积压，别把这一轮卡死

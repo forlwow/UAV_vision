@@ -6,6 +6,10 @@ from .guidance import (WindowGuidance, _LOCK_MAX_AGE_S, _VOTE_SPAN_S, _fit_confl
                        _number, _valid_history, _vec, _wrap, _yaw)
 
 
+# 唯一在线入口只运行视觉估计，不能启用盲飞。布尔 False 仍一律拒绝。
+LIVE_OBSERVATION = object()
+
+
 def _stop(reason):
     return dict(stage="hold", reason=reason, v=[0., 0., 0.], yaw_rate=0., arrived=False)
 
@@ -84,7 +88,9 @@ class Approach:
 
     def __init__(self, *, dry_run, blind_target_m=None, switch_m=4., safety_m=3., max_age_s=.45,
                  brake_mps2=1.45, geometry=None, arrival_tol_m=.05, hover=None):
-        if dry_run is not True or not 0. < max_age_s <= .5:
+        if dry_run is LIVE_OBSERVATION and blind_target_m is not None:
+            raise ValueError("no_live_blind")
+        if (dry_run is not True and dry_run is not LIVE_OBSERVATION) or not 0. < max_age_s <= .5:
             raise ValueError("offline_only_or_bad_age")
         self.control = WindowGuidance(switch_m, safety_m, brake_mps2, geometry=geometry,
                                       arrival_tol_m=arrival_tol_m, hover=hover)

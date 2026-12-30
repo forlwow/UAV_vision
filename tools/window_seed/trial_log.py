@@ -49,7 +49,7 @@ def _sha(path):
 
 
 class TrialLog:
-    def __init__(self, folder, settings, camera, task_id, plugin):
+    def __init__(self, folder, settings, camera, task_id, plugin, *, dry_run=True):
         self.root = Path(folder)
         self.archive = Path(str(self.root) + ".zip")
         if self.archive.exists():
@@ -63,7 +63,7 @@ class TrialLog:
         with ExitStack() as cleanup:
             cleanup.callback(self.stack.close)
             weight = settings.weight or os.getenv("GLASS_WEIGHT")
-            meta = dict(dry_run=True, task_id=task_id, camera=camera, calib_id=self.calib,
+            meta = dict(dry_run=dry_run, task_id=task_id, camera=camera, calib_id=self.calib,
                         plugin_sha256=_sha(plugin), weight_sha256=_sha(Path(weight).expanduser() if weight else None))
             # 巡检插件的入口可能未变，线段策略在同目录的辅助文件中更新。
             if plugin and Path(plugin).is_file():

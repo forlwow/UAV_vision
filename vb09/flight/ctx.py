@@ -28,6 +28,7 @@ class FlightContext(object):
         self.fp = None               # flight_profile 模块 (没有 = None)
         self.tele = None             # telemetry.Telemetry()
         self.setpoint = None         # setpoint.SetpointState()
+        self.window = self.micovio = None
         self.gate_in = None          # target_in.GateInput()
         self.height = None           # 可选的离地高度控制器
         self.height_log = None

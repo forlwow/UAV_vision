@@ -236,7 +236,7 @@ class WindowMission(MissionState):
             # 保留单拍交接测距，等有运动资格的新曝光再交接。K 的截止时间不变。
             self.reason = "await_verification"
             return _stop(self.reason)
-        self.control = Approach(dry_run=True, switch_m=cfg.target_m, safety_m=cfg.safety_min_m,
+        self.control = Approach(dry_run=self.observation_mode, switch_m=cfg.target_m, safety_m=cfg.safety_min_m,
                                 max_age_s=cfg.max_age_s, geometry=cfg.geometry(),
                                 brake_mps2=cfg.brake_mps2, arrival_tol_m=cfg.arrival_tol_m,
                                 hover=WindowHover(cfg))

@@ -39,10 +39,11 @@ LOCATORS = {
     "reddot": "vb09.perception.reddot.plugin:RedDotLocator",
 }
 JUDGES = {
+    "window": "vb09.flight.window_link:WindowJudge",
     "ring": "vb09.perception.ring.judge:RingJudge",
     "reddot": "vb09.perception.reddot.judge:RedDotJudge",
 }
-# 只在地面站离线入口列出，禁止被飞行任务、旧编解码器或实飞参数选中。
+# 离线入口独立，窗户的在线链路不接收旧的 /gate/status。
 OFFLINE_RUNNERS = {"window": "tools.window_seed.fpv_ui:run"}
 
 _TABLE_NAME = {id(OFFLINE_RUNNERS): "OFFLINE_RUNNERS", id(CODECS): "CODECS", id(CONFIGS): "CONFIGS", id(DETECTORS): "DETECTORS",

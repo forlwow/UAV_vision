@@ -43,7 +43,8 @@ class WindowTrial:
         self._boxes = []
         self.pending = deque()
         self._reset()
-        self.log = TrialLog(output, settings, camera, self.task, getattr(detector, "spec", None))
+        self.log = TrialLog(output, settings, camera, self.task, getattr(detector, "spec", None),
+                            dry_run=dry_run is True)
         self.log.event(None, None, "start", stage="PATROL")
 
     def __enter__(self):
@@ -125,12 +126,12 @@ class WindowTrial:
         meta = dict(v=1, task_id=self.task, attempt_id=self.mission.attempt,
                     calib_id=self.log.calib, seq=self.seq, t_cap=self.t,
                     size=list(self.camera[:2]), view="left_rect", four_corners=True,
-                    waypoint_id="offline", sector_index=0)
+                    waypoint_id="offline" if self.mission.observation_mode is True else "live", sector_index=0)
         hint = self.hint.request(self.association, sensors) if self.hint else {}
         meta.update(hint)
         # 建立三维锚点后走原有精锁复核，已不会使用兼容补角。原投影仍交给插件。
         if ("projected_box" in hint and self.association.world_quad is not None
-                and isinstance(self.detector, InspectionWorker)):
+                and (isinstance(self.detector, InspectionWorker) or getattr(self.detector, "remote", False))):
             meta["_skip_selected_refit"] = True
         result = self.detector.detect(left, meta)
         pairs = [(b, s) for b, s in zip(result["boxes"], result["scores"])

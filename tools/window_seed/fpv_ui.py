@@ -145,13 +145,23 @@ def render(left, state):
                 cv2.circle(scene, tuple(point), 4, color, -1, cv2.LINE_AA)
         cv2.drawMarker(scene, tuple((rect[:2]+rect[2:])//2), color, cv2.MARKER_CROSS, 17, 2)
     target = "#%02d" % state["chosen"] if state["chosen"] else ("CV" if measured else "--")
-    _label(top, (16, 23), "窗户巡检   /   离线模拟", "WINDOW    /    SIM", _MUTED)
+    live = state.get("live")
+    _label(top, (16, 23), "窗户巡检   /   实时" if live else "窗户巡检   /   离线模拟",
+           "WINDOW    /    LIVE" if live else "WINDOW    /    SIM", _MUTED)
     title = "精定位失效" if expired else _STAGES[stage]
     _label(top, (246, 23), title + "   " + target, ("RELOCK" if expired else stage) + "  " + target, color, 20)
     hint = ("C 重选  ·  M 或空格接管" if expired or reason in ("ambiguous_wait", "recheck_once", "await_relock")
             else _HINTS[stage])
-    _label(top, (477, 23), hint, dict(SELECT="V next frame / N skip", READY="K + Enter in terminal",
-           HOLD="C retry  /  N skip", MANUAL="T resume").get(stage, "M / Space takeover"), _WHITE, 16)
+    if live:
+        hint = ("SSH 按 T 开始选窗" if not state["active"] else
+                {"SELECT": "单击目标窗格内部", "READY": "回 SSH 按 K 并回车确认",
+                 "HOLD": "回 SSH 按 M 重新开始"}.get(stage, "SSH 按 M 或空格接管"))
+        hint_en = ("SSH T to start" if not state["active"] else
+                   dict(SELECT="Click pane", READY="SSH K + Enter").get(stage, "SSH M to cancel"))
+    else:
+        hint_en = dict(SELECT="V next frame / N skip", READY="K + Enter in terminal",
+                       HOLD="C retry  /  N skip", MANUAL="T resume").get(stage, "M / Space takeover")
+    _label(top, (477, 23), hint, hint_en, _WHITE, 16)
     _label(top, (831, 23), "帧  %06d" % state["seq"], "F %06d" % state["seq"], _MUTED, 16)
     d, z = _fmt(state["plane_m"], " m"), _fmt(obs.get("z"), " m")
     angle = _fmt(obs.get("angle"))

@@ -34,6 +34,8 @@ uav_config_path() {
 
 # 按正确 overlay 顺序加载 ROS 环境（不依赖 ~/.bashrc）
 uav_source_ros() {
+    local -
+    set +u
     local f
     for f in \
         "/opt/ros/noetic/setup.bash" \
@@ -227,4 +229,11 @@ uav_wait_ros_master() {
     done
     echo " 超时 (${timeout}s)，继续执行"
     return 1
+}
+# 互斥执行两种定位入口，避免两个 SSH 终端同时切换。
+uav_lock_localization() {
+    local dir="$HOME/.cache"
+    mkdir -p "$dir" || return 1
+    exec 9>"$dir/uav-localization.lock" || return 1
+    flock -n 9 || { echo "[uav] 另一个定位入口正在执行" >&2; return 1; }
 }

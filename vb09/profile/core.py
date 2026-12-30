@@ -567,13 +567,21 @@ def pop_our_args(argv):
     i = 1
     while i < len(argv):
         a = argv[i]
-        if a in ("--site", "--sites-dir", "--set"):
+        if a == "--micovio":
+            opts["micovio"] = True
+            i += 1
+            continue
+        if a in ("--site", "--sites-dir", "--set", "--window-live"):
             if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
                 errs.append("%s 后面缺少值（旧版会静默按代码默认值起飞）" % a)
                 i += 1
                 continue
             val = argv[i + 1]
-            if a == "--site":
+            if a == "--window-live":
+                if "window_live" in opts or val not in ("check", "drive"):
+                    errs.append("--window-live 只能指定一次 check 或 drive")
+                opts["window_live"] = val
+            elif a == "--site":
                 if opts["site"] is not None:
                     errs.append("--site 给了两次 (%s / %s)" % (opts["site"], val))
                 opts["site"] = val
@@ -598,7 +606,7 @@ def pop_our_args(argv):
     return opts, rest, errs
 
 
-OUR_FLAGS = ("--site", "--sites-dir", "--set", "--dry-run", "--json", "--patrol-live")
+OUR_FLAGS = ("--site", "--sites-dir", "--set", "--dry-run", "--json", "--patrol-live", "--window-live", "--micovio")
 
 
 def parse_sets(sets, g, src="--set"):
@@ -692,6 +700,9 @@ def setup(argv, g, default_sites_dir=None):
         _die(report, g)
     if _patrol.enabled(knobs):
         report["patrol_plan"] = knobs.get("patrol_plan")
+    for name in ("window_live", "micovio"):
+        if name in opts:
+            report[name] = opts[name]
     if opts["patrol_live"]:
         report["patrol_live"] = True
         if "patrol_plan" not in report:
@@ -863,6 +874,16 @@ def finalize(report, g):
                         f"巡逻发现红点后原位等待终端确认（最长 {_patrol.REVIEW_TIMEOUT_S} s）。"
                         f"确认后直接进入{mode_label}模式；全程未确认则在终点原地降落。"
                     )
+    window = report.get("window_live")
+    if window or g.get("TARGET_KIND") == "window" or report.get("micovio"):
+        if (not window or g.get("TARGET_KIND") != "window" or g.get("MISSION_MODE") != "dock"
+                or g.get("GATE_DOCK_D_STOP") != 4 or report.get("patrol_live") or "patrol_plan" in report
+                or g.get("GATE_DOCK_FOLLOW") or g.get("GATE_ALLOW_SIM_DRIVE") or height.has_hold
+                or not all(g.get(k) for k in ("GATE_MANUAL_START", "GATE_ABORT_TO_MANUAL", "VISION_LOST_ENABLE"))
+                or not 0 < g.get("VISION_LOST_LAND_S", 0) <= .6):
+            report["errors"].append("窗户专用入口须 --window-live check 或 drive、窗户停靠 4 m、手动开始和接管、视觉保护≤0.6s。禁巡逻、跟随、模拟驱动和激光主定高")
+        source = "MicoVIO UART2" if report.get("micovio") else "VINS"
+        report["lines"].append("窗户 %s / %s / T 搜索，画面点选，SSH K 回车确认，M 或移动键接管" % (window, source))
     if report["errors"]:
         _die(report, g)
     if report["dry_run"]:
@@ -896,6 +917,9 @@ def _print_json(report, g, ok):
         "derived": report.get("derived"),
         "params": _params_dict(g) if g is not None else {},
     }
+    for name in ("window_live", "micovio"):
+        if name in report:
+            out[name] = report[name]
     if report.get("patrol_live"):
         out["patrol_live"] = True
     if out["derived"] is None and g is not None:

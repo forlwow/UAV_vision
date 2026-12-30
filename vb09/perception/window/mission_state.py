@@ -6,7 +6,7 @@ import numpy as np
 
 from .guidance import _VOTE_SPAN_S, _guard_plane, _number, _same_plane, _vec, _wrap, _yaw
 from .guidance_boxes import _iou
-from .guidance_link import FarConsensus, _range_only, _stop
+from .guidance_link import LIVE_OBSERVATION, FarConsensus, _range_only, _stop
 from .landmark import WindowLandmark
 from .review_wait import ReviewWait
 
@@ -67,7 +67,8 @@ class MissionState:
     """每次离线任务唯一的证据与时钟。预览只能否决旧包，不能代替送达帧授权。"""
 
     def __init__(self, settings, *, dry_run):
-        if dry_run is not True:
+        self.observation_mode = dry_run
+        if dry_run is not True and dry_run is not LIVE_OBSERVATION:
             raise ValueError("offline_only")
         self.cfg = settings
         self.patrol = PatrolEvidence(settings)

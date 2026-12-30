@@ -136,13 +136,15 @@ def safety_monitor():
                     warned[nm] = False
 
         # ---------- LAND ----------
-        if (patrol is not None and state is not None and state.armed
+        if ((patrol is not None or F.window) and state is not None and state.armed
                 and F.phase_ref[0] in ("arm", "takeoff", "gate")):
             est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
+            if F.micovio and F.micovio.fault:
+                request_land(F.micovio.fault)
             if est is None or est.reset_count != F.site_report["patrol_reset_count"]:
                 handed_off = bool((F.site_report or {}).get("patrol_handed_off"))
                 reason = "定位失效或局部坐标重置（巡逻移交后）" if handed_off else "巡逻定位失效或局部坐标重置"
-                request_land(reason)
+                request_land("窗户定位失效或坐标重置" if F.window else reason)
         if pose_time is not None:
             age = (now - pose_time).to_sec()
             if age > C.POSE_STALE_SEC:
@@ -158,7 +160,7 @@ def safety_monitor():
                 odom_age = (now - odom_time).to_sec()
                 if odom_age > C.VISION_LOST_LAND_S:
                     request_land(
-                        f"视觉断供 {odom_age:.2f}s (VINS 已停止输出 odometry) — "
+                        f"视觉断供 {odom_age:.2f}s ({'MicoVIO' if F.micovio else 'VINS'} 已停止更新) — "
                         f"无外部位置观测, 位置环会追惯性漂移, 主动缓降")
 
         jump = F.tele.take_jump_max()

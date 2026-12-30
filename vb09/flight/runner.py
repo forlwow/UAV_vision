@@ -77,7 +77,24 @@ def main():
                      ActuatorControl, F.tele.set_actuator)
     rospy.Subscriber("/mavros/setpoint_raw/target_local",
                      PositionTarget, F.tele.set_target_local)
-    rospy.Subscriber("/vins_estimator/odometry", Odometry, F.tele.set_vins_odom)
+    report = F.site_report or {}
+    if report.get("micovio"):
+        from vb09.flight.micovio import subscribe
+        F.micovio = subscribe(F.tele)
+    else:
+        rospy.Subscriber("/vins_estimator/odometry", Odometry, F.tele.set_vins_odom)
+    if report.get("window_live"):
+        from vb09.flight.window_link import Link, fingerprint
+        if rospy.get_param("/use_sim_time", False):
+            rospy.logerr("窗户在线入口不接受仿真时钟")
+            return 1
+        control = rospy.Publisher("/window/control", String, queue_size=1)
+        F.window = Link(fingerprint(), control.publish)
+        rospy.Subscriber("/window/status", String,
+                         lambda m: F.window.receive(m.data, rospy.Time.now().to_sec()), queue_size=1)
+        if report["window_live"] == "drive":
+            if input("将执行解锁和起飞。已确认飞手、场地及接管，输入 FLY 后回车继续 > ") != "FLY":
+                return 1
     rospy.Subscriber("/mavros/estimator_status", EstimatorStatus,
                      F.tele.set_estimator_status)
     rospy.Subscriber("/mavros/extended_state", ExtendedState,
@@ -88,8 +105,9 @@ def main():
     rospy.Subscriber(C.CAM_STATUS_TOPIC, String, F.gate_in.on_cam, queue_size=1)
     rospy.Subscriber("/mavros/statustext/recv", StatusText, statustext_cb, queue_size=50)
 
-    pub = rospy.Publisher("/mavros/setpoint_raw/local", PositionTarget,
-                          queue_size=10)
+    pub = None
+    if report.get("window_live") != "check":
+        pub = rospy.Publisher("/mavros/setpoint_raw/local", PositionTarget, queue_size=10)
     status_pub = rospy.Publisher(C.STATUS_TOPIC, String, queue_size=1)
     # 网页监控。遥测线程最先起来 —— preflight 阶段网页就能看到状态。
     telem_pub = rospy.Publisher(C.TELEMETRY_TOPIC, String, queue_size=1)
@@ -99,7 +117,6 @@ def main():
     except Exception as e:
         rospy.logwarn(f'离地观测配置或订阅失败: {e}')
         read_ground_clearance = None
-    report = F.site_report or {}
     effective_height = (report.get("derived") or {}).get("height_protection")
     height_config = HeightConfig.from_knobs(effective_height or report.get("knobs", {}))
     if height_config.requires_range or height_config.agl_mode == "只记录" or read_ground_clearance is not None:
@@ -152,6 +169,15 @@ def main():
     publish_config(config_pub)          # 原点已确定, 再发一次
     print_config_summary()
 
+    if report.get("window_live") == "check":
+        from vb09.flight.window_link import bench
+        try:
+            return bench()
+        finally:
+            if F.height_log is not None:
+                F.height_log.close()
+                F.height_log = None
+
     F.setpoint.set_velocity_mode(0.0, 0.0, 0.0, 0.0)
 
     rospy.loginfo("=" * 64)
@@ -183,6 +209,12 @@ def main():
                       f"{C.SP_PUB_HZ}Hz = {int(C.PRIME_SECONDS*C.SP_PUB_HZ)} 条)")
         rospy.sleep(C.PRIME_SECONDS)
 
+        if F.window:
+            state, landed = F.tele.fcu_status()
+            if (state is None or state.mode != "MANUAL" or state.armed or landed != 1
+                    or not F.window.fresh(rospy.Time.now().to_sec()) or (F.micovio and F.micovio.fault)
+                    or F.tele.navigation_estimate(rospy.Time.now(), C.VISION_LOST_LAND_S) is None):
+                raise RuntimeError("切 OFFBOARD 前机况、定位或窗户链路变化，取消起飞")
         set_phase("offboard_switch")
         rospy.loginfo("[offboard] switching")
         r = set_mode(custom_mode="OFFBOARD")
@@ -201,9 +233,11 @@ def main():
         rospy.loginfo("[offboard] OK")
 
         set_phase("arm")
-        if patrol is not None:
+        if patrol is not None or F.window:
             def verify_patrol_arm():
                 now = rospy.Time.now()
+                if F.window and (not F.window.fresh(now.to_sec()) or (F.micovio and F.micovio.fault)):
+                    raise RuntimeError("解锁前窗户链路或视觉源失效")
                 est = F.tele.navigation_estimate(now, C.VISION_LOST_LAND_S)
                 if est is None:
                     issues = F.tele.diagnose_estimate(now, C.VISION_LOST_LAND_S)

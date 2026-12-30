@@ -12,7 +12,7 @@ OWL2 / VB09 自主视觉识别与飞行控制代码（PX4 v1.12.3 + ROS Noetic +
 
 ## 单窗定位与抵近
 
-**单窗 E 版仅支持离线测试。** 用 `git worktree list` 找到 `feat/window-localization` 所在目录，再从该目录运行。巡检组插件独立加载，飞行比赛仍走红点或圆环流程。
+**实验性实机入口见[单窗 4 m、MicoVIO 预检与接管](docs/validation/2026-12-30-window-live.md)。** 目前仅完成离线验证。原检测窗回放和网页配置保持离线。 用 `git worktree list` 找到 `feat/window-localization` 所在目录，再从该目录运行。巡检组插件独立加载，飞行比赛仍走红点或圆环流程。
 
 | 任务 | 入口与配置 |
 | --- | --- |
